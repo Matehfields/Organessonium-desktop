@@ -96,11 +96,11 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: desktop-electron
         run: |
-          if ! unshare --user true; then
-            electron_path="$(node -p 'require("electron")')"
-            sudo chown root:root "$(dirname "$electron_path")/chrome-sandbox"
-            sudo chmod 4755 "$(dirname "$electron_path")/chrome-sandbox"
-          fi
+          node -e 'require("electron")'
+          electron_path="$(node -p 'require("electron")')"
+          sandbox="$(dirname "$electron_path")/chrome-sandbox"
+          sudo chown root:root "$sandbox"
+          sudo chmod 4755 "$sandbox"
           xvfb-run -a dbus-run-session -- bash -e -c '
             isolated_config=$(mktemp -d)
             export XDG_DATA_HOME="$isolated_config/data"
