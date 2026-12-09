@@ -45,10 +45,27 @@ internal static class FileChecksums
         finally { CryptographicOperations.ZeroMemory(buffer); }
     }, token);
 
-    internal static async Task<bool> MatchesAsync(FileInfo file, string hash, CancellationToken token)
+    internal static async Task<bool> MatchesAsync(FileInfo file, string hash, CancellationToken token,
+        Action<long>? progress = null)
     {
         await using var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read,
             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        return Convert.ToHexStringLower(await SHA256.HashDataAsync(input, token).ConfigureAwait(false)) == hash;
+        if (progress == null)
+            return Convert.ToHexStringLower(await SHA256.HashDataAsync(input, token).ConfigureAwait(false)) == hash;
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[128 * 1024];
+        try
+        {
+            long bytes = 0;
+            int count;
+            while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+            {
+                digest.AppendData(buffer, 0, count);
+                bytes += count;
+                progress(bytes);
+            }
+            return Convert.ToHexStringLower(digest.GetHashAndReset()) == hash;
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
     }
 }

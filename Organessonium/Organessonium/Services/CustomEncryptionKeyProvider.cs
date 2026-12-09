@@ -183,7 +183,7 @@ public sealed class CustomEncryptionKeyProvider
             var protectedBytes = Convert.FromBase64String(stored);
             try
             {
-                var key = ProtectedData.Unprotect(protectedBytes, ProtectionEntropy, DataProtectionScope.CurrentUser);
+                var key = LocalDataProtection.Unprotect(protectedBytes, ProtectionEntropy);
                 if (key.Length == MasterKeyBytes) return key;
                 CryptographicOperations.ZeroMemory(key);
                 return null;
@@ -437,7 +437,7 @@ public sealed class CustomEncryptionKeyProvider
             throw new ArgumentException("A chave personalizada deve possuir 256 bits.", nameof(masterKey));
         }
 
-        var protectedBytes = ProtectedData.Protect(masterKey, ProtectionEntropy, DataProtectionScope.CurrentUser);
+        var protectedBytes = LocalDataProtection.Protect(masterKey, ProtectionEntropy);
         try
         {
             lock (_store)

@@ -45,17 +45,21 @@ internal sealed partial class SharedStorageManager
         var ownerKey = OwnerId + ":" + settings.NamesChannelId + ":" + settings.AppsForumId;
         _gate = OwnerGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
         _maintenance = OwnerMaintenance.GetOrAdd(ownerKey, _ => new MaintenancePriority());
-        Batcher = new SharedPayloadBatcher(this, api, _metadata);
+        Batcher = new SharedPayloadBatcher(api, _metadata);
     }
 
     private static string ResolveOwner(SettingsStore store)
     {
         lock (OwnerIdentityGate)
         {
-            using var machine = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
-            var binding = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                (machine?.GetValue("MachineGuid") as string ?? Environment.MachineName) + ":" +
-                WindowsIdentity.GetCurrent().User?.Value))).ToLowerInvariant();
+            var identity = Environment.MachineName + ":" + Environment.UserName;
+            if (OperatingSystem.IsWindows())
+            {
+                using var machine = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+                using var user = WindowsIdentity.GetCurrent();
+                identity = (machine?.GetValue("MachineGuid") as string ?? Environment.MachineName) + ":" + user.User?.Value;
+            }
+            var binding = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant();
             var secrets = (IEncryptionSecretStore)store;
             var key = "sharedStorageWriter:" + binding;
             var id = secrets.ReadEncryptionSecret(key);
@@ -76,7 +80,8 @@ internal sealed partial class SharedStorageManager
         try
         {
             await LoadJournalSnapshotAsync(token);
-            if (!UseReservationHints()) await RefreshJournalAsync(token);
+            if (!_initialized) UseReservationHints();
+            await RecoverCreationsAsync(token);
             var result = new Dictionary<string, SharedStorageReservation>(StringComparer.Ordinal);
             var remaining = files.Distinct().ToList();
             while (remaining.Count > 0)
@@ -84,19 +89,14 @@ internal sealed partial class SharedStorageManager
                 var first = remaining[0];
                 var selected = _catalog.Values.FirstOrDefault(row => row.OwnerId == OwnerId && row.State == "open" && row.Members.Any(member => member.FileId == first.FileId))
                     ?? _catalog.Values.FirstOrDefault(row => row.OwnerId == OwnerId && row.State == "open" && row.Members.Count < DiscordLimits.MaxFilesPerSharedThread);
-                if (selected == null)
-                {
-                    foreach (var known in _catalog.Values.Where(row => row.OwnerId == OwnerId && row.State == "open").ToArray())
-                    {
-                        var current = await ReloadCatalogAsync(known, token);
-                        if (current.Members.Count < DiscordLimits.MaxFilesPerSharedThread || current.Members.Any(member => member.FileId == first.FileId))
-                        { selected = current; break; }
-                    }
-                }
                 try
                 {
-                    selected = selected == null ? await CreateStorageAsync(token) : await ReloadCatalogAsync(selected, token);
-                    await _api.GetChannelAsync(selected.ThreadId, token);
+                    if (selected == null) selected = await CreateStorageAsync(token);
+                    else
+                    {
+                        await _api.GetChannelAsync(selected.ThreadId, token);
+                        selected = await ReloadCatalogAsync(selected, token);
+                    }
                 }
                 catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound && selected != null)
                 {
@@ -125,7 +125,6 @@ internal sealed partial class SharedStorageManager
                 foreach (var assignedFile in assigned) remaining.Remove(assignedFile);
                 if (onePoolOnly) break;
             }
-            WarmReservationJournal(token);
             return result;
         }
         finally { _gate.Release(); }
@@ -140,8 +139,9 @@ internal sealed partial class SharedStorageManager
         try
         {
             var first = transfers[0];
-            if (!UseReservationHints() || !_catalog.ContainsKey(first.Storage!.StorageId!)) await RefreshJournalAsync(token);
-            _catalog.TryGetValue(first.Storage!.StorageId!, out var row);
+            await LoadJournalSnapshotAsync(token);
+            if (!_catalog.ContainsKey(first.Storage!.StorageId!)) UseReservationHints();
+            _catalog.TryGetValue(first.Storage.StorageId!, out var row);
             var missingThread = false;
             try { await _api.GetChannelAsync(first.ThreadId, token); }
             catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound) { missingThread = true; }
@@ -149,9 +149,9 @@ internal sealed partial class SharedStorageManager
                 throw new IOException("A identidade do destino remoto mudou; o checkpoint foi preservado.");
             if (!missingThread)
             {
-                if (row == null) throw new IOException("O catálogo remoto não foi encontrado; o checkpoint foi preservado.");
-                row = await ReloadCatalogAsync(row, token);
-                if (row.OwnerId != OwnerId || transfers.Any(state => !row.Members.Any(member => member.FileId == state.FileId)))
+                row = row != null ? await ReloadCatalogAsync(row, token)
+                    : await FindRecentUploadCatalogAsync(first.Storage.StorageId!, first.ThreadId, token);
+                if (row == null || row.OwnerId != OwnerId || transfers.Any(state => !row.Members.Any(member => member.FileId == state.FileId)))
                     throw new IOException("A reserva remota mudou; nenhuma identidade foi substituída.");
                 return true;
             }
@@ -179,12 +179,13 @@ internal sealed partial class SharedStorageManager
         await _gate.WaitAsync(token);
         try
         {
-            if (!UseReservationHints() || !_catalog.ContainsKey(reservation.Layout.StorageId!)) await RefreshJournalAsync(token);
-            if (!_catalog.TryGetValue(reservation.Layout.StorageId!, out var record)) throw new IOException("Armazenamento compartilhado ausente do catálogo.");
-            record = await ReloadCatalogAsync(record, token);
-            if (record.OwnerId != OwnerId || !record.Members.Any(member => member.FileId == reservation.FileId))
+            await LoadJournalSnapshotAsync(token);
+            if (!_catalog.ContainsKey(reservation.Layout.StorageId!)) UseReservationHints();
+            var record = _catalog.TryGetValue(reservation.Layout.StorageId!, out var stored)
+                ? await ReloadCatalogAsync(stored, token)
+                : await FindRecentUploadCatalogAsync(reservation.Layout.StorageId!, reservation.ThreadId, token);
+            if (record == null || record.OwnerId != OwnerId || !record.Members.Any(member => member.FileId == reservation.FileId))
                 throw new IOException("Essa transferência deve ser retomada pela instalação que reservou o armazenamento.");
-            WarmReservationJournal(token);
         }
         finally { _gate.Release(); }
     }
@@ -209,7 +210,14 @@ internal sealed partial class SharedStorageManager
     private async Task<StorageThreadRecord> ReloadCatalogAsync(StorageThreadRecord row, CancellationToken token)
     {
         var channel = string.IsNullOrEmpty(row.CatalogChannelId) ? await GetJournalThreadAsync(token) : row.CatalogChannelId;
-        using var document = await _metadata.ReadJsonAsync(await _api.GetMessageAsync(channel, row.CatalogMessageId, token), token)
+        DiscordMessageDto message;
+        try { message = await _api.GetMessageAsync(channel, row.CatalogMessageId, token); }
+        catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return await FindRecentUploadCatalogAsync(row.StorageId, row.ThreadId, token)
+                ?? throw new IOException("O localizador do pool não está mais disponível. Os checkpoints foram preservados.", error);
+        }
+        using var document = await _metadata.ReadJsonAsync(message, token)
             ?? throw new IOException("O catálogo remoto está incompleto.");
         var current = document.RootElement.Deserialize<StorageThreadRecord>(JsonOptions.Web) ?? throw new InvalidDataException("Catálogo inválido.");
         ValidateCatalog(current);
@@ -217,6 +225,36 @@ internal sealed partial class SharedStorageManager
             throw new IOException("A identidade do catálogo mudou; nenhuma reserva foi sobrescrita.");
         current.CatalogMessageId = row.CatalogMessageId; current.CatalogChannelId = channel; _catalog[current.StorageId] = current;
         return current;
+    }
+
+    private async Task<StorageThreadRecord?> FindRecentUploadCatalogAsync(string storageId, string threadId, CancellationToken token)
+    {
+        var technical = await GetJournalThreadAsync(token);
+        StorageThreadRecord? latest = null;
+        foreach (var channel in new[] { technical, _settings.NamesChannelId }.Distinct())
+        {
+            foreach (var message in await _api.GetMessagesAsync(channel, DiscordLimits.MessagesPerPage, token))
+            {
+                using var document = await _metadata.ReadJsonAsync(message, token);
+                if (document?.RootElement.TryGetProperty("entryType", out var kind) != true ||
+                    kind.GetString() != "storageThread" ||
+                    document.RootElement.GetProperty("storageId").GetString() != storageId) continue;
+                var found = document.RootElement.Deserialize<StorageThreadRecord>(JsonOptions.Web)!;
+                ValidateCatalog(found);
+                if (found.OwnerId != OwnerId || found.ThreadId != threadId)
+                    throw new IOException("A identidade do catálogo não corresponde ao destino da transferência.");
+                if (latest != null && latest.Revision >= found.Revision) continue;
+                found.CatalogMessageId = message.Id;
+                found.CatalogChannelId = channel;
+                latest = found;
+            }
+        }
+        if (latest != null)
+        {
+            _catalog[latest.StorageId] = latest;
+            _api.RegisterSharedThread(latest.ThreadId);
+        }
+        return latest;
     }
 
     private async Task SaveCatalogAsync(StorageThreadRecord row, CancellationToken token)
@@ -251,12 +289,6 @@ internal sealed partial class SharedStorageManager
     private async Task RefreshJournalAsync(CancellationToken token)
     {
         await LoadJournalSnapshotAsync(token);
-        if (!_initialized && _reservationWarmup != null)
-        {
-            var warmup = _reservationWarmup;
-            try { await ApplyJournalMessagesAsync(await warmup.WaitAsync(token), token); }
-            finally { _reservationWarmup = null; }
-        }
         var messages = await ReadJournalMessagesAsync(_initialized ? 100 : null, token);
         if (_initialized && messages.Any(message => Snowflake(message.Id) > _frontier && JournalOrder(message) <= _frontier))
         {
@@ -381,6 +413,28 @@ internal sealed partial class SharedStorageManager
                 var row = await ReloadCatalogAsync(known, token);
                 var changed = false;
                 foreach (var member in row.Members) changed |= member.PendingVersions.RemoveAll(committed.Contains) > 0;
+                if (changed) await SaveCatalogAsync(row, token);
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    internal async Task CompletePublishedReservationsAsync(IEnumerable<AppEntry> entries, CancellationToken token)
+    {
+        var pools = entries.Where(entry => entry.Storage?.Shared == true && entry.MetadataMessageId.Length > 0)
+            .GroupBy(entry => entry.Storage!.StorageId!).ToArray();
+        if (pools.Length == 0) return;
+        await _gate.WaitAsync(token);
+        try
+        {
+            foreach (var pool in pools)
+            {
+                if (!_catalog.TryGetValue(pool.Key, out var known) || known.OwnerId != OwnerId) continue;
+                var row = await ReloadCatalogAsync(known, token);
+                var published = pool.Select(entry => (entry.FileId, entry.VersionId)).ToHashSet();
+                var changed = false;
+                foreach (var member in row.Members)
+                    changed |= member.PendingVersions.RemoveAll(version => published.Contains((member.FileId, version))) > 0;
                 if (changed) await SaveCatalogAsync(row, token);
             }
         }

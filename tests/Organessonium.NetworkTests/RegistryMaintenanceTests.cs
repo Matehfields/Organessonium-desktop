@@ -9,6 +9,52 @@ namespace Organessonium.NetworkTests;
 
 internal static partial class Program
 {
+    private static async Task<TestOutcome> PendingFolderSerialSurvivesRestartAsync()
+    {
+        using var h = new SharedHarness();
+        var parent = AppEntry.Folder("Imagens", "/");
+        await h.Registry.AddEntryAsync(parent);
+        var existing = AppEntry.Folder("Daora", "/Imagens");
+        existing.ParentFolderId = parent.FolderId;
+        await h.Registry.AddEntryAsync(existing);
+        var previous = h.Store.LoadFolderIndexMappings()[parent.FolderId];
+
+        var uploaded = (await h.UploadAsync([await h.PrepareAsync("photo.bin", [1, 2, 3])], publish: false)).Single();
+        var subfolder = AppEntry.Folder("Agosto", "/Imagens");
+        subfolder.ParentFolderId = parent.FolderId;
+        await using (await h.Registry.BeginUploadIndexBatchAsync())
+        {
+            await h.Registry.AddEntryAsync(subfolder, synchronizeSerials: false);
+            uploaded.ParentFolderId = subfolder.FolderId;
+            uploaded.Path = "/Imagens/Agosto";
+            await h.Registry.AddEntryAsync(uploaded, synchronizeSerials: false);
+        }
+        RequireSync(h.Store.LoadFolderIndexMappings()[parent.FolderId].SerialSha256 == previous.SerialSha256,
+            "o teste não reproduziu a interrupção antes de salvar o serial");
+
+        var reopened = new SettingsStore(h.Store.DataDirectory);
+        var registry = new AppRegistry(h.Api, reopened, h.Settings);
+        var visible = await registry.LoadFolderSerialAsync(parent.FolderId, "/Imagens");
+        RequireSync(visible.Any(entry => entry.FolderId == subfolder.FolderId) &&
+            (await registry.LoadFolderSerialAsync(subfolder.FolderId, "/Imagens/Agosto")).Any(entry => entry.FileId == uploaded.FileId),
+            "o serial anterior escondeu filhos confirmados após reabrir");
+        RequireSync(reopened.PendingFolderSerialIds().ToHashSet().SetEquals([parent.FolderId, subfolder.FolderId]),
+            "a pendência das duas pastas não sobreviveu ao reinício");
+
+        await registry.ResumePendingFolderSerialsAsync();
+        var mappings = reopened.LoadFolderIndexMappings();
+        var remote = new SerialIndexService(h.Api, h.Settings, h.Directory.CreateSubdirectory("fresh-serials"), MetadataCodec.ForStore(reopened));
+        var parentSerial = await remote.LoadFolderAsync(mappings[parent.FolderId]);
+        var leafSerial = await remote.LoadFolderAsync(mappings[subfolder.FolderId]);
+        RequireSync(parentSerial?.Children.Select(entry => entry.Id).ToHashSet().SetEquals([existing.FolderId, subfolder.FolderId]) == true &&
+            leafSerial?.Children.Single().Id == uploaded.FileId && reopened.PendingFolderSerialIds().Length == 0,
+            "a retomada não disponibilizou as duas pastas em outro cache ou deixou uma pendência concluída");
+        RequireSync(!reopened.CacheFolderEntriesFromIndex(parent.FolderId, [existing], previous) &&
+            (await registry.LoadFolderSerialAsync(parent.FolderId, "/Imagens")).Any(entry => entry.FolderId == subfolder.FolderId),
+            "uma leitura atrasada substituiu o índice depois de confirmar a nova revisão");
+        return TestOutcome.Pass();
+    }
+
     private static Task<TestOutcome> SerialRefreshAndSilentReconciliationAsync() => OnHiddenDispatcherAsync(async () =>
     {
         using var h = new SharedHarness();
@@ -39,20 +85,20 @@ internal static partial class Program
         await ((Task)typeof(AppController).GetMethod("LoadFolderAtPathAsync", flags)!.Invoke(controller, ["/", "[\"root\"]", false])!).WaitAsync(TimeSpan.FromSeconds(10));
         RequireSync(!barrier.Started.Task.IsCompleted && readStates.SequenceEqual(new[] { true, false }),
             "abrir a pasta paginou metadados apesar do serial válido");
-        typeof(AppController).GetMethod("QueueRegistryMaintenance", flags)!.Invoke(controller, [registry]);
-        await barrier.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        RequireSync(readStates.SequenceEqual(new[] { true, false }) && !h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name),
-            "a leitura visível esperou pelas mensagens ou ignorou o serial válido");
+        readStates.Clear();
+        await ((Task)typeof(AppController).GetMethod("LoadAppsAsync", flags)!.Invoke(controller, null)!).WaitAsync(TimeSpan.FromSeconds(10));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (readStates.Count < 2) await Task.Delay(25, timeout.Token);
+        RequireSync(!barrier.Started.Task.IsCompleted && readStates.SequenceEqual(new[] { true, false }) &&
+            !h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name),
+            "a abertura iniciou uma varredura automática apesar do serial válido");
         barrier.Allow.TrySetResult();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        while (!h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name)) await Task.Delay(25, timeout.Token);
-        RequireSync(readStates.SequenceEqual(new[] { true, false }), "a reconciliação silenciosa exibiu progresso de leitura");
         var rebuilt = AppEntry.File("rebuild-only.bin", "second-payload", TransferState.Now(), 4, "/");
         rebuilt.ChunkCount = 1; rebuilt.ChunkMessageIds = ["second-message"];
         await metadata.SendEntryAsync(h.Api, "root-thread", rebuilt);
         await ((Task)typeof(AppController).GetMethod("RefreshServerIndexAsync", flags)!.Invoke(controller, [true])!).WaitAsync(TimeSpan.FromSeconds(15));
         RequireSync(readStates.SequenceEqual(new[] { true, false, true, false }) &&
-            h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == rebuilt.Name),
+            h.Store.LoadCachedEntriesForFolder("root").Count(entry => entry.Name == rebuilt.Name || entry.Name == unindexed.Name) == 2,
             "a reconstrução explícita não leu o metadata ausente do serial");
         return TestOutcome.Pass();
     });

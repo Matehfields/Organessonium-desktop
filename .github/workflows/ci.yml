@@ -15,6 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  electron:
+    uses: ./.github/workflows/electron.yml
+
   validate:
     name: Verificações e testes rápidos
     runs-on: windows-latest

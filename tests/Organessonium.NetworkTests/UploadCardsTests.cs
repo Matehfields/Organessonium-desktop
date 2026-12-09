@@ -1,5 +1,7 @@
 using Microsoft.Web.WebView2.Core;
 using Organessonium.Services;
+using System.Diagnostics;
+using System.Text.Json;
 
 namespace Organessonium.NetworkTests;
 
@@ -91,6 +93,59 @@ internal static partial class Program
                 "o checksum não apareceu nas informações do arquivo");
             await view.ExecuteScriptAsync("closeFileDetails();navigate('/Drive/Lembranças de 2024/8ª Mostra Cultural');");
             await Check("Array.from(document.querySelectorAll('#path-crumbs .p-crumb')).every(el=>el.scrollWidth<=el.clientWidth+1)&&document.getElementById('current-folder-name').scrollWidth<=document.getElementById('current-folder-name').clientWidth+1", "o caminho foi reduzido apesar da largura disponível");
+            await Check("""
+                (() => {
+                    const positions=()=>['#current-folder-name','.content-filter-row','#files-grid']
+                        .map(selector=>document.querySelector(selector).getBoundingClientRect().top);
+                    navigate('/',false,'root'); window._onFolderLoadState('/',false); const root=positions();
+                    navigate('/Fotos',false,'photos'); window._onFolderLoadState('/Fotos',false);
+                    return root.every((top,index)=>Math.abs(top-positions()[index])<0.01);
+                })()
+                """, "o título, os filtros ou os cards mudaram de altura ao entrar na pasta");
+            await view.ExecuteScriptAsync("""
+                window._opsRemove('media-types');
+                window._opsAdd('preparing','folder-preparation','Fotos');
+                window._opsFolderProgress('preparing',1,4);
+                """);
+            await Check("$('op-percent-preparing').textContent==='25%'&&$('op-msg-preparing').textContent==='1/4 pastas preparadas'",
+                "o painel não mostrou as pastas preparadas antes do envio");
+            await view.ExecuteScriptAsync("""
+                window._opsRemove('preparing');
+                window._opsAdd('failed','download','legado.zip'); window._opsTransferFailure('failed','saved-failure','Falha no metadata');
+                window._opsAdd('receiving','download','arquivo.zip');
+                window._opsDownloadCheck('receiving','resume',0,6*1024**3,false);
+                window._opsDownloadCheck('receiving','resume',3*1024**3,6*1024**3,false);
+                """);
+            await Check("$('op-check-receiving').textContent==='Partes salvas no disco · 3.00 GB / 6.00 GB lidos'&&!$('op-check-receiving').classList.contains('hidden')&&$('op-speed-receiving').classList.contains('hidden')",
+                "a retomada não distinguiu a leitura local dos bytes recebidos pela rede");
+            await view.ExecuteScriptAsync("""
+                window._opsDownloadCheck('receiving','resume',6*1024**3,6*1024**3,true);
+                window._opsTransferMetrics('receiving','download',0,1,6*1024**3+1,12*1024**3,null,1);
+                """);
+            await Task.Delay(1150);
+            await view.ExecuteScriptAsync("window._opsTransferMetrics('receiving','download',0,1,6*1024**3+50*1024**2,12*1024**3,null,50*1024**2);");
+            await Check("$('ops-title').textContent.includes('MB/s')&&!$('op-speed-receiving').classList.contains('hidden')&&$('op-check-receiving').classList.contains('hidden')",
+                "a linha com falha ocultou a velocidade do download retomado");
+            await view.ExecuteScriptAsync("""
+                window._opsUploadBatch('sending',['foto.jpg'],[10*1024**2]);
+                window._opsTransferMetrics('sending','upload',0,1,0,10*1024**2,0);
+                window._opsTransferMetrics('sending','upload',0,1,4*1024**2,10*1024**2,2);
+                window._opsAdd('move-ui','move',''); window._opsLibraryProgress('move-ui','move',2,4);
+                window._opsAdd('rename-ui','rename','Fotos'); window._opsLibraryProgress('rename-ui','metadata',0,0);
+                """);
+            await Check("$('ops-title').textContent.includes('↑')&&$('ops-title').textContent.includes('↓')&&$('ops-title').textContent.split('MB/s').length===3", "a transferência simultânea ocultou uma das taxas de rede");
+            await Check("$('op-percent-move-ui').textContent==='50%'&&$('op-msg-move-ui').textContent.endsWith('2/4')&&$('op-rename-ui').classList.contains('op-library-indeterminate')", "mover ou renomear não exibiu seu progresso");
+            await view.ExecuteScriptAsync("window._opsLibraryProgress('rename-ui','done',0,0);");
+            await Check("$('op-percent-rename-ui').textContent==='100%'&&$('op-rename-ui').dataset.opStatus==='done'", "renomear não registrou a confirmação");
+            await view.ExecuteScriptAsync("window._opsDownloadCheck('receiving','final',6*1024**3,12*1024**3,false);");
+            await Check("$('op-percent-receiving').textContent==='50%'&&$('op-check-receiving').textContent==='6.00 GB / 12.00 GB verificados'&&$('op-eta-receiving').classList.contains('hidden')&&$('op-speed-receiving').classList.contains('hidden')",
+                "a conferência final não mostrou seu percentual ou manteve estimativas da rede");
+            await view.ExecuteScriptAsync("""
+                window.__discarded=[]; window.bridge.discardFailedTransfer=(...args)=>window.__discarded.push(args);
+                document.querySelector('#op-failed .op-dismiss').click(); $('confirm-ok').click();
+                """);
+            await Check("window.__discarded.length===1&&window.__discarded[0].join('/')==='failed/saved-failure'", "o botão da falha não solicitou a remoção confirmada");
+            await view.ExecuteScriptAsync("['failed','receiving','sending','move-ui','rename-ui'].forEach(window._opsRemove);");
             await view.ExecuteScriptAsync("window.__pauseCalls=[];window.bridge.toggleTransferPause=(...args)=>window.__pauseCalls.push(args);window._opsUploadBatch('pause-ui',['foto.jpg']);document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').click();window._opsUploadFileProgress('pause-ui',0,'paused',55,'Pausado');window._opsAdd('download-ui','download','foto.jpg');window._opsUpdate('download-ui','paused','Pausado');");
             await Check("window.__pauseCalls.length===1&&document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').textContent==='play_arrow'&&document.querySelector('#op-download-ui .transfer-pause-toggle').textContent==='play_arrow'&&document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').getAttribute('aria-label').includes('Retomar')", "o controle no ícone não pausou ou não exibiu a retomada");
             await view.ExecuteScriptAsync("window._opsTransferResumed('pause-ui',0)");
@@ -150,6 +205,54 @@ internal static partial class Program
             await view.ExecuteScriptAsync("_onDragLeave()");
             await Task.Delay(250);
             await Check("dragOverlay.getAttribute('aria-hidden')==='true'&&getComputedStyle(dragOverlay).visibility==='hidden'", "o indicador de arrastar não saiu da tela");
+
+            async Task LogRendererAsync(string phase)
+            {
+                await view.CallDevToolsProtocolMethodAsync("HeapProfiler.collectGarbage", "{}");
+                var dom = await view.CallDevToolsProtocolMethodAsync("Memory.getDOMCounters", "{}");
+                var heap = await view.CallDevToolsProtocolMethodAsync("Runtime.getHeapUsage", "{}");
+                long privateBytes = 0;
+                foreach (var process in environment.GetProcessInfos().Where(info => info.Kind == CoreWebView2ProcessKind.Renderer))
+                {
+                    using var renderer = Process.GetProcessById(process.ProcessId);
+                    privateBytes += renderer.PrivateMemorySize64;
+                }
+                Console.WriteLine($"TRANSFER_RENDERER {phase} privateBytes={privateBytes} dom={dom} heap={heap}");
+            }
+            await LogRendererAsync("before");
+            await view.ExecuteScriptAsync("""
+                window.__transferCount=6244;
+                _opsUploadBatch('long-run',Array.from({length:__transferCount},(_,i)=>'File-'+i+'.jpg'));
+                const start=performance.now();
+                for(let i=0;i<128;i++) _opsUploadFileProgress('long-run',i,'done',100,'Concluído');
+                window.__transferUpdatesMs=performance.now()-start;
+                """);
+            view.PostWebMessageAsJson(JsonSerializer.Serialize(new
+            {
+                kind = "transferProgress", functionName = "_opsUploadFileProgress",
+                args = new object[] { "long-run", 6243, "paused", 73, "Pausado" }
+            }));
+            await view.ExecuteScriptAsync("""
+                $('ops-body').scrollTop=$('ops-body').scrollHeight;
+                $('ops-body').dispatchEvent(new Event('scroll'));
+                """);
+            var deadline = Stopwatch.StartNew();
+            const string tailShown = "$('op-file-long-run-'+(__transferCount-1))?.dataset.fileStatus==='paused'";
+            while (deadline.Elapsed < TimeSpan.FromSeconds(3) && await view.ExecuteScriptAsync(tailShown) != "true") await Task.Delay(50);
+            var panel = await view.ExecuteScriptAsync("""
+                JSON.stringify({rows:document.querySelectorAll('#op-long-run .op-file-row').length,
+                    ms:__transferUpdatesMs, done:$('op-long-run').dataset.batchCompleted,
+                    end:$('op-file-long-run-'+(__transferCount-1))?.dataset.fileStatus,
+                    percent:$('op-file-percent-long-run-'+(__transferCount-1))?.textContent})
+                """);
+            Console.WriteLine("TRANSFER_PANEL " + panel);
+            await LogRendererAsync("after");
+            using var measured = JsonDocument.Parse(JsonSerializer.Deserialize<string>(panel)!);
+            var sample = measured.RootElement;
+            RequireSync(sample.GetProperty("rows").GetInt32() < 32 && sample.GetProperty("done").GetString() == "128" &&
+                sample.TryGetProperty("end", out var status) && status.GetString() == "paused" &&
+                sample.TryGetProperty("percent", out var percent) && percent.GetString() == "73%",
+                "o painel manteve milhares de linhas ou perdeu o progresso de uma linha fora da tela");
             RequireSync(!IsWindowVisible(host), "o teste exibiu uma janela");
             return TestOutcome.Pass();
         }

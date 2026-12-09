@@ -25,7 +25,7 @@ internal static class LocalSecretProtector
                 throw new InvalidOperationException("A credencial local excede o tamanho máximo permitido.");
             }
 
-            var protectedBytes = ProtectedData.Protect(plaintext, Entropy, DataProtectionScope.CurrentUser);
+            var protectedBytes = LocalDataProtection.Protect(plaintext, Entropy);
             try
             {
                 return Convert.ToBase64String(protectedBytes);
@@ -59,7 +59,7 @@ internal static class LocalSecretProtector
                 return false;
             }
 
-            plaintext = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.CurrentUser);
+            plaintext = LocalDataProtection.Unprotect(protectedBytes, Entropy);
             if (plaintext.Length == 0 || plaintext.Length > MaximumPlaintextBytes)
             {
                 return false;

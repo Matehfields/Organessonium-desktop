@@ -17,7 +17,9 @@ internal sealed partial class SharedStorageManager
             var activeFiles = active.Select(state => state.FileId).ToHashSet(StringComparer.Ordinal);
             var retainedThreads = active.Select(state => state.ThreadId).Concat(_catalog.Values.Select(row => row.ThreadId)).ToHashSet(StringComparer.Ordinal);
             var protectedFiles = _references.Values.Where(reference => reference.State == "live" && !reference.Scope.StartsWith("file:"))
-                .Select(reference => reference.FileId).ToHashSet(StringComparer.Ordinal);
+                .Select(reference => reference.FileId)
+                .Concat(_maintenance.ActiveReads.Values.SelectMany(payloads => payloads).Select(payload => payload.FileId))
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var pool in _catalog.Values.Where(row => row.OwnerId == OwnerId && payloadThreads.Contains(row.ThreadId)).ToArray())
             {
                 if (referencedThreads.Contains(pool.ThreadId) || _api.HasThreadWriter(pool.ThreadId) ||

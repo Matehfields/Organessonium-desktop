@@ -1,0 +1,133 @@
+name: Electron Desktop
+
+on:
+  workflow_call:
+    inputs:
+      target_ref:
+        type: string
+        required: false
+      package_installers:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  electron:
+    name: Electron ${{ matrix.rid }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            rid: win-x64
+          - runner: ubuntu-24.04
+            rid: linux-x64
+          - runner: macos-15
+            rid: osx-arm64
+          - runner: macos-15-intel
+            rid: osx-x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Configurar .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: global.json
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop-electron/package-lock.json
+
+      - name: Preparar mídia e ambiente gráfico no Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm
+
+      - name: Preparar mídia no macOS
+        if: runner.os == 'macOS'
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+
+      - name: Baixar ativos de mídia verificados no Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./release/Get-MediaAssets.ps1 -Repository ${{ github.repository }}
+
+      - name: Compilar e testar o backend C#
+        shell: pwsh
+        run: |
+          dotnet build Organessonium/Organessonium.ElectronBackend -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = './Organessonium/Organessonium.ElectronBackend/bin/Release/net10.0/Organessonium.ElectronBackend.dll'
+          dotnet $dll --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet $dll --verify-media-runtime
+          exit $LASTEXITCODE
+
+      - name: Instalar Electron e testar adaptadores
+        working-directory: desktop-electron
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          exit $LASTEXITCODE
+
+      - name: Testar a interface no Windows e macOS
+        if: runner.os != 'Linux'
+        working-directory: desktop-electron
+        run: npm run test:ui
+
+      - name: Testar a interface no Linux com Secret Service
+        if: runner.os == 'Linux'
+        working-directory: desktop-electron
+        run: |
+          if ! unshare --user true; then
+            electron_path="$(node -p 'require("electron")')"
+            sudo chown root:root "$(dirname "$electron_path")/chrome-sandbox"
+            sudo chmod 4755 "$(dirname "$electron_path")/chrome-sandbox"
+          fi
+          xvfb-run -a dbus-run-session -- bash -e -c '
+            isolated_config=$(mktemp -d)
+            export XDG_DATA_HOME="$isolated_config/data"
+            export XDG_CONFIG_HOME="$isolated_config/config"
+            export XDG_RUNTIME_DIR="$isolated_config/run"
+            mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+            printf "%s" os-ci-keyring | gnome-keyring-daemon --unlock --components=secrets
+            npm run test:ui -- --password-store=gnome-libsecret
+          '
+
+      - name: Compilar instalador Electron
+        if: inputs.package_installers
+        working-directory: desktop-electron
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build
+
+      - name: Disponibilizar instaladores do Electron
+        if: inputs.package_installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: organessonium-electron-${{ matrix.rid }}
+          path: |
+            artifacts/electron/${{ matrix.rid }}/*/dist/*-setup.exe
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.AppImage
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.deb
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.dmg
+            artifacts/electron/${{ matrix.rid }}/*/version.txt
+          if-no-files-found: error
+          retention-days: 14

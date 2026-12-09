@@ -6,7 +6,7 @@ using Organessonium.Models;
 
 namespace Organessonium.Services;
 
-internal sealed partial class SharedPayloadBatcher(SharedStorageManager storage, DiscordApiClient api, MetadataService metadata)
+internal sealed partial class SharedPayloadBatcher(DiscordApiClient api, MetadataService metadata)
 {
     private readonly ConcurrentDictionary<string, Lazy<Channel<Work[]>>> _queues = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim NetworkBodies = new(16, 16);
@@ -38,7 +38,6 @@ internal sealed partial class SharedPayloadBatcher(SharedStorageManager storage,
         token.ThrowIfCancellationRequested();
         foreach (var work in group)
         {
-            work.Part.SetTransportName(Guid.NewGuid().ToString("N") + ".bin");
             work.TrackedProduction = IsExpectedProduction(work.Reservation, work.Context.Role);
         }
         var queue = _queues.GetOrAdd(thread, id => new Lazy<Channel<Work[]>>(() =>
@@ -144,8 +143,12 @@ internal sealed partial class SharedPayloadBatcher(SharedStorageManager storage,
             { if (batch.All(item => item.Token.IsCancellationRequested)) send.Cancel(); })).ToArray();
         try
         {
+            var batchId = Guid.NewGuid().ToString("N");
+            for (var index = 0; index < batch.Count; index++)
+                batch[index].Part.SetTransportName(SharedBatchMetadata.AttachmentName(batchId, index));
             var plan = new StorageBatchPlan
             {
+                BatchId = batchId,
                 ThreadId = threadId,
                 Parts = batch.Select(work => new StorageBatchPart
                 {
@@ -158,19 +161,26 @@ internal sealed partial class SharedPayloadBatcher(SharedStorageManager storage,
                     SizeBytes = work.Part.Length
                 }).ToList()
             };
-            await storage.WriteRecordAsync(plan, null, api.PayloadLifetime);
+            var content = SharedBatchMetadata.Encode(metadata, plan);
+            if (content.Length > DiscordLimits.MessageContentCharacters && batch.Count > 1)
+            {
+                foreach (var smaller in batch.Chunk((batch.Count + 1) / 2))
+                    await SendBatchAsync(threadId, smaller);
+                return;
+            }
             foreach (var work in batch) _uncertain[(threadId, work.Reservation.VersionId, plan.BatchId)] = 0;
             DiscordMessageDto message;
             try
             {
                 message = await api.SendFilesMessageAsync(threadId,
-                    metadata.EncodePayloadReference("shared:v2 batch:" + plan.BatchId), batch.Select(work => work.Part).ToArray(),
+                    content, batch.Select(work => work.Part).ToArray(),
                     send.Token, batch[0].OnWait, serializeRoute: false,
                     onTransferActivity: batch[0].Activity, waitForTransientNetwork: true, uploadBodyGate: batch[0].BodyGate,
-                    uploadBodySharedGate: NetworkBodies);
+                    uploadBodySharedGate: NetworkBodies, nonce: plan.BatchId[..24]);
             }
             catch (DiscordApiException error) when (batch.Count > 1 && ForumUploader.IsAttachmentLimitRejection(error))
             {
+                foreach (var work in batch) _uncertain.TryRemove((threadId, work.Reservation.VersionId, plan.BatchId), out _);
                 var half = Math.Max(1, batch.Count / 2);
                 foreach (var smaller in batch.Chunk(half)) await SendBatchAsync(threadId, smaller);
                 return;
@@ -179,7 +189,7 @@ internal sealed partial class SharedPayloadBatcher(SharedStorageManager storage,
                 batch.Select(work => work.Context.ChunkIndex).ToArray(), batch.Select(work => work.Part).ToArray());
             var references = mapped.Select(chunk => new ChunkReference
             { Index = chunk.Index, MessageId = chunk.MessageId, AttachmentId = chunk.AttachmentId }).ToArray();
-            // Recovery matches the durable plan against the authenticated payload message and attachments.
+            // Recovery reads the authenticated part map from the message that owns the attachments.
             var failures = new Exception?[batch.Count];
             for (var index = 0; index < batch.Count; index++)
             {

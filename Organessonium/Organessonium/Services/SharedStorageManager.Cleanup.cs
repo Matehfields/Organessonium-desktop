@@ -7,7 +7,7 @@ namespace Organessonium.Services;
 
 internal sealed partial class SharedStorageManager
 {
-    internal async Task<StorageCleanupRecord> BeginCleanupAsync(AppEntry entry, CancellationToken token)
+    internal async Task<StorageCleanupRecord> BeginCleanupAsync(AppEntry entry, CancellationToken token, string? verifiedChannelId = null)
     {
         var request = new StorageCleanupRecord
         {
@@ -15,9 +15,10 @@ internal sealed partial class SharedStorageManager
             Scope = "file:" + entry.FileId,
             Payloads = Payloads(MetadataService.CreateFileMetadata(entry)),
             MetadataMessageId = entry.MetadataMessageId,
-            MetadataThreadId = await LocateMetadataAsync(entry, token)
+            MetadataThreadId = verifiedChannelId ?? await LocateMetadataAsync(entry, token)
         };
         await WriteRecordAsync(request, null, token);
+        TrackRequestedCleanup(request.OperationId);
         return request;
     }
 
@@ -69,9 +70,32 @@ internal sealed partial class SharedStorageManager
             .Select(payload => payload.ThreadId), token);
         // Keep the owner gate for one fresh reference proof shared by this batch.
         // CleanAsync still requires a durable release (or verifies that metadata was removed).
+        var metadataIds = requests.Where(request => NeedsCleanupRelease(request) &&
+                !request.Scope.StartsWith("upload:", StringComparison.Ordinal) && request.MetadataThreadId.Length > 0)
+            .GroupBy(request => request.MetadataThreadId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Select(request => request.MetadataMessageId).ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
+        var presentMetadata = new System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        void RememberMetadata(string thread, IReadOnlyList<DiscordMessageDto> messages)
+        {
+            // An empty list can mean the bot lacks access to history. It cannot prove deletion by itself.
+            if (messages.Count > 0 && metadataIds.TryGetValue(thread, out var ids))
+                presentMetadata[thread] = messages.Select(message => message.Id).Where(ids.Contains).ToHashSet(StringComparer.Ordinal);
+        }
         StoragePayloadVersion[] live;
         using (Diagnostics.DevelopmentDiagnostics.Begin("maintenance", "cleanup.reference-proof"))
-            live = await ReadCleanupReferencesAsync(token);
+            live = await ReadCleanupReferencesAsync(token, RememberMetadata);
+        var removedThreads = new HashSet<string>(StringComparer.Ordinal);
+        var unreadableThreads = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (channel, ids) in metadataIds)
+        {
+            if (ids.Count < 4 || presentMetadata.ContainsKey(channel)) continue;
+            try { RememberMetadata(channel, await _api.GetMessagesAsync(channel, null, token)); }
+            catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { removedThreads.Add(channel); }
+            catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.Forbidden) { unreadableThreads.Add(channel); }
+        }
+        bool? MetadataRemoved(StorageCleanupRecord request) => removedThreads.Contains(request.MetadataThreadId) ? true :
+            unreadableThreads.Contains(request.MetadataThreadId) ? false :
+            presentMetadata.TryGetValue(request.MetadataThreadId, out var present) ? !present.Contains(request.MetadataMessageId) : null;
         var journal = requests.Any(request => request.Payloads.Any(payload => payload.Storage?.Shared == true))
             ? await ReadJournalMessagesAsync(null, token) : null;
         var pools = new Dictionary<string, IReadOnlyList<DiscordMessageDto>>(StringComparer.Ordinal);
@@ -82,18 +106,26 @@ internal sealed partial class SharedStorageManager
             if (pools.Count == 4) pools.Remove(pools.Keys.First());
             return pools[thread] = messages;
         }
+        var catalogs = new Dictionary<string, StorageThreadRecord>(StringComparer.Ordinal);
+        async Task<StorageThreadRecord> ReadCatalog(StorageThreadRecord row) => catalogs.TryGetValue(row.ThreadId, out var current)
+            ? current : catalogs[row.ThreadId] = await ReloadCatalogAsync(row, token);
+        var proof = new CleanupBatchProof(live, journal, ReadPool, MetadataRemoved, ProtectedAttachments(live), ReadCatalog);
         foreach (var request in requests)
         {
             var cleaned = false;
-            try { cleaned = await CleanAsync(request, token, live, journal, ReadPool); }
+            try { cleaned = await CleanAsync(request, token, proof); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) when (continueOnFailure) { AppLogger.Error("SharedStorage.BatchCleanup", error); }
+            catch (Exception error) when (continueOnFailure)
+            {
+                foreach (var payload in request.Payloads) catalogs.Remove(payload.ThreadId);
+                AppLogger.Error("SharedStorage.BatchCleanup", error);
+            }
             Diagnostics.DevelopmentDiagnostics.Current?.Record("cleanup.result", "maintenance", new { cleaned });
             await onCompleted(request, cleaned);
         }
     }
 
-    internal async Task ReconcileAsync(CancellationToken token = default)
+    internal async Task ReconcileAsync(CancellationToken token = default, bool requestedOnly = false)
     {
         var deferUntilNextAction = false;
         var cancelledPools = new HashSet<string>(StringComparer.Ordinal);
@@ -116,11 +148,17 @@ internal sealed partial class SharedStorageManager
             {
                 await RefreshJournalAsync(lifetime.Token);
                 if (await ImportCancelledUploadsAsync(lifetime.Token)) await RefreshJournalAsync(lifetime.Token);
-                await RecoverOwnedMutationsAsync(lifetime.Token);
-                await RecoverOwnedReadsAsync(lifetime.Token);
-                foreach (var applied in _cleanups.Values.Where(request => _appliedCleanups.Contains(request.OperationId)))
+                var keys = requestedOnly ? RequestedCleanupKeys() : null;
+                var requested = _cleanups.Values.Where(request => keys == null || keys.Contains(CleanupKey(request.OperationId))).ToArray();
+                foreach (var applied in requested.Where(request => _appliedCleanups.Contains(request.OperationId)))
+                {
+                    TrackRequestedCleanup(applied.OperationId, completed: true);
                     NotifyCleanup(new(Completed: applied.OperationId));
-                var pending = _cleanups.Values.Where(request => !_appliedCleanups.Contains(request.OperationId)).ToArray();
+                }
+                var pending = requested.Where(request => !_appliedCleanups.Contains(request.OperationId)).ToArray();
+                var requestedFiles = requestedOnly ? pending.Select(request => request.FileId).ToHashSet(StringComparer.Ordinal) : null;
+                await RecoverOwnedMutationsAsync(lifetime.Token, requestedFiles: requestedFiles);
+                await RecoverOwnedReadsAsync(lifetime.Token, requestedFiles);
                 Diagnostics.DevelopmentDiagnostics.Current?.Record("cleanup.pending", "maintenance", new { count = pending.Length });
                 if (pending.Length > 0) NotifyCleanup(new(Pending: pending.Select(request => request.OperationId).ToArray()));
                 await CleanBatchAsync(pending, (request, cleaned) =>
@@ -128,7 +166,8 @@ internal sealed partial class SharedStorageManager
                     if (cleaned && request.Scope.StartsWith("upload:", StringComparison.Ordinal))
                         foreach (var payload in request.Payloads.Where(payload => payload.Storage?.Shared == true))
                             cancelledPools.Add(payload.ThreadId);
-                    var interested = NotifyCleanup(cleaned ? new(Completed: request.OperationId) : new(Waiting: true));
+                    var interested = NotifyCleanup(cleaned ? new(Completed: request.OperationId) :
+                        new(Waiting: true, WaitingFor: request.OperationId));
                     deferUntilNextAction |= !cleaned && interested;
                     return Task.CompletedTask;
                 }, lifetime.Token, continueOnFailure: false);
@@ -154,10 +193,15 @@ internal sealed partial class SharedStorageManager
         }
     }
 
-    private async Task<bool> CleanAsync(StorageCleanupRecord request, CancellationToken token,
-        StoragePayloadVersion[]? batchReferences = null,
-        IReadOnlyList<DiscordMessageDto>? batchJournal = null,
-        Func<string, Task<IReadOnlyList<DiscordMessageDto>>>? readPool = null)
+    private sealed record CleanupBatchProof(StoragePayloadVersion[] Live, IReadOnlyList<DiscordMessageDto>? Journal,
+        Func<string, Task<IReadOnlyList<DiscordMessageDto>>> ReadPool, Func<StorageCleanupRecord, bool?> MetadataRemoved,
+        HashSet<(string ThreadId, string MessageId, string AttachmentId)> Protected, Func<StorageThreadRecord, Task<StorageThreadRecord>> ReadCatalog);
+
+    private static HashSet<(string ThreadId, string MessageId, string AttachmentId)> ProtectedAttachments(IEnumerable<StoragePayloadVersion> live) =>
+        live.SelectMany(payload => payload.Attachments.Select(attachment =>
+            (payload.ThreadId, attachment.MessageId, attachment.AttachmentId))).ToHashSet();
+
+    private async Task<bool> CleanAsync(StorageCleanupRecord request, CancellationToken token, CleanupBatchProof? batch = null)
     {
         if (_appliedCleanups.Contains(request.OperationId)) return true;
         if (_mutations.Values.Any(mutation => mutation.Pending && mutation.FileId == request.FileId)) return false;
@@ -167,8 +211,13 @@ internal sealed partial class SharedStorageManager
             if (!request.Scope.StartsWith("upload:", StringComparison.Ordinal))
             {
                 if (string.IsNullOrWhiteSpace(request.MetadataThreadId) || string.IsNullOrWhiteSpace(request.MetadataMessageId)) return false;
-                try { await _api.GetMessageAsync(request.MetadataThreadId, request.MetadataMessageId, token); return false; }
-                catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { }
+                var removed = batch?.MetadataRemoved(request);
+                if (removed == false) return false;
+                if (removed == null)
+                {
+                    try { await _api.GetMessageAsync(request.MetadataThreadId, request.MetadataMessageId, token); return false; }
+                    catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { }
+                }
             }
             await ReleaseReferenceAsync(request.Scope, request.FileId, token);
             _references[request.Scope] = new StorageReferenceRecord { Scope = request.Scope, FileId = request.FileId, State = "released" };
@@ -176,13 +225,12 @@ internal sealed partial class SharedStorageManager
         foreach (var payload in request.Payloads.Where(payload => payload.Storage?.Shared == true && payload.VersionId.Length > 0))
         {
             var recovered = await RecoverPayloadReferencesAsync(payload.FileId, payload.VersionId, payload.ThreadId, token,
-                batchJournal, readPool != null ? await readPool(payload.ThreadId) : null);
+                batch?.Journal, batch != null ? await batch.ReadPool(payload.ThreadId) : null);
             payload.Attachments = payload.Attachments.Concat(recovered.Select(item => new AttachmentReference
             { MessageId = item.Reference.MessageId, AttachmentId = item.Reference.AttachmentId })).Distinct().ToList();
         }
-        var live = batchReferences ?? await ReadCleanupReferencesAsync(token);
-        var protectedAttachments = live.SelectMany(payload => payload.Attachments.Select(attachment =>
-            (payload.ThreadId, attachment.MessageId, attachment.AttachmentId))).ToHashSet();
+        var live = batch?.Live ?? await ReadCleanupReferencesAsync(token);
+        var protectedAttachments = batch?.Protected ?? ProtectedAttachments(live);
         foreach (var threadGroup in request.Payloads.GroupBy(payload => payload.ThreadId, StringComparer.Ordinal))
         {
             var shared = _catalog.Values.FirstOrDefault(row => row.ThreadId == threadGroup.Key);
@@ -190,9 +238,11 @@ internal sealed partial class SharedStorageManager
             {
                 _api.RegisterSharedThread(shared.ThreadId);
                 if (shared.OwnerId != OwnerId) return false; // Another device records intent, not a destructive PATCH.
-                shared = await ReloadCatalogAsync(shared, token);
-                var completedVersions = _references.Values.Where(reference => reference.State == "live")
-                    .SelectMany(reference => reference.Payloads).Where(payload => payload.FileId == request.FileId)
+                shared = batch == null ? await ReloadCatalogAsync(shared, token) : await batch.ReadCatalog(shared);
+                var completedVersions = _references.Values.Where(reference => reference.State == "live" &&
+                        reference.Scope.StartsWith("file:", StringComparison.Ordinal))
+                    .SelectMany(reference => reference.Payloads).Concat(live)
+                    .Where(payload => payload.FileId == request.FileId && payload.ThreadId == shared.ThreadId)
                     .Select(payload => payload.VersionId).ToHashSet(StringComparer.Ordinal);
                 var member = shared.Members.FirstOrDefault(member => member.FileId == request.FileId);
                 if (member != null && member.PendingVersions.Any(version => !completedVersions.Contains(version) &&
@@ -204,23 +254,15 @@ internal sealed partial class SharedStorageManager
                 foreach (var messages in threadGroup.SelectMany(payload => payload.Attachments).Distinct().GroupBy(reference => reference.MessageId))
                 {
                     if (messages.Key == shared.ControlMessageId) throw new InvalidDataException("A mensagem de controle não pode ser removida.");
-                    DiscordMessageDto message;
-                    try { message = await _api.GetMessageAsync(shared.ThreadId, messages.Key, token); }
-                    catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { continue; }
                     var remove = messages.Where(reference => !protectedAttachments.Contains((shared.ThreadId, reference.MessageId, reference.AttachmentId)))
                         .Select(reference => reference.AttachmentId).ToHashSet(StringComparer.Ordinal);
-                    var keep = message.Attachments.Where(attachment => !remove.Contains(attachment.Id)).Select(attachment => attachment.Id).ToArray();
                     if (messages.Any(reference => protectedAttachments.Contains((shared.ThreadId, reference.MessageId, reference.AttachmentId)))) return false;
-                    if (keep.Length == message.Attachments.Count) continue;
-                    if (keep.Length == 0)
+                    try
                     {
-                        // The same fresh/validated PATCH path is used before deleting a now empty message.
-                        await _api.PreserveMessageAttachmentsAsync(shared.ThreadId, message.Id, [], token,
-                            message.Attachments.Select(attachment => attachment.Id).ToArray());
-                        await _api.DeleteMessageAsync(shared.ThreadId, message.Id, token);
+                        if (await _api.RemoveMessageAttachmentsAsync(shared.ThreadId, messages.Key, remove, token))
+                            await _api.DeleteMessageAsync(shared.ThreadId, messages.Key, token);
                     }
-                    else await _api.PreserveMessageAttachmentsAsync(shared.ThreadId, message.Id, keep, token,
-                        message.Attachments.Select(attachment => attachment.Id).ToArray());
+                    catch (DiscordApiException error) when (error.StatusCode == HttpStatusCode.NotFound) { }
                 }
                 var changed = member?.PendingVersions.RemoveAll(version => request.Payloads.Any(payload => payload.VersionId == version)) > 0;
                 if (!live.Any(payload => payload.ThreadId == shared.ThreadId && payload.FileId == request.FileId))
@@ -240,15 +282,17 @@ internal sealed partial class SharedStorageManager
         }
         await WriteRecordAsync(new { schemaVersion = 1, entryType = "storageCleanupApplied", operationId = request.OperationId }, null, token);
         _appliedCleanups.Add(request.OperationId);
+        TrackRequestedCleanup(request.OperationId, completed: true);
         return true;
     }
 
-    private async Task<StoragePayloadVersion[]> ReadCleanupReferencesAsync(CancellationToken token)
+    private async Task<StoragePayloadVersion[]> ReadCleanupReferencesAsync(CancellationToken token,
+        Action<string, IReadOnlyList<DiscordMessageDto>>? onIndexRead = null)
     {
-        var live = (await ReadRemoteReferencesAsync(token)).Concat(_references.Values
+        var live = (await ReadRemoteReferencesAsync(token, onIndexRead)).Concat(_references.Values
             .Where(reference => reference.State == "live" && (reference.Scope.StartsWith("upload:", StringComparison.Ordinal) ||
                 reference.Scope.StartsWith("download:", StringComparison.Ordinal) || reference.Scope.StartsWith("preview:", StringComparison.Ordinal)))
-            .SelectMany(reference => reference.Payloads)).ToList();
+            .SelectMany(reference => reference.Payloads)).Concat(_maintenance.ActiveReads.Values.SelectMany(payloads => payloads)).ToList();
         foreach (var active in await new TransferStateRepository(_store.TransfersDirectory).LoadRecoverableAsync(token))
             if (active.TransferType == TransferTypes.Download && active.DownloadMetadata != null)
                 live.AddRange(Payloads(active.DownloadMetadata));
@@ -284,6 +328,7 @@ internal sealed partial class SharedStorageManager
         { MessageId = reference.MessageId, AttachmentId = reference.AttachmentId }));
         var request = new StorageCleanupRecord { FileId = transfer.FileId, Scope = "upload:" + transfer.TransferId, Payloads = [payload] };
         await WriteRecordAsync(request, null, token);
+        TrackRequestedCleanup(request.OperationId);
         await CompleteCleanupAsync(request, token);
     }
 }

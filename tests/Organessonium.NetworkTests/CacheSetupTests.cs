@@ -22,9 +22,12 @@ internal static partial class Program
         try
         {
             var previews = root.CreateSubdirectory("Previews");
-            await File.WriteAllTextAsync(Path.Combine(previews.FullName, "old.pdf"), "%PDF-legacy-private-data");
+            var legacy = Path.Combine(previews.FullName, "old.pdf");
+            await File.WriteAllTextAsync(legacy, "%PDF-legacy-private-data");
             var store = new SettingsStore(root);
-            RequireSync(!File.Exists(Path.Combine(previews.FullName, "old.pdf")), "a prévia antiga em claro foi mantida");
+            RequireSync(File.Exists(legacy), "a abertura esperou a varredura das prévias em disco");
+            await store.RemovePlaintextPreviewCacheAsync();
+            RequireSync(!File.Exists(legacy), "a migração em segundo plano manteve a prévia antiga em claro");
             var bytes = RandomNumberGenerator.GetBytes(3 * 1024 * 1024 + 71);
             var file = store.GetPreviewCacheFile("account-file", "full", "private.pdf");
             using (var input = new MemoryStream(bytes)) await EncryptedPreviewCache.StoreAsync(file, input);

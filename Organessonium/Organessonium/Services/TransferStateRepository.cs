@@ -40,6 +40,23 @@ public sealed class TransferStateRepository
         return active.Where(state => TransferStatuses.IsRecoverable(state.Status)).ToList();
     }
 
+    public async Task<IReadOnlyList<TransferState>> LoadFailedAsync(CancellationToken cancellationToken = default)
+    {
+        var entries = await LoadFromDirectoryAsync(FailedDirectory, cancellationToken);
+        return entries.Where(state => state.Status == TransferStatuses.Failed).ToList();
+    }
+
+    internal Task<TransferState?> LoadFailedByIdAsync(string transferId, CancellationToken token) =>
+        ReadStateAsync(FailedFile(transferId), token);
+
+    internal async Task DeleteFailedAsync(string transferId, CancellationToken token)
+    {
+        var sem = _locks.GetOrAdd(SafeId(transferId), _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(token);
+        try { File.Delete(FailedFile(transferId).FullName); }
+        finally { sem.Release(); }
+    }
+
     public async Task<TransferState?> LoadActiveByIdAsync(string transferId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(transferId))
@@ -74,38 +91,37 @@ public sealed class TransferStateRepository
         await MoveOutOfActiveAsync(state, keepHistory ? FailedFile(state.TransferId) : null, cancellationToken);
     }
 
-    public Task DeleteActiveAsync(string transferId)
+    public async Task DeleteActiveAsync(string transferId)
     {
-        TryDelete(ActiveFile(transferId));
-        return Task.CompletedTask;
+        var sem = _locks.GetOrAdd(SafeId(transferId), _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync();
+        try { TryDelete(ActiveFile(transferId)); }
+        finally { sem.Release(); }
     }
 
 
     private async Task MoveOutOfActiveAsync(TransferState state, FileInfo? destination, CancellationToken cancellationToken)
     {
-        var source = ActiveFile(state.TransferId);
         if (destination != null)
         {
             await SaveAsync(destination, state, cancellationToken);
         }
 
-        TryDelete(source);
+        await DeleteActiveAsync(state.TransferId);
     }
 
     private async Task SaveAsync(FileInfo file, TransferState state, CancellationToken cancellationToken)
     {
-        var sem = _locks.GetOrAdd(state.TransferId, _ => new SemaphoreSlim(1, 1));
+        var sem = _locks.GetOrAdd(SafeId(state.TransferId), _ => new SemaphoreSlim(1, 1));
         await sem.WaitAsync(cancellationToken);
         try
         {
             file.Directory?.Create();
             var temp = new FileInfo(file.FullName + ".tmp");
-            var json = JsonSerializer.Serialize(state, JsonOptions.WebIndented);
             await using (var stream = new FileStream(temp.FullName, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, true))
             {
-                await using var writer = new StreamWriter(stream);
-                await writer.WriteAsync(json.AsMemory(), cancellationToken);
-                await writer.FlushAsync(cancellationToken);
+                await JsonSerializer.SerializeAsync(stream, state, JsonOptions.WebIndented, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
                 if (state.TransferType == TransferTypes.Download && state.DownloadCheckpointVersion == TransferState.DirectDownloadVersion)
                     stream.Flush(flushToDisk: true);
             }
@@ -135,20 +151,25 @@ public sealed class TransferStateRepository
         return list;
     }
 
-    private static async Task<TransferState?> ReadStateAsync(FileInfo file, CancellationToken cancellationToken)
+    private async Task<TransferState?> ReadStateAsync(FileInfo file, CancellationToken cancellationToken)
     {
+        var sem = _locks.GetOrAdd(Path.GetFileNameWithoutExtension(file.Name), _ => new SemaphoreSlim(1, 1));
+        await sem.WaitAsync(cancellationToken);
         try
         {
+            if (!File.Exists(file.FullName)) return null;
             await using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, true);
             var state = await JsonSerializer.DeserializeAsync<TransferState>(stream, JsonOptions.Web, cancellationToken);
             state?.Normalize();
             return state;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             AppLogger.Error("TransferState.ReadInvalid", ex, file.FullName);
             return null;
         }
+        finally { sem.Release(); }
     }
 
     private FileInfo ActiveFile(string transferId) => new(Path.Combine(ActiveDirectory.FullName, SafeId(transferId) + ".json"));

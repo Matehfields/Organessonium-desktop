@@ -52,6 +52,11 @@ internal sealed partial class SharedStorageManager
                 }
             }
             if (pending.ThreadId.Length == 0) { StoreCreation(pending, remove: true); continue; }
+            if (await FindRecentUploadCatalogAsync(pending.StorageId, pending.ThreadId, token) != null)
+            {
+                StoreCreation(pending, remove: true);
+                continue;
+            }
             _api.RegisterSharedThread(pending.ThreadId);
             var created = await WriteRecordAsync(pending, null, token);
             pending.CatalogMessageId = created.Id; _catalog[pending.StorageId] = pending;
@@ -63,15 +68,49 @@ internal sealed partial class SharedStorageManager
     internal async Task<IReadOnlyList<ChunkReference>> RecoverChunksAsync(SharedStorageReservation reservation,
         string role, int count, CancellationToken token)
     {
+        var pool = await ReadUploadRecoveryAsync(reservation.ThreadId, token);
+        return ChunkReference.Validate(pool.Find(reservation, role, count).Select(part => part.Reference).ToArray(),
+            totalChunks: count, partial: true);
+    }
+
+    internal async Task<SharedUploadRecovery> ReadUploadRecoveryAsync(string threadId, CancellationToken token)
+    {
+        Dictionary<string, StorageBatchPlan> plans;
         await _gate.WaitAsync(token);
         try
         {
-            await RefreshJournalAsync(token);
-            var recovered = await RecoverPayloadReferencesAsync(reservation.FileId, reservation.VersionId, reservation.ThreadId, token);
-            return ChunkReference.Validate(recovered.Where(item => item.Part.Role == role && item.Part.Count == count)
-                .GroupBy(item => item.Part.Index).Select(group => group.Last().Reference).ToArray(), totalChunks: count, partial: true);
+            await LoadJournalSnapshotAsync(token);
+            plans = _plans.Values.Where(plan => plan.ThreadId == threadId).ToDictionary(plan => plan.BatchId, StringComparer.Ordinal);
         }
         finally { _gate.Release(); }
+
+        var parts = new List<(StorageBatchPart Part, ChunkReference Reference)>();
+        foreach (var message in await _api.GetMessagesAsync(threadId, null, token))
+        {
+            var plan = SharedBatchMetadata.Read(_metadata, message, threadId, plans);
+            if (plan != null) parts.AddRange(FindBatchAttachments(message, plan.Parts));
+        }
+        return new SharedUploadRecovery(parts.ToLookup(item => (item.Part.FileId, item.Part.VersionId, item.Part.Role)));
+    }
+
+    internal sealed class SharedUploadRecovery(ILookup<(string File, string Version, string Role),
+        (StorageBatchPart Part, ChunkReference Reference)> parts)
+    {
+        internal IEnumerable<(StorageBatchPart Part, ChunkReference Reference)> Find(SharedStorageReservation reservation,
+            string role, int count) => parts[(reservation.FileId, reservation.VersionId, role)]
+                .Where(item => item.Part.Count == count).DistinctBy(item => item.Part.Index);
+    }
+
+    private static IEnumerable<(StorageBatchPart Part, ChunkReference Reference)> FindBatchAttachments(
+        DiscordMessageDto message, IEnumerable<StorageBatchPart> parts)
+    {
+        foreach (var part in parts)
+        {
+            var attachment = message.Attachments.SingleOrDefault(attachment => attachment.FileName == part.Filename && attachment.Size == part.SizeBytes);
+            if (attachment == null) continue;
+            if (string.IsNullOrEmpty(attachment.Id)) throw new InvalidDataException("Uma confirmação remota está incompleta.");
+            yield return (part, new ChunkReference { Index = part.Index, MessageId = message.Id, AttachmentId = attachment.Id });
+        }
     }
 
     private async Task<List<(StorageBatchPart Part, ChunkReference Reference)>> RecoverPayloadReferencesAsync(
@@ -91,20 +130,11 @@ internal sealed partial class SharedStorageManager
             if (plan.ThreadId == threadId && plan.Parts.Any(part => part.FileId == fileId && part.VersionId == versionId)) plans[plan.BatchId] = plan;
         }
         var result = new List<(StorageBatchPart, ChunkReference)>();
-        if (plans.Count == 0) return result;
         foreach (var message in payloadMessages ?? await _api.GetMessagesAsync(threadId, null, token))
         {
-            if (message.Attachments.Count == 0) continue;
-            var label = _metadata.DecodePayloadReference(message.Content);
-            const string prefix = "shared:v2 batch:";
-            if (!label.StartsWith(prefix, StringComparison.Ordinal) || !plans.TryGetValue(label[prefix.Length..], out var plan)) continue;
-            foreach (var part in plan.Parts.Where(part => part.FileId == fileId && part.VersionId == versionId))
-            {
-                var attachment = message.Attachments.SingleOrDefault(attachment => attachment.FileName == part.Filename && attachment.Size == part.SizeBytes);
-                if (attachment == null) continue;
-                if (string.IsNullOrEmpty(attachment.Id)) throw new InvalidDataException("Uma confirmação remota está incompleta.");
-                result.Add((part, new ChunkReference { Index = part.Index, MessageId = message.Id, AttachmentId = attachment.Id }));
-            }
+            var plan = SharedBatchMetadata.Read(_metadata, message, threadId, plans);
+            if (plan != null) result.AddRange(FindBatchAttachments(message,
+                plan.Parts.Where(part => part.FileId == fileId && part.VersionId == versionId)));
         }
         return result;
     }

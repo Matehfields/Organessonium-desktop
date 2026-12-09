@@ -328,6 +328,7 @@ public partial class MainWindow : Window
 
     private async Task InitializeWebViewCoreAsync(Models.AppSettings settings)
     {
+        using var startup = Services.Diagnostics.DevelopmentDiagnostics.Begin("startup", "startup.webview");
         var options = new CoreWebView2EnvironmentOptions();
         if (settings.HardwareAcceleration == false)
         {

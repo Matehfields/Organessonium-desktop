@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+#if !ELECTRON
 using System.Windows.Threading;
+#endif
 
 namespace Organessonium.Services.Diagnostics;
 
@@ -44,7 +46,9 @@ internal static class DevelopmentDiagnostics
     }
 
     internal static void Signal(string kind, string area) => Current?.Signal(kind, area);
+#if !ELECTRON
     internal static void AttachDispatcher(Dispatcher dispatcher) => Current?.AttachDispatcher(dispatcher);
+#endif
     internal static DiagnosticOperation? Begin(string kind, string? label = null)
     {
         if (Current is not { Healthy: true } session) return null;

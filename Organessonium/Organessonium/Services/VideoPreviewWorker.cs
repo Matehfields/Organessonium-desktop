@@ -2,12 +2,15 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+#if !ELECTRON
+using Windows.Graphics.Imaging;
 using Windows.Media.Editing;
 using Windows.Media.MediaProperties;
 using Windows.Media.Transcoding;
 using Windows.Storage;
 using Windows.Storage.FileProperties;
 using Windows.Storage.Streams;
+#endif
 
 namespace Organessonium.Services;
 
@@ -19,6 +22,7 @@ public static class VideoPreviewWorker
     internal const long WorkingReservationBytes = 320L * 1024 * 1024;
     internal const int MaximumThumbnailBytes = 8 * 1024 * 1024;
     internal const long ThumbnailWorkingReservationBytes = 96L * 1024 * 1024;
+#if !ELECTRON
     private static readonly SemaphoreSlim WorkerGate = new(1, 1);
 
     internal static async Task<RamMediaPreview> GenerateAsync(FileInfo source, bool video,
@@ -114,21 +118,33 @@ public static class VideoPreviewWorker
             var source = await StorageFile.GetFileFromPathAsync(Path.GetFullPath(arguments[2]));
             using var output = new BoundedPreviewStream(arguments[1] == "thumbnail" ? MaximumThumbnailBytes : MaximumPreviewBytes);
             using var target = output.AsRandomAccessStream();
-            if (arguments[1] == "thumbnail")
+            if (arguments[1] == "thumbnail" && ThumbnailCache.IsImage(source.Name))
+            {
+                using var input = await source.OpenReadAsync();
+                var decoder = await BitmapDecoder.CreateAsync(input);
+                var scale = ThumbnailCache.ImageScale((int)decoder.PixelWidth, (int)decoder.PixelHeight);
+                using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+                    new BitmapTransform
+                    {
+                        ScaledWidth = (uint)Math.Max(1, Math.Round(decoder.PixelWidth * scale)),
+                        ScaledHeight = (uint)Math.Max(1, Math.Round(decoder.PixelHeight * scale))
+                    }, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb);
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, target);
+                encoder.SetSoftwareBitmap(bitmap);
+                await encoder.FlushAsync();
+            }
+            else if (arguments[1] == "thumbnail")
             {
                 byte[]? image = null;
-                if (!ThumbnailCache.IsImage(source.Name))
+                try
                 {
-                    try
-                    {
-                        var clip = await MediaClip.CreateFromFileAsync(source);
-                        var composition = new MediaComposition();
-                        composition.Clips.Add(clip);
-                        using var thumbnail = await composition.GetThumbnailAsync(TimeSpan.Zero, 512, 288, VideoFramePrecision.NearestFrame);
-                        image = await ThumbnailBytesAsync(thumbnail);
-                    }
-                    catch (Exception) { } // The Shell fallback remains available for unsupported media.
+                    var clip = await MediaClip.CreateFromFileAsync(source);
+                    var composition = new MediaComposition();
+                    composition.Clips.Add(clip);
+                    using var thumbnail = await composition.GetThumbnailAsync(TimeSpan.Zero, 512, 288, VideoFramePrecision.NearestFrame);
+                    image = await ThumbnailBytesAsync(thumbnail);
                 }
+                catch (Exception) { } // The Shell fallback remains available for unsupported media.
                 if (image == null)
                 {
                     using var thumbnail = await source.GetThumbnailAsync(ThumbnailMode.SingleItem, 512, ThumbnailOptions.ResizeThumbnail);
@@ -136,7 +152,7 @@ public static class VideoPreviewWorker
                     image = await ThumbnailBytesAsync(thumbnail);
                 }
                 if (image == null) throw new IOException("Miniatura indisponível.");
-                var square = ThumbnailCache.IsImage(source.Name) ? ThumbnailCache.CreateSquarePng(image) : ThumbnailCache.CreateSquareJpeg(image);
+                var square = ThumbnailCache.CreateSquareJpeg(image);
                 await output.WriteAsync(square);
                 CryptographicOperations.ZeroMemory(image);
                 CryptographicOperations.ZeroMemory(square);
@@ -199,6 +215,7 @@ public static class VideoPreviewWorker
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default) { Check(checked(Position + buffer.Length)); return base.WriteAsync(buffer, token); }
         protected override void Dispose(bool disposing) { if (disposing) CryptographicOperations.ZeroMemory(GetBuffer()); base.Dispose(disposing); }
     }
+#endif
 }
 
 public sealed class RamMediaPreview(byte[] bytes) : IDisposable

@@ -54,6 +54,7 @@ public partial class App
         _mainWindow?.AttachSyncHost(SyncHost);
         AppLogger.SyncEvent("Sync.Startup", background ? "background; no window" : "foreground");
         _desktopStarted.TrySetResult();
+        _ = _desktopStore.RemovePlaintextPreviewCacheAsync();
     }
 
     internal void OpenMainWindow()

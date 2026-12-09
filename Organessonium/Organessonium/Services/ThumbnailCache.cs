@@ -1,10 +1,14 @@
 using System.IO;
+#if !ELECTRON
 using System.Windows.Media.Imaging;
+#endif
 
 namespace Organessonium.Services;
 
 public static class ThumbnailCache
 {
+    internal const int ImageShortEdge = 200;
+    internal const int ImageMaxEdge = 2048;
     private const int MemoryEntryLimit = 128;
     private static readonly object MemorySync = new();
     private static readonly Dictionary<string, (string Value, LinkedListNode<string> Node)> Memory = new();
@@ -110,11 +114,14 @@ public static class ThumbnailCache
         MemoryOrder.Remove(value.Node);
     }
 
+#if !ELECTRON
     public static string? GenerateAndStore(string threadId, byte[] bytes)
     {
         try
         {
-            return Store(threadId, CreateSquarePng(bytes));
+            using var input = new MemoryStream(bytes);
+            var decoder = BitmapDecoder.Create(input, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            return Store(threadId, CreateImagePng(decoder.Frames[0]));
         }
         catch
         {
@@ -124,26 +131,9 @@ public static class ThumbnailCache
 
     public static byte[] CreateSquareJpeg(byte[] bytes)
     {
-        return CreateSquareEncoded(bytes, new JpegBitmapEncoder { QualityLevel = 88 });
-    }
-
-    public static byte[] CreateSquarePng(byte[] bytes)
-    {
-        return CreateSquareEncoded(bytes, new PngBitmapEncoder());
-    }
-
-    internal static byte[] CreateSquarePng(BitmapSource frame) => CreateSquareEncoded(frame, new PngBitmapEncoder());
-
-    private static byte[] CreateSquareEncoded(byte[] bytes, BitmapEncoder encoder)
-    {
         using var input = new MemoryStream(bytes);
         var decoder = BitmapDecoder.Create(input, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var frame = decoder.Frames[0];
-        return CreateSquareEncoded(frame, encoder);
-    }
-
-    private static byte[] CreateSquareEncoded(BitmapSource frame, BitmapEncoder encoder)
-    {
         var side = Math.Max(1, Math.Min(frame.PixelWidth, frame.PixelHeight));
         var crop = new CroppedBitmap(
             frame,
@@ -154,20 +144,30 @@ public static class ThumbnailCache
                 side));
         crop.Freeze();
 
-        BitmapSource source = crop;
-        if (side != 200)
-        {
-            var scale = 200.0 / side;
-            var transformed = new TransformedBitmap(crop, new System.Windows.Media.ScaleTransform(scale, scale));
-            transformed.Freeze();
-            source = transformed;
-        }
+        return Encode(crop, 200.0 / side, new JpegBitmapEncoder { QualityLevel = 88 });
+    }
 
+    internal static byte[] CreateImagePng(BitmapSource frame) =>
+        Encode(frame, ImageScale(frame.PixelWidth, frame.PixelHeight), new PngBitmapEncoder());
+
+    private static byte[] Encode(BitmapSource source, double scale, BitmapEncoder encoder)
+    {
+        if (scale != 1d)
+        {
+            var resized = new TransformedBitmap(source, new System.Windows.Media.ScaleTransform(scale, scale));
+            resized.Freeze();
+            source = resized;
+        }
         encoder.Frames.Add(BitmapFrame.Create(source));
         using var output = new MemoryStream();
         encoder.Save(output);
         return output.ToArray();
     }
+#endif
+
+    internal static double ImageScale(int width, int height) =>
+        Math.Min(1d, Math.Min((double)ImageShortEdge / Math.Min(width, height),
+            (double)ImageMaxEdge / Math.Max(width, height)));
 
     public static string? Store(string threadId, byte[] imageBytes)
     {

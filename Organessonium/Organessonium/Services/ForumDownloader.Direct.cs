@@ -1,5 +1,6 @@
 using System.IO;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using Organessonium.Models;
@@ -8,6 +9,10 @@ namespace Organessonium.Services;
 
 public sealed partial class ForumDownloader
 {
+    private const int DownloadCheckpointParts = 64;
+    private const long DownloadCheckpointBytes = 384L * 1024 * 1024;
+    private static readonly TimeSpan DownloadCheckpointInterval = TimeSpan.FromSeconds(8);
+
     private static async Task<FileInfo?> RecoverFinalizedDownloadAsync(TransferState state, AppEntry entry,
         Action<string> status, Action<DownloadProgress>? progress, CancellationToken token)
     {
@@ -23,9 +28,8 @@ public sealed partial class ForumDownloader
         }
         var file = new FileInfo(state.FinalFilePath!);
         if (file.Length != length || (entry.Checksums != null && state.DownloadSha256 != entry.Checksums.Sha256)) return null;
-        status("Verificando integridade do arquivo...");
-        progress?.Invoke(new DownloadProgress(99, "Verificando integridade do arquivo...", length, length, Assembling: true));
-        if (!await FileChecksums.MatchesAsync(file, state.DownloadSha256!, token)) return null;
+        var report = BeginDownloadVerification(length, status, progress);
+        if (!await FileChecksums.MatchesAsync(file, state.DownloadSha256!, token, report)) return null;
         if (entry.Encryption != null) EnsureExpectedPlaintextLength(file, entry.SizeBytes);
         status("Download concluído.");
         progress?.Invoke(new DownloadProgress(100, "Download concluído.", length, length, Assembling: true));
@@ -60,13 +64,15 @@ public sealed partial class ForumDownloader
         if (discovery == null && modern && state.DownloadReadyToFinalize && !File.Exists(partialPath) && File.Exists(finalPath) &&
             new FileInfo(finalPath).Length == layout.Length && PartialDownloadFile.IsDigest(state.DownloadSha256) &&
             (checksums == null || state.DownloadSha256 == checksums.Sha256) &&
-            state.Chunks.Count == parts.Count && state.Chunks.All(chunk => chunk.Downloaded) &&
-            await FileChecksums.MatchesAsync(new FileInfo(finalPath), state.DownloadSha256!, token))
+            state.Chunks.Count == parts.Count && state.Chunks.All(chunk => chunk.Downloaded))
         {
-            ReportVerification(layout.Length);
             var recovered = new FileInfo(finalPath);
-            if (encryption != null) EnsureExpectedPlaintextLength(recovered, expectedLength);
-            return recovered;
+            var report = BeginDownloadVerification(layout.Length, status, progress);
+            if (await FileChecksums.MatchesAsync(recovered, state.DownloadSha256!, token, report))
+            {
+                if (encryption != null) EnsureExpectedPlaintextLength(recovered, expectedLength);
+                return recovered;
+            }
         }
 
         var previous = state.Chunks.ToDictionary(chunk => chunk.Index);
@@ -97,17 +103,25 @@ public sealed partial class ForumDownloader
         var existed = modern && File.Exists(partialPath);
         using var file = new PartialDownloadFile(partialPath, finalPath, layout, modern || (checkpoint != null && File.Exists(partialPath)));
         using var checkpointGate = new SemaphoreSlim(1, 1);
-        var completedSinceSave = 0;
+        var lastCheckpoint = Stopwatch.GetTimestamp();
+        long bytesSinceCheckpoint = 0;
         var dirty = false;
         var awaitingFlush = new HashSet<int>();
         var confirmedThisRun = new HashSet<int>();
         long receivedBytes = 0;
+        var savedRegions = existed ? previous.Values.Where(chunk => chunk.Downloaded).ToArray() : [];
+        var remainingToCheck = savedRegions.Length;
+        var resumeBytes = savedRegions.Sum(chunk => Math.Max(0, chunk.LogicalSizeBytes));
+        long resumeBytesRead = 0;
+        var lastResumeProgress = Stopwatch.GetTimestamp();
         try
         {
             status("Verificando partes já gravadas...");
+            if (remainingToCheck > 0) ReportResumeProgress(complete: false);
             var initial = await PreparePartsAsync(parts);
             dirty = true;
-            await SaveCheckpointAsync(token);
+            await SaveCheckpointAsync(token, flushImportedParts: initial.Any(part =>
+                part.VerifiedDigest != null && !part.ReusedPartial));
             ValidateDestination(destination, totalLength, Math.Min(totalLength, PartialDownloadFile.AllocatedBytes(partialPath)));
             var attempts = encryption == null ? MaxChunkDownloadAttempts : MaxEncryptedPayloadDownloadAttempts;
             for (var pass = 0; pass < attempts; pass++)
@@ -129,12 +143,20 @@ public sealed partial class ForumDownloader
                         {
                             var chunk = state.Chunks[part.Index];
                             var region = layout.Regions[part.Index];
+                            dirty |= !part.ReusedPartial || chunk.Offset != region.Offset ||
+                                chunk.LogicalSizeBytes != region.Length || chunk.Sha256 != digest ||
+                                chunk.SizeBytes != part.Size || !string.IsNullOrWhiteSpace(chunk.TempChunkPath);
                             chunk.Offset = region.Offset; chunk.LogicalSizeBytes = region.Length;
                             chunk.Sha256 = digest; chunk.Downloaded = true; chunk.SizeBytes = part.Size;
                             confirmedThisRun.Add(chunk.Index);
+                            if (manager == null || part.ReusedPartial) return;
+
                             awaitingFlush.Add(chunk.Index);
-                            dirty = true;
-                            if (++completedSinceSave >= 4) await SaveCheckpointAsync(token);
+                            bytesSinceCheckpoint += region.Length;
+                            if (awaitingFlush.Count >= DownloadCheckpointParts ||
+                                bytesSinceCheckpoint >= DownloadCheckpointBytes ||
+                                Stopwatch.GetElapsedTime(lastCheckpoint) >= DownloadCheckpointInterval)
+                                await SaveCheckpointAsync(token);
                         }
                         finally { checkpointGate.Release(); }
                     }, completed, encryption, checksums, totalLength);
@@ -149,8 +171,8 @@ public sealed partial class ForumDownloader
                 if (layout.Regions.Count != references.Count) throw new InvalidDataException("A descoberta de partes ficou incompleta.");
                 layout.Validate(checksums);
 
-                ReportVerification(0);
-                var verified = await file.VerifyAsync(state.Chunks, checksums, null, token);
+                var reportVerification = BeginDownloadVerification(layout.Length, status, progress);
+                var verified = await file.VerifyAsync(state.Chunks, checksums, reportVerification, token);
                 if (verified.Invalid.Count != 0)
                 {
                     foreach (var index in verified.Invalid) { state.Chunks[index].Downloaded = false; state.Chunks[index].Sha256 = null; }
@@ -216,7 +238,10 @@ public sealed partial class ForumDownloader
                     (old.Offset != region.Offset || old.LogicalSizeBytes != region.Length))
                     throw new InvalidDataException("Os intervalos do checkpoint foram alterados.");
                 var digest = checksums?.Chunks[part.Index] ?? old?.Sha256;
-                var valid = existed && old?.Downloaded == true && await file.MatchesAsync(region, digest, token);
+                var checkExisting = existed && old?.Downloaded == true;
+                var reusedPartial = checkExisting && await file.MatchesAsync(region, digest, token, OnResumeBytesRead);
+                if (checkExisting && --remainingToCheck == 0) ReportResumeProgress(complete: true);
+                var valid = reusedPartial;
                 if (!valid && !string.IsNullOrWhiteSpace(old?.TempChunkPath) &&
                     PartialDownloadFile.IsDigest(digest) && File.Exists(old.TempChunkPath) &&
                     new FileInfo(old.TempChunkPath).Length == region.Length)
@@ -235,14 +260,18 @@ public sealed partial class ForumDownloader
                     }
                     finally { CryptographicOperations.ZeroMemory(buffer); }
                 }
-                prepared.Add(part with { VerifiedDigest = valid ? digest : null });
+                prepared.Add(part with { VerifiedDigest = valid ? digest : null, ReusedPartial = reusedPartial });
             }
             return prepared;
         }
 
-        async Task SaveCheckpointAsync(CancellationToken cancellation)
+        async Task SaveCheckpointAsync(CancellationToken cancellation, bool flushImportedParts = false)
         {
-            try { file.Flush(); }
+            try
+            {
+                if (manager != null && (awaitingFlush.Count != 0 || flushImportedParts))
+                    file.Flush();
+            }
             catch
             {
                 foreach (var index in awaitingFlush) { state.Chunks[index].Downloaded = false; state.Chunks[index].Sha256 = null; }
@@ -255,15 +284,40 @@ public sealed partial class ForumDownloader
                 state.PendingChunks = state.Chunks.Where(chunk => !chunk.Downloaded).Select(chunk => chunk.Index).ToList();
             }
             if (manager != null) await manager.SaveAsync(state, cancellation);
-            dirty = false; completedSinceSave = 0;
+            dirty = false;
+            bytesSinceCheckpoint = 0;
+            lastCheckpoint = Stopwatch.GetTimestamp();
             CleanupLegacyParts(state, knownParts, confirmedThisRun);
         }
-        void ReportVerification(long verified)
+
+        void OnResumeBytesRead(int count)
         {
-            const string message = "Verificando integridade do arquivo...";
-            status(message);
-            progress?.Invoke(new DownloadProgress(99, message, layout.Length, layout.Length, Assembling: true));
+            resumeBytesRead += count;
+            var now = Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(lastResumeProgress, now) < TimeSpan.FromMilliseconds(250)) return;
+            lastResumeProgress = now;
+            ReportResumeProgress(complete: false);
         }
+
+        void ReportResumeProgress(bool complete) => progress?.Invoke(new DownloadProgress(0,
+            "Conferindo partes salvas...", resumeBytesRead, resumeBytes, Assembling: true,
+            Verification: DownloadVerificationStage.Resume, VerificationComplete: complete));
+    }
+
+    private static Action<long>? BeginDownloadVerification(long totalBytes, Action<string> status, Action<DownloadProgress>? progress)
+    {
+        const string message = "Verificando integridade do arquivo...";
+        status(message);
+        if (progress == null) return null;
+        progress(new DownloadProgress(99, message, 0, totalBytes, Assembling: true, Verification: DownloadVerificationStage.Final));
+        var previous = Stopwatch.GetTimestamp();
+        return bytes =>
+        {
+            var now = Stopwatch.GetTimestamp();
+            if (bytes < totalBytes && Stopwatch.GetElapsedTime(previous, now) < TimeSpan.FromMilliseconds(250)) return;
+            previous = now;
+            progress(new DownloadProgress(99, message, bytes, totalBytes, Assembling: true, Verification: DownloadVerificationStage.Final));
+        };
     }
 
     private static void CleanupLegacyParts(TransferState state, IReadOnlyDictionary<int, Part> parts, IReadOnlySet<int> confirmed)

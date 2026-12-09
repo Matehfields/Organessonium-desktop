@@ -220,7 +220,8 @@ public sealed class SerialIndexService
     public async Task<(string MessageId, string Sha256)?> SaveStandaloneSerialAsync(
         FolderSerial serial,
         CancellationToken cancellationToken = default,
-        string preferredMessageId = "")
+        string preferredMessageId = "",
+        bool preserveRemoteSerials = false)
     {
         if (string.IsNullOrWhiteSpace(_settings.SerialChannelId))
         {
@@ -236,7 +237,7 @@ public sealed class SerialIndexService
             .Where(message => SerialMessageEnvelope.TryParse(message.Content, out var envelope, _metadataCodec) &&
                               envelope.FolderId.Equals(serial.FolderId, StringComparison.OrdinalIgnoreCase))
             .ToList();
-        if (serial.Children.Count == 0 && serial.Kind != FolderSerialKind.Favorites &&
+        if (!preserveRemoteSerials && serial.Children.Count == 0 && serial.Kind != FolderSerialKind.Favorites &&
             !serial.FolderId.Equals("synchronized", StringComparison.OrdinalIgnoreCase))
         {
             foreach (var message in existing)
@@ -271,7 +272,7 @@ public sealed class SerialIndexService
             try
             {
                 var envelope = SerialMessageEnvelope.EncodeNamed(serial.FolderId, serial.FolderName, hash);
-                var sent = current == null
+                var sent = current == null || preserveRemoteSerials
                     ? await _discord.SendFileMessageAsync(_settings.SerialChannelId, envelope, temporary, cancellationToken)
                     : await _discord.ReplaceFileMessageAsync(_settings.SerialChannelId, current.Id, envelope, temporary, cancellationToken);
                 preservedMessageId = sent.Id;
@@ -284,10 +285,9 @@ public sealed class SerialIndexService
 
         if (bytes != null) await WriteCachedAsync(serial.FolderId, bytes, cancellationToken);
         _loadedFolders[serial.FolderId] = _codec.DecodeFolder(rawBytes);
-        foreach (var duplicate in existing.Where(message => message.Id != preservedMessageId))
-        {
-            await TryDeleteRemoteSerialAsync(duplicate.Id, preservedMessageId, cancellationToken);
-        }
+        if (!preserveRemoteSerials)
+            foreach (var duplicate in existing.Where(message => message.Id != preservedMessageId))
+                await TryDeleteRemoteSerialAsync(duplicate.Id, preservedMessageId, cancellationToken);
         return (preservedMessageId, hash);
     }
 
@@ -343,7 +343,8 @@ public sealed class SerialIndexService
     public async Task<FolderIndexMapping> SaveFolderAsync(
         FolderSerial serial,
         FolderIndexMapping mapping,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool preserveRemoteSerials = false)
     {
         var previous = await ReadCachedFolderAsync(serial.FolderId, cancellationToken);
         var remoteMissing = await RequiresRemoteUploadAsync(mapping, cancellationToken);
@@ -373,7 +374,7 @@ public sealed class SerialIndexService
         try
         {
             var envelope = SerialMessageEnvelope.EncodeNamed(serial.FolderId, serial.FolderName, hash);
-            var message = remoteMissing
+            var message = remoteMissing || preserveRemoteSerials
                 ? await _discord.SendFileMessageAsync(_settings.SerialChannelId, envelope, temporary, cancellationToken)
                 : await _discord.ReplaceFileMessageAsync(_settings.SerialChannelId, mapping.SerialMessageId, envelope, temporary, cancellationToken);
             _verifiedRemoteSerialIds[serial.FolderId] = message.Id;

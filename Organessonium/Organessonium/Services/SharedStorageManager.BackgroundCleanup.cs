@@ -4,7 +4,8 @@ namespace Organessonium.Services;
 
 internal sealed partial class SharedStorageManager
 {
-    internal sealed record CleanupUpdate(IReadOnlyCollection<string>? Pending = null, string? Completed = null, bool Waiting = false);
+    internal sealed record CleanupUpdate(IReadOnlyCollection<string>? Pending = null, string? Completed = null,
+        bool Waiting = false, string? WaitingFor = null);
 
     internal IDisposable ObserveCleanup(Func<CleanupUpdate, bool> observer, CancellationToken token) =>
         new CleanupSubscription(_maintenance, observer, token);

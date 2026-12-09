@@ -39,7 +39,8 @@ public sealed partial class AppController
         if (!first.SharedAllocationPending)
         {
             var existing = pending.Where(index => tasks[index].PreparedTransfer is { Storage.Shared: true } state &&
-                state.ThreadId == first.ThreadId).ToList();
+                state.ThreadId == first.ThreadId)
+                .OrderBy(index => tasks[index].PreparedTransfer!.PendingChunks.Count > 0).ToList();
             if (await registry.SharedStorage.ValidateUploadPoolAsync(existing.Select(index => tasks[index].PreparedTransfer!).ToArray(), token))
                 return existing;
             foreach (var index in existing)
@@ -61,6 +62,8 @@ public sealed partial class AppController
             state.ThreadId = reservation.ThreadId; state.Storage = reservation.Layout;
             state.PayloadLayoutVersion = TransferPayloadLayouts.SharedStorage; state.SharedAllocationPending = false;
             await _transferManager.SaveAsync(state, cancellation);
+            // This version has never transmitted in this destination, including queued work from a previous session.
+            tasks[index] = tasks[index] with { Resuming = false };
         });
         return allocated;
     }

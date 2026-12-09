@@ -124,8 +124,8 @@ public sealed partial class AppRegistry
 
             RemoveEntry(sourceEntries, entry);
             ReplaceEntry(destinationEntries, detailed);
-            _store.CacheFolderEntries(sourceFolderId, sourceEntries);
-            _store.CacheFolderEntries(destinationFolderId, destinationEntries);
+            _store.CacheFolderEntries(sourceFolderId, sourceEntries, serialChanged: sourceMapping != null);
+            _store.CacheFolderEntries(destinationFolderId, destinationEntries, serialChanged: true);
             RecordDescriptors(destinationEntries);
             if (sourceMapping != null)
                 await SynchronizeFolderSerialAsync(sourceFolderId, entry.Path, sourceEntries, cancellationToken);
@@ -141,7 +141,7 @@ public sealed partial class AppRegistry
             {
                 var path = PathRules.ChildPath(detailed);
                 var children = await LoadCachedFolderAsync(detailed.FolderId, path, cancellationToken);
-                _store.CacheFolderEntries(detailed.FolderId, children);
+                _store.CacheFolderEntries(detailed.FolderId, children, serialChanged: true);
                 await SynchronizeFolderSerialAsync(detailed.FolderId, path, children, cancellationToken);
             }
 
@@ -174,22 +174,56 @@ public sealed partial class AppRegistry
             try
             {
                 var message = await _discord.GetMessageAsync(channel, entry.MetadataMessageId, cancellationToken);
-                var envelope = await _metadata.ReadEnvelopeAsync(message, cancellationToken);
-                var detailed = envelope == null ? null : _metadata.ToAppEntry(envelope);
-                if (detailed == null || !SameEntryIdentity(detailed, entry))
-                    throw new InvalidOperationException("A mensagem de metadados não identifica o item selecionado.");
-                detailed.ParentFolderId ??= entry.ParentFolderId;
-                if (NormalizeFolderId(detailed.ParentFolderId) != NormalizeFolderId(entry.ParentFolderId))
-                    throw new InvalidOperationException("A pasta do item mudou no servidor. Atualize a lista antes de continuar.");
-                if (detailed.Type == "file" && detailed.SizeBytes > 0 && detailed.LogicalChunkCount == 0)
-                    throw new InvalidOperationException("Os metadados não contêm os chunks do arquivo; nenhuma exclusão foi realizada.");
-                if (detailed.Type == "folder") detailed.ThreadId = entry.ThreadId;
-                detailed.Path = entry.Path;
-                return (detailed, channel);
+                return (await VerifyLibrarySourceAsync(entry, message, cancellationToken), channel);
             }
             catch (DiscordApiException ex) when ((int)ex.StatusCode == 404) { }
         }
         return null;
+    }
+
+    internal async Task<IReadOnlyDictionary<string, (AppEntry Entry, string ChannelId)>> FindLibraryDeletionSourcesAsync(
+        IReadOnlyList<AppEntry> files, CancellationToken token)
+    {
+        var verified = new System.Collections.Concurrent.ConcurrentDictionary<string, (AppEntry, string)>(StringComparer.Ordinal);
+        var folders = files.GroupBy(file => NormalizeFolderId(file.ParentFolderId), StringComparer.OrdinalIgnoreCase)
+            .Where(folder => folder.Count() >= 4);
+        await Parallel.ForEachAsync(folders, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token }, async (folder, cancellation) =>
+        {
+            if (!_mappings.TryGetValue(folder.Key, out var mapping)) return;
+            var targets = folder.DistinctBy(file => file.MetadataMessageId).ToDictionary(file => file.MetadataMessageId, StringComparer.Ordinal);
+            var oldest = targets.Keys.Select(Snowflake).Min();
+            IReadOnlyList<DiscordMessageDto> messages;
+            try
+            {
+                messages = await _discord.GetMessagesAsync(mapping.ThreadId, null, cancellation,
+                    stopAtMessageId: oldest > 0 ? oldest : null);
+            }
+            catch (DiscordApiException error) when ((int)error.StatusCode == 404) { return; }
+
+            foreach (var message in messages)
+                if (targets.TryGetValue(message.Id, out var file))
+                {
+                    try { verified[message.Id] = (await VerifyLibrarySourceAsync(file, message, cancellation), mapping.ThreadId); }
+                    catch (InvalidOperationException) { /* The individual path handles invalid metadata without blocking its siblings. */ }
+                }
+        });
+        return verified;
+    }
+
+    private async Task<AppEntry> VerifyLibrarySourceAsync(AppEntry entry, DiscordMessageDto message, CancellationToken cancellationToken)
+    {
+        var envelope = await _metadata.ReadEnvelopeAsync(message, cancellationToken);
+        var detailed = envelope == null ? null : _metadata.ToAppEntry(envelope);
+        if (detailed == null || !SameEntryIdentity(detailed, entry))
+            throw new InvalidOperationException("A mensagem de metadados não identifica o item selecionado.");
+        detailed.ParentFolderId ??= entry.ParentFolderId;
+        if (NormalizeFolderId(detailed.ParentFolderId) != NormalizeFolderId(entry.ParentFolderId))
+            throw new InvalidOperationException("A pasta do item mudou no servidor. Atualize a lista antes de continuar.");
+        if (detailed.Type == "file" && detailed.SizeBytes > 0 && detailed.LogicalChunkCount == 0)
+            throw new InvalidOperationException("Os metadados não contêm os chunks do arquivo; nenhuma exclusão foi realizada.");
+        if (detailed.Type == "folder") detailed.ThreadId = entry.ThreadId;
+        detailed.Path = entry.Path;
+        return detailed;
     }
 
     private async Task<List<AppEntry>> LoadStandaloneTrashSourceAsync(string folderId, string path, CancellationToken cancellationToken)

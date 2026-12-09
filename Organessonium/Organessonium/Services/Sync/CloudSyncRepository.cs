@@ -5,8 +5,10 @@ using System.Text;
 using System.Text.Json;
 using Organessonium.Models;
 using Organessonium.Services.MetadataEncryption;
+#if !ELECTRON
 using Windows.Storage;
 using Windows.Storage.FileProperties;
+#endif
 
 namespace Organessonium.Services.Sync;
 
@@ -443,19 +445,30 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
         var thumbnail = new FileInfo(Path.Combine(directory.FullName, safeFile + "-preview.jpg"));
         try
         {
-            // Shell thumbnail is native and does not initialize WPF/WebView2.
             var extension = Path.GetExtension(Path.GetFileName(payload.Name));
             if (extension.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
             var named = new FileInfo(Path.Combine(directory.FullName, safeFile + extension));
             File.Move(source.FullName, named.FullName, true);
             try
             {
-                var storage = await StorageFile.GetFileFromPathAsync(named.FullName);
-                using var image = await storage.GetThumbnailAsync(ThumbnailMode.SingleItem, 320, ThumbnailOptions.ResizeThumbnail).AsTask(token);
-                if (image == null || image.Type != ThumbnailType.Image || image.Size == 0) return null;
-                await using var input = image.AsStreamForRead();
-                await using var output = thumbnail.Create();
-                await input.CopyToAsync(output, token);
+#if !ELECTRON
+                if (payload.MimeType.StartsWith("image/"))
+#endif
+                {
+                    using var preview = await VideoPreviewGenerator.CreateThumbnailAsync(named, token);
+                    await File.WriteAllBytesAsync(thumbnail.FullName, preview.Bytes, token);
+                }
+#if !ELECTRON
+                else
+                {
+                    var storage = await StorageFile.GetFileFromPathAsync(named.FullName);
+                    using var image = await storage.GetThumbnailAsync(ThumbnailMode.SingleItem, 320, ThumbnailOptions.ResizeThumbnail).AsTask(token);
+                    if (image == null || image.Type != ThumbnailType.Image || image.Size == 0) return null;
+                    await using var input = image.AsStreamForRead();
+                    await using var output = thumbnail.Create();
+                    await input.CopyToAsync(output, token);
+                }
+#endif
             }
             finally { File.Move(named.FullName, source.FullName, true); }
             var context = new EncryptedPayloadContext(payload.FileId, payload.Encryption!, EncryptedPayloadRoles.Preview, 0, 1);

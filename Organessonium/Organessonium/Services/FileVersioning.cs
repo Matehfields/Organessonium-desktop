@@ -29,11 +29,11 @@ public static class FileVersioning
         return entry;
     }
 
-    public static void PreservePrevious(AppEntry previous, AppEntry next, string now)
+    public static void PreservePrevious(AppEntry previous, AppEntry next, string now, bool preserveFileTimestamps = false)
     {
         if (previous.FileId != next.FileId)
             throw new InvalidDataException("A nova versão deve manter o fileId do arquivo.");
-        var snapshot = Clone(MetadataService.CreateFileMetadata(previous));
+        var snapshot = Clone(MetadataService.CreateFileMetadata(previous, preserveFileTimestamps));
         var history = snapshot.Versions ?? [];
         snapshot.Versions = null;
         snapshot.Trash = null;

@@ -8,7 +8,8 @@ public sealed partial class AppRegistry
     private readonly ConcurrentDictionary<string, byte> _publishingLibraryFolders = new(StringComparer.OrdinalIgnoreCase);
     private long _libraryPublicationRevision;
 
-    internal async Task<List<AppEntry>> ApplyLibraryRelocationsAsync(LibraryMutation job, Action checkpoint, CancellationToken token)
+    internal async Task<List<AppEntry>> ApplyLibraryRelocationsAsync(LibraryMutation job, Action checkpoint, CancellationToken token,
+        Func<string, int, int, Task>? progress = null)
     {
         await using var priority = SharedStorage.PrioritizeMutations();
         await using var batch = BeginSerialBatch();
@@ -40,9 +41,19 @@ public sealed partial class AppRegistry
         var affectedFolders = moves.SelectMany(move => new[] { NormalizeFolderId(move.Source.ParentFolderId), NormalizeFolderId(move.Destination.ParentFolderId) })
             .Concat(moves.Where(move => move.Destination.Type == "folder").Select(move => move.Destination.FolderId))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var lastProgress = Environment.TickCount64;
+        Task ReportAsync(string stage, int done, int total)
+        {
+            if (progress == null || (done > 0 && done < total && Environment.TickCount64 - lastProgress < 250))
+                return Task.CompletedTask;
+            lastProgress = Environment.TickCount64;
+            return progress(stage, done, total);
+        }
         try
         {
             var recovery = new Dictionary<string, List<AppEntry>>(StringComparer.OrdinalIgnoreCase);
+            var publishedCount = 0;
+            await ReportAsync("metadata", 0, moves.Count);
             foreach (var move in moves)
             {
                 var claim = await SharedStorage.AcquireMetadataMutationAsync(move.Source, token, LibraryOperationClaim(job, move.Source));
@@ -73,21 +84,26 @@ public sealed partial class AppRegistry
                     await SendFolderEntryAsync(destination, move.Destination, token, nonce: job.RemoteMessageId.Length == 0 ? null :
                         LibraryOperationNonce(job.OperationId, move.Source.MetadataMessageId));
                 }
+                await ReportAsync("metadata", ++publishedCount, moves.Count);
             }
             checkpoint();
 
             if (!job.SerialPublished)
             {
+                await ReportAsync("index", 0, 0);
                 await WriteLibrarySerialsAsync(moves.Select(move => new LibraryChange(move.Source, move.Destination)).ToList(), token);
                 job.SerialPublished = true;
                 checkpoint();
             }
 
             // Both indices point to readable metadata before the previous messages are removed.
+            var removed = 0;
+            await ReportAsync("move", 0, moves.Count);
             foreach (var move in moves)
             {
                 try { await _metadata.DeleteEntryAsync(_discord, move.SourceChannelId, move.Source, token); }
                 catch (DiscordApiException error) when ((int)error.StatusCode == 404) { }
+                await ReportAsync("move", ++removed, moves.Count);
             }
 
             var previousFavorites = await _serials.LoadStandaloneSerialAsync(
@@ -179,6 +195,21 @@ public sealed partial class AppRegistry
         return _metadata.ToFolderEntries(envelopes, mapping.FolderId, path, MappingSnapshot());
     }
 
+    internal async Task DeleteVerifiedLibraryFileAsync(AppEntry file, string channelId, CancellationToken token)
+    {
+        await using var write = channelId == _settings.NamesChannelId ? null : await _discord.AcquireThreadWriteAsync(channelId, token);
+        try { await _metadata.DeleteEntryAsync(_discord, channelId, file, token); }
+        catch (DiscordApiException error) when ((int)error.StatusCode == 404) { }
+        await RemoveCachedDeletedLibraryFileAsync(file, token);
+    }
+
+    internal async Task RemoveCachedDeletedLibraryFileAsync(AppEntry file, CancellationToken token)
+    {
+        await _entryMutationGate.WaitAsync(token);
+        try { _store.DeleteCachedFolderFile(NormalizeFolderId(file.ParentFolderId), file.MetadataMessageId); }
+        finally { _entryMutationGate.Release(); }
+    }
+
     internal async Task PublishPendingDeletionSerialsAsync(LibraryMutation job, Action checkpoint, CancellationToken token)
     {
         if (job.SerialPublished) return;
@@ -250,7 +281,7 @@ public sealed partial class AppRegistry
             }
             foreach (var (folderId, entries) in contents)
             {
-                _store.CacheFolderEntries(folderId, entries);
+                _store.CacheFolderEntries(folderId, entries, serialChanged: _mappings.ContainsKey(folderId));
                 RecordDescriptors(entries);
             }
         }

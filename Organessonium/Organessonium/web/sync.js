@@ -60,7 +60,7 @@
             ['ignore', text('Não propagar exclusões automaticamente', 'Do not propagate deletions automatically')]
         ], binding?.deletionPolicy || 'ask'));
         field(text('Atualizar automaticamente versões vindas da nuvem', 'Automatically apply cloud-only updates'), input('sync-remote-auto', binding?.automaticRemoteUpdates ?? false, 'checkbox'));
-        if (!binding) field(text('Iniciar sincronização com o Windows', 'Start synchronization with Windows'), input('sync-folder-startup', false, 'checkbox'));
+        if (!binding) field(text('Iniciar sincronização ao entrar no sistema', 'Start synchronization at login'), input('sync-folder-startup', false, 'checkbox'));
         const help = document.createElement('p'); help.className = 'sync-help'; help.textContent = text('Alterações concorrentes são preservadas. Links e junctions não são sincronizados.', 'Concurrent changes are preserved. Links and junctions are not synchronized.'); body.append(help);
         actions.append(button(text('Cancelar', 'Cancel'), close), button(text('Salvar vínculo', 'Save binding'), () => {
             if (!path.value || !byId('sync-folder-name').value.trim()) { path.focus(); return; }

@@ -1,5 +1,7 @@
 using System.Text.RegularExpressions;
+#if !ELECTRON
 using Windows.UI.ViewManagement;
+#endif
 
 namespace Organessonium.Services;
 
@@ -7,6 +9,9 @@ public static class WindowsAccentService
 {
     public const string DefaultColor = "#0078D4";
 
+#if ELECTRON
+    public static string Read() => DefaultColor;
+#else
     public static UISettings? TryCreate()
     {
         try { return new UISettings(); }
@@ -22,6 +27,7 @@ public static class WindowsAccentService
         }
         catch { return DefaultColor; }
     }
+#endif
 
     public static string NormalizeColor(string? value) =>
         Regex.IsMatch(value ?? "", "^#[0-9a-fA-F]{6}$") ? value!.ToUpperInvariant() : DefaultColor;

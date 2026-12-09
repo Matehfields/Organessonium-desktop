@@ -34,7 +34,7 @@ internal static class EncryptedPreviewCache
     public static async Task StoreAsync(FileInfo target, Stream input, CancellationToken cancellation = default)
     {
         var key = RandomNumberGenerator.GetBytes(32);
-        var wrapped = ProtectedData.Protect(key, null, DataProtectionScope.CurrentUser);
+        var wrapped = LocalDataProtection.Protect(key, null);
         var header = new byte[28 + wrapped.Length];
         Magic.CopyTo(header);
         BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(8), input.Length);
@@ -122,7 +122,7 @@ internal static class EncryptedPreviewCache
                 _viewLength = count ?? _length;
                 if (start < 0 || _viewLength < 0 || start > _length - _viewLength)
                     throw new ArgumentOutOfRangeException(nameof(start));
-                key = ProtectedData.Unprotect(_header.AsSpan(20, wrappedLength).ToArray(), null, DataProtectionScope.CurrentUser);
+                key = LocalDataProtection.Unprotect(_header.AsSpan(20, wrappedLength).ToArray(), null);
                 _aes = new AesGcm(key, 16);
                 if (_length == 0) LoadBlock(0);
             }

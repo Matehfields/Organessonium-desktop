@@ -77,7 +77,7 @@ public sealed partial class AppRegistry
             await SendFolderEntryAsync(parent, folder, token);
             var entries = _store.LoadCachedEntriesForFolder(NormalizeFolderId(folder.ParentFolderId));
             ReplaceEntry(entries, folder);
-            _store.CacheFolderEntries(NormalizeFolderId(folder.ParentFolderId), entries);
+            _store.CacheFolderEntries(NormalizeFolderId(folder.ParentFolderId), entries, serialChanged: true);
             RecordDescriptors(entries);
             await SynchronizeFolderSerialAsync(NormalizeFolderId(folder.ParentFolderId), folder.Path, entries, token);
             await ArchiveFolderThreadAsync(parent.ThreadId, token);

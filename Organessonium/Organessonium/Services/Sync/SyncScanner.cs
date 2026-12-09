@@ -1,11 +1,15 @@
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using Organessonium.Models;
 
 namespace Organessonium.Services.Sync;
 
 public static class SyncPaths
 {
+    internal static string FromLocal(string root, string path) => Path.GetRelativePath(root, path)
+        .Replace(Path.DirectorySeparatorChar, '/');
+
     public static string Relative(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.Contains('\\') || path.StartsWith('/') ||
@@ -16,10 +20,10 @@ public static class SyncPaths
         {
             var stem = part.Split('.')[0].ToUpperInvariant();
             if (part is "" or "." or ".." || part.EndsWith(' ') || part.EndsWith('.') ||
-                part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                part.IndexOfAny(['<', '>', '"', '|', '?', '*']) >= 0 || part.Any(c => c < ' ') ||
                 stem is "CON" or "PRN" or "AUX" or "NUL" ||
                 (stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && stem[3] is >= '1' and <= '9'))
-                throw new InvalidDataException("Caminho remoto não pode ser escrito com segurança no Windows.");
+                throw new InvalidDataException("Caminho incompatível com a sincronização entre sistemas.");
         }
         return string.Join('/', parts);
     }
@@ -29,11 +33,12 @@ public static class SyncPaths
         relative = Relative(relative);
         var normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var target = Path.GetFullPath(Path.Combine(normalizedRoot, relative.Replace('/', Path.DirectorySeparatorChar)));
-        if (!target.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        if (!target.StartsWith(normalizedRoot, DesktopPaths.Comparison))
             throw new InvalidDataException("O caminho sai da pasta sincronizada.");
         // Check existing ancestors too: a valid textual path can still escape through a junction.
         var cursor = new DirectoryInfo(Path.GetDirectoryName(target)!);
-        while (cursor != null && (cursor.FullName + Path.DirectorySeparatorChar).StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        while (cursor != null && (Path.TrimEndingDirectorySeparator(cursor.FullName) + Path.DirectorySeparatorChar)
+            .StartsWith(normalizedRoot, DesktopPaths.Comparison))
         {
             if (cursor.Exists && cursor.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 throw new IOException("Links e junctions não são sincronizados.");
@@ -45,6 +50,7 @@ public static class SyncPaths
     }
 
     public static bool Excluded(string name) => name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase) || name.StartsWith("~$", StringComparison.Ordinal) ||
         name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".organessonium-", StringComparison.OrdinalIgnoreCase);
 }
@@ -92,6 +98,7 @@ public sealed class SyncScanner
             }
         }
         var complete = true;
+        var visited = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         while (queue.TryPop(out var current))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -100,7 +107,7 @@ public sealed class SyncScanner
             {
                 if (current != directory && current is DirectoryInfo sub && !current.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 {
-                    var path = SyncPaths.Relative(Path.GetRelativePath(root, current.FullName).Replace('\\', '/'));
+                    var path = SyncPaths.Relative(SyncPaths.FromLocal(root, current.FullName));
                     if (path.Split('/').Any(SyncPaths.Excluded)) continue;
                     entries[path] = new(path, "directory", 0, 0, "directory");
                 }
@@ -111,7 +118,15 @@ public sealed class SyncScanner
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (child.Attributes.HasFlag(FileAttributes.ReparsePoint) || SyncPaths.Excluded(child.Name)) continue;
-                var relative = SyncPaths.Relative(Path.GetRelativePath(root, child.FullName).Replace('\\', '/'));
+                string relative;
+                try { relative = SyncPaths.Relative(SyncPaths.FromLocal(root, child.FullName)); }
+                catch (InvalidDataException) { complete = false; continue; }
+                var canonical = relative.Normalize(NormalizationForm.FormC);
+                if (visited.TryGetValue(canonical, out var first) && !string.Equals(first, relative, StringComparison.Ordinal))
+                {
+                    return new SyncScan(entries, busy, false);
+                }
+                visited[canonical] = relative;
                 if (child is DirectoryInfo subdirectory)
                 {
                     entries[relative] = new SyncLocalFile(relative, "directory", 0, 0, "directory");

@@ -34,6 +34,7 @@ internal static class WebMessagePolicy
         ["copyFile"] = "S", ["downloadVersion"] = "SS", ["startUpload"] = "", ["startFolderUpload"] = "",
         ["resolveUploadConflict"] = "SSB", ["cancelTransfers"] = "S", ["cancelUploadFile"] = "SN",
         ["toggleTransferPause"] = "SN", ["resumeTransfers"] = "", ["failInterruptedTransfers"] = "",
+        ["discardFailedTransfer"] = "SS",
         ["startDownload"] = "SS", ["deleteApp"] = "SSb", ["deleteItems"] = "SB", ["emptyTrash"] = "",
         ["restoreTrash"] = "", ["restoreItems"] = "S", ["saveMarkdown"] = "SSSSSS", ["uploadMarkdownImage"] = "SS",
         ["uploadMarkdownImageData"] = "SSSS", ["resolveMarkdownImage"] = "SS", ["resolveEncryptedMarkdownImage"] = "SSS",

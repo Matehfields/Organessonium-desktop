@@ -1,8 +1,47 @@
 (function () {
+    const electron = window.organessoniumHost;
     const send = (method, args) => {
-        if (!window.chrome || !window.chrome.webview) return;
-        window.chrome.webview.postMessage({ method, args: Array.from(args || []) });
+        const payload = { method, args: Array.from(args || []) };
+        if (electron) electron.post(payload);
+        else window.chrome?.webview?.postMessage(payload);
     };
+
+    if (electron) {
+        window.addEventListener('dragover', event => {
+            if (!event.isTrusted || !event.dataTransfer?.types.includes('Files')) return;
+            event.dataTransfer.dropEffect = 'copy';
+            window._onDragOver?.();
+        });
+        window.addEventListener('dragleave', event => {
+            if (event.isTrusted && !event.relatedTarget) window._onDragLeave?.();
+        });
+        window.addEventListener('drop', () => window._onDragLeave?.());
+        if (location.pathname === '/setup.html') document.addEventListener('DOMContentLoaded', () => {
+            const bar = document.createElement('div');
+            bar.className = 'electron-setup-titlebar';
+            bar.setAttribute('aria-hidden', 'true');
+            document.body.prepend(bar);
+        });
+        electron.subscribe(message => {
+            switch (message.kind) {
+                case 'settings': window.__organessoniumSettings = message.settings; break;
+                case 'preferences':
+                    window.__organessoniumSystemPreferences = { theme: message.theme, accentColor: message.accentColor };
+                    window._onSystemThemeChanged?.(message.theme);
+                    window._onSystemAccentChanged?.(message.accentColor);
+                    break;
+                case 'ready': window.onBridgeReady?.(); window._onDiagnosticStatus?.(message.diagnostics); break;
+                case 'thumbnail':
+                    (window._thumbs ||= {})[message.threadId] = message.dataUrl;
+                    window._onThumb?.(message.threadId);
+                    break;
+                case 'callback':
+                    if (/^_[a-zA-Z\d]+$/.test(message.functionName) && Array.isArray(message.args) &&
+                        typeof window[message.functionName] === 'function') window[message.functionName](...message.args);
+                    break;
+            }
+        });
+    }
 
     const updateSettingsCache = args => {
         const current = window.__organessoniumSettings || {};
@@ -94,6 +133,7 @@ dataPath: args[10],
         toggleTransferPause: function () { send('toggleTransferPause', arguments); },
         resumeTransfers: function () { send('resumeTransfers', arguments); },
         failInterruptedTransfers: function () { send('failInterruptedTransfers', arguments); },
+        discardFailedTransfer: function () { send('discardFailedTransfer', arguments); },
         deleteApp: function () { send('deleteApp', arguments); },
         deleteItems: function () { send('deleteItems', arguments); },
         emptyTrash: function () { send('emptyTrash', arguments); },

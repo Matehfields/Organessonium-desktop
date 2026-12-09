@@ -74,3 +74,6 @@ secrets.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Desktop Electron tooling
+/desktop-electron/node_modules/

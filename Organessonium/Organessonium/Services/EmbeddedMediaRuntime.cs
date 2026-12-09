@@ -15,8 +15,19 @@ internal static class EmbeddedMediaRuntime
     private static readonly SemaphoreSlim Preparation = new(1, 1);
     private static string? _prepared;
 
-    internal static bool Available => Resources.GetManifestResourceInfo(ArchiveResource) != null ||
-        File.Exists(Path.Combine(AppContext.BaseDirectory, "media", "ffmpeg.exe"));
+    internal static bool Available => (OperatingSystem.IsWindows() && Resources.GetManifestResourceInfo(ArchiveResource) != null) ||
+        LocalExecutable() != null;
+
+    private static string? LocalExecutable()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "media", OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+        if (File.Exists(path)) return path;
+#if ELECTRON
+        return DesktopPaths.FindTool("ffmpeg");
+#else
+        return null;
+#endif
+    }
 
     internal static async Task<int> VerifyAsync()
     {
@@ -49,8 +60,8 @@ internal static class EmbeddedMediaRuntime
         try
         {
             if (_prepared != null && File.Exists(_prepared)) return _prepared;
-            if (Resources.GetManifestResourceInfo(ArchiveResource) == null)
-                return Path.Combine(AppContext.BaseDirectory, "media", "ffmpeg.exe");
+            if (!OperatingSystem.IsWindows() || Resources.GetManifestResourceInfo(ArchiveResource) == null)
+                return LocalExecutable() ?? throw new IOException("FFmpeg não encontrado.");
             var cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Organessonium", "Media");
             // Directory creation and verification must not run on WPF.

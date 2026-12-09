@@ -27,7 +27,9 @@ internal static partial class Program
                 var source = new FileInfo(Path.Combine(directory.FullName, "source." + extension));
                 var info = new ProcessStartInfo(ffmpeg!) { UseShellExecute = false, CreateNoWindow = true,
                     WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardError = true };
-                var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=640x360:r=12" };
+                var size = extension == "png" ? "360x720" : extension == "webp" ? "100x150" : "640x360";
+                var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                    $"color=c=red:s={size}:r=12,drawbox=x=0:y=0:w=iw:h=ih/8:color=blue:t=fill" };
                 if (extension == "hevc.mkv") arguments.AddRange(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
                     "-t", "2", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "pools=1:frame-threads=1", "-c:a", "aac"]);
                 else if (extension is "mkv" or "mov") arguments.AddRange(["-t", "2", "-c:v", "libx264", "-preset", "ultrafast"]);
@@ -43,17 +45,17 @@ internal static partial class Program
                     RequireSync(encoder.ExitCode == 0, "não foi possível criar a fixture " + extension);
                 }
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-                using var thumbnail = ThumbnailCache.IsVideo(source.Name) || extension == "avif"
+                using var thumbnail = ThumbnailCache.IsVideo(source.Name) || extension is "avif" or "webp"
                     ? await FfmpegMediaService.ThumbnailAsync(source, timeout.Token, ffmpeg)
                     : await VideoPreviewWorker.GenerateAsync(source, false, false, null, timeout.Token, executable);
-                using var image = new MemoryStream(thumbnail.Bytes);
-                var frame = System.Windows.Media.Imaging.BitmapDecoder.Create(image,
-                    System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
-                var rgb = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame, System.Windows.Media.PixelFormats.Bgra32, null, 0);
-                var pixel = new byte[4];
-                rgb.CopyPixels(new System.Windows.Int32Rect(100, 100, 1, 1), pixel, 4, 0);
-                RequireSync(frame.PixelWidth == 200 && frame.PixelHeight == 200 && pixel[2] > 180 && pixel[1] < 70 && pixel[0] < 70,
-                    extension + ": a miniatura contém ícone genérico em vez da imagem/frame");
+                var dimensions = extension switch { "png" => (200, 400), "webp" => (100, 150),
+                    "jpg" or "avif" => (356, 200), _ => (200, 200) };
+                CheckThumbnail(thumbnail, dimensions, ThumbnailCache.IsImage(source.Name));
+                if (extension == "png")
+                {
+                    using var inProcess = await VideoPreviewGenerator.CreateThumbnailAsync(source, timeout.Token);
+                    CheckThumbnail(inProcess, dimensions, imageFile: true);
+                }
                 Console.WriteLine("Thumbnail format passed: " + extension);
                 if (extension.EndsWith("mkv", StringComparison.Ordinal))
                 {
@@ -70,6 +72,22 @@ internal static partial class Program
                         "MKV não produziu e enviou uma prévia MP4 autenticada");
                     await ProbeMediaBytesAsync(preview, extension == "hevc.mkv", ffmpeg!, timeout.Token);
                     CryptographicOperations.ZeroMemory(preview);
+                }
+
+                void CheckThumbnail(RamMediaPreview result, (int Width, int Height) expected, bool imageFile)
+                {
+                    using var image = result.OpenRead();
+                    var frame = System.Windows.Media.Imaging.BitmapDecoder.Create(image,
+                        System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad).Frames[0];
+                    RequireSync((frame.PixelWidth, frame.PixelHeight) == expected,
+                        $"{extension}: dimensões {frame.PixelWidth}×{frame.PixelHeight}, esperadas {expected}");
+                    var rgb = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+                    var pixel = new byte[4];
+                    rgb.CopyPixels(new System.Windows.Int32Rect(frame.PixelWidth / 2, frame.PixelHeight / 2, 1, 1), pixel, 4, 0);
+                    RequireSync(pixel[2] > 180 && pixel[1] < 70 && pixel[0] < 70, extension + ": centro da miniatura incorreto");
+                    if (!imageFile) return;
+                    rgb.CopyPixels(new System.Windows.Int32Rect(frame.PixelWidth / 2, 2, 1, 1), pixel, 4, 0);
+                    RequireSync(pixel[0] > 150 && pixel[1] < 90 && pixel[2] < 90, extension + ": borda da imagem foi recortada");
                 }
             }
             GC.KeepAlive(residentCache);

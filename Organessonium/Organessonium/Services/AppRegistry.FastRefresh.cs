@@ -7,8 +7,10 @@ public sealed partial class AppRegistry
     internal async Task<List<AppEntry>> LoadFolderSerialAsync(string folderId, string path, CancellationToken token = default,
         bool allowMetadataFallback = true)
     {
+        folderId = NormalizeFolderId(folderId);
         var revision = Volatile.Read(ref _libraryPublicationRevision);
-        if (_publishingLibraryFolders.ContainsKey(folderId)) return await LoadCachedFolderAsync(folderId, path, token);
+        if (_publishingLibraryFolders.ContainsKey(folderId) || _store.HasPendingFolderSerial(folderId))
+            return await LoadCachedFolderAsync(folderId, path, token);
         if (!allowMetadataFallback && !_mappings.ContainsKey(NormalizeFolderId(folderId)))
             return await LoadCachedFolderAsync(folderId, path, token);
         var mapping = await GetMappingAsync(folderId, token);
@@ -19,7 +21,8 @@ public sealed partial class AppRegistry
         await _entryMutationGate.WaitAsync(token);
         try
         {
-            if (_publishingLibraryFolders.ContainsKey(folderId) || revision != Volatile.Read(ref _libraryPublicationRevision))
+            if (_publishingLibraryFolders.ContainsKey(folderId) || revision != Volatile.Read(ref _libraryPublicationRevision) ||
+                _store.HasPendingFolderSerial(folderId) || !_mappings.TryGetValue(folderId, out var current) || current != mapping)
                 return await LoadCachedFolderAsync(folderId, path, token);
             var cached = _store.LoadCachedEntriesForFolder(folderId);
             var entries = _serials.MaterializeEntries(serial, cached, path, MappingSnapshot()).ToList();
@@ -31,7 +34,8 @@ public sealed partial class AppRegistry
             }
             NormalizeFolderEntries(entries, folderId, path);
             RecordDescriptors(entries);
-            _store.CacheFolderEntries(folderId, entries);
+            if (!_store.CacheFolderEntriesFromIndex(folderId, entries, mapping))
+                return await LoadCachedFolderAsync(folderId, path, token);
             return entries;
         }
         finally { _entryMutationGate.Release(); }
@@ -56,6 +60,7 @@ public sealed partial class AppRegistry
             await Read(RootFolderId, "/");
             if (_mappings.ContainsKey(SynchronizedRootFolderId)) await Read(SynchronizedRootFolderId, SynchronizedRootPath);
             if (_mappings.ContainsKey(TrashFolderId)) await Read(TrashFolderId, TrashPath);
+            await ResumePendingFolderSerialsAsync(token);
         }
         finally { _serverIndexRefreshGate.Release(); }
     }

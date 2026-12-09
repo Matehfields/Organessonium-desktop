@@ -1,11 +1,21 @@
 using System.IO;
+#if !ELECTRON
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+#endif
 
 namespace Organessonium.Services;
 
 public static class VideoPreviewGenerator
 {
+#if ELECTRON
+    public static Task<RamMediaPreview> CreateThumbnailAsync(FileInfo source, CancellationToken token = default) =>
+        FfmpegMediaService.ThumbnailAsync(source, token);
+
+    public static Task<RamMediaPreview> Create480pAsync(FileInfo source, bool hardwareAcceleration,
+        Action<int>? onProgress = null, CancellationToken cancellationToken = default) =>
+        throw new IOException("FFmpeg indisponível para gerar a prévia em 480p.");
+#else
     private static readonly SemaphoreSlim ImageDecoders = new(2, 2);
 
     public static async Task<RamMediaPreview> CreateThumbnailAsync(FileInfo source, CancellationToken token = default)
@@ -40,7 +50,7 @@ public static class VideoPreviewGenerator
                 var pixels = checked((long)frame.PixelWidth * frame.PixelHeight);
                 if (pixels > (extension is ".jpg" or ".jpeg" ? 64_000_000 : 8_000_000) || input.Length > 32L * 1024 * 1024)
                     throw new NotSupportedException("A imagem exige o decoder isolado.");
-                var scale = Math.Min(1d, 512d / Math.Max(frame.PixelWidth, frame.PixelHeight));
+                var scale = ThumbnailCache.ImageScale(frame.PixelWidth, frame.PixelHeight);
                 input.Position = 0;
                 var image = new BitmapImage(); image.BeginInit();
                 image.CacheOption = BitmapCacheOption.OnLoad;
@@ -58,7 +68,7 @@ public static class VideoPreviewGenerator
                 BitmapSource oriented = image;
                 if (!transform.IsIdentity)
                 { oriented = new TransformedBitmap(image, new MatrixTransform(transform)); oriented.Freeze(); }
-                return new RamMediaPreview(ThumbnailCache.CreateSquarePng(oriented));
+                return new RamMediaPreview(ThumbnailCache.CreateImagePng(oriented));
             }, token).ConfigureAwait(false);
         }
         finally { ImageDecoders.Release(); }
@@ -80,4 +90,5 @@ public static class VideoPreviewGenerator
     public static Task<RamMediaPreview> Create480pAsync(FileInfo source, bool hardwareAcceleration,
         Action<int>? onProgress = null, CancellationToken cancellationToken = default) =>
         VideoPreviewWorker.GenerateAsync(source, true, hardwareAcceleration, onProgress, cancellationToken);
+#endif
 }

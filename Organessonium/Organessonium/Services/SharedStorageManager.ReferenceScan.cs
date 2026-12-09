@@ -9,10 +9,12 @@ internal sealed partial class SharedStorageManager
 {
     // Destructive operations use fresh remote metadata, including older records that have no ledger.
     // An unreadable index aborts cleanup. SQLite and a stale/released reference are not proof of absence.
-    private async Task<List<StoragePayloadVersion>> ReadRemoteReferencesAsync(CancellationToken token)
+    private async Task<List<StoragePayloadVersion>> ReadRemoteReferencesAsync(CancellationToken token,
+        Action<string, IReadOnlyList<DiscordMessageDto>>? onIndexRead = null)
     {
         var names = await _api.GetMessagesAsync(_settings.NamesChannelId, null, token);
         var mappings = await _metadata.ReadFolderIndexMappingsInParallelAsync(names, 4, token);
+        onIndexRead?.Invoke(_settings.NamesChannelId, names);
         var live = new ConcurrentBag<StoragePayloadVersion>();
         async Task InspectAsync(DiscordMessageDto message)
         {
@@ -39,7 +41,9 @@ internal sealed partial class SharedStorageManager
                 .DistinctBy(mapping => mapping.ThreadId),
             new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = token }, async (mapping, cancellation) =>
             {
-                foreach (var message in await _api.GetMessagesAsync(mapping.ThreadId, null, cancellation))
+                var messages = await _api.GetMessagesAsync(mapping.ThreadId, null, cancellation);
+                onIndexRead?.Invoke(mapping.ThreadId, messages);
+                foreach (var message in messages)
                     await InspectAsync(message);
             });
         return live.ToList();
@@ -57,6 +61,7 @@ internal sealed partial class SharedStorageManager
             MetadataMessageId = metadataMessageId
         };
         await WriteRecordAsync(request, null, token);
+        TrackRequestedCleanup(request.OperationId);
         return request;
     }
 

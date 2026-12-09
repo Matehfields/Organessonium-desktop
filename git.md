@@ -368,6 +368,13 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 - Se o envio falhar, o rascunho permanece para recuperação.
 - Não sobrescreve release já publicada.
 
+### 7.4 `electron.yml`
+
+- Chamado pelo CI e pela compilação manual. O build manual repassa o ref escolhido no formulário.
+- A matriz usa Windows x64, Linux x64, macOS Intel e macOS Apple Silicon.
+- Em cada sistema, valida SQLite, caminhos de sincronização, proteção local, mídia, protocolo e abertura da interface com dados de teste isolados.
+- O build manual usa `Version.props` para os instaladores NSIS, AppImage, DEB e DMG, disponíveis em **Actions > Artifacts** por 14 dias. Para uma distribuição condicionada a testes, verifique a conclusão da matriz de CI no mesmo commit antes de acionar o build manual. A publicação estável continua no workflow da edição WebView2.
+
 ## 8. Publicação de uma versão estável
 
 Pré-requisitos:

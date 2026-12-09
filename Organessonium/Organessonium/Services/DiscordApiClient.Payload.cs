@@ -118,15 +118,37 @@ public sealed partial class DiscordApiClient
     {
         if (attachmentIds.Distinct(StringComparer.Ordinal).Count() != attachmentIds.Count || attachmentIds.Any(string.IsNullOrWhiteSpace))
             throw new InvalidDataException("A lista de attachments preservados é inválida.");
+        return (await EditMessageAttachmentsAsync(threadId, messageId, before =>
+        {
+            if (attachmentIds.Any(id => !before.Attachments.Any(attachment => attachment.Id == id)) ||
+                (expectedAttachmentIds != null && !before.Attachments.Select(attachment => attachment.Id)
+                    .ToHashSet(StringComparer.Ordinal).SetEquals(expectedAttachmentIds)))
+                throw new IOException("A mensagem mudou antes da limpeza; os attachments foram preservados.");
+            return attachmentIds;
+        }, token))!;
+    }
+
+    internal async Task<bool> RemoveMessageAttachmentsAsync(string threadId, string messageId, IReadOnlySet<string> remove,
+        CancellationToken token)
+    {
+        var updated = await EditMessageAttachmentsAsync(threadId, messageId, before =>
+        {
+            var keep = before.Attachments.Where(attachment => !remove.Contains(attachment.Id)).Select(attachment => attachment.Id).ToArray();
+            return keep.Length == before.Attachments.Count ? null : keep;
+        }, token);
+        return updated?.Attachments.Count == 0;
+    }
+
+    private async Task<DiscordMessageDto?> EditMessageAttachmentsAsync(string threadId, string messageId,
+        Func<DiscordMessageDto, IReadOnlyCollection<string>?> selectAttachments, CancellationToken token)
+    {
         var editGate = AttachmentEditGates.GetOrAdd(_storageAccountKey + ":" + threadId + ":" + messageId, _ => new SemaphoreSlim(1, 1));
         await editGate.WaitAsync(token);
         try
         {
             var before = await GetMessageAsync(threadId, messageId, token);
-            if (attachmentIds.Any(id => !before.Attachments.Any(attachment => attachment.Id == id)) ||
-                (expectedAttachmentIds != null && !before.Attachments.Select(attachment => attachment.Id)
-                    .ToHashSet(StringComparer.Ordinal).SetEquals(expectedAttachmentIds)))
-                throw new IOException("A mensagem mudou antes da limpeza; os attachments foram preservados.");
+            var attachmentIds = selectAttachments(before);
+            if (attachmentIds == null) return null;
             var payload = JsonSerializer.Serialize(new { attachments = attachmentIds.Select(id => new { id }).ToArray() }, JsonOptions.Web);
             using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Patch, $"channels/{threadId}/messages/{messageId}")
             { Content = new StringContent(payload, Encoding.UTF8, "application/json") }, token);
@@ -170,10 +192,11 @@ public sealed partial class DiscordApiClient
     }
 
     internal async Task<DiscordMessageDto> WriteEncodedDocumentAsync(string channelId, string encoded,
-        string? messageId, CancellationToken token, bool serializeRoute = true, string? marker = null, string? nonce = null)
+        string? messageId, CancellationToken token, bool serializeRoute = true, string? marker = null, string? nonce = null,
+        Func<TimeSpan, Task>? onRateLimitWait = null)
     {
         if (marker == null && encoded.Length <= DiscordLimits.MessageContentCharacters)
-            return string.IsNullOrEmpty(messageId) ? await CreateMessageAsync(channelId, encoded, token, serializeRoute: serializeRoute, nonce: nonce) :
+            return string.IsNullOrEmpty(messageId) ? await CreateMessageAsync(channelId, encoded, token, onRateLimitWait, serializeRoute: serializeRoute, nonce: nonce) :
                 await UpdateMessageAsync(channelId, messageId, encoded, token, clearAttachments: true);
         var bytes = Encoding.UTF8.GetBytes(encoded);
         if (bytes.Length > DiscordLimits.AttachmentBytes) throw new InvalidDataException("O documento excede o limite de metadata.");
@@ -196,7 +219,7 @@ public sealed partial class DiscordApiClient
             return new HttpRequestMessage(string.IsNullOrEmpty(messageId) ? HttpMethod.Post : HttpMethod.Patch,
                 string.IsNullOrEmpty(messageId) ? $"channels/{channelId}/messages" : $"channels/{channelId}/messages/{messageId}")
             { Content = multipart };
-        }, token, serializeRoute: serializeRoute);
+        }, token, onRateLimitWait, serializeRoute: serializeRoute, replayResponseLoss: nonce != null);
         if (!string.IsNullOrEmpty(messageId)) InvalidatePayloadMessage(channelId, messageId);
         return await ReadJsonAsync<DiscordMessageDto>(response, token);
     }

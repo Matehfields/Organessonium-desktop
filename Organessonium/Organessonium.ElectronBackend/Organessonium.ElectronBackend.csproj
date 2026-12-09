@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DefineConstants>$(DefineConstants);ELECTRON</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+    <OutputType>WinExe</OutputType>
+    <ApplicationIcon>../Organessonium/Assets/app.ico</ApplicationIcon>
+    <AssemblyTitle>Organessônium (backend)</AssemblyTitle>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="536870912" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Discord.Net" Version="3.19.1" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.9" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../Organessonium/Models/**/*.cs;../Organessonium/Services/**/*.cs;../Organessonium/Bridge/**/*.cs"
+             Exclude="../Organessonium/Bridge/WpfDesktopHost.cs;../Organessonium/Bridge/WebView2PreviewAdapter.cs;../Organessonium/Services/WindowThemeService.cs;../Organessonium/Services/Sync/TrayManager.cs;../Organessonium/Services/Diagnostics/DiagnosticWebView.cs" />
+    <EmbeddedResource Include="../Organessonium/media/source-manifest.json" LogicalName="media/source-manifest.json" />
+    <EmbeddedResource Include="../Organessonium/media/runtime-package.zip" LogicalName="media/runtime-package.zip"
+                      Condition="Exists('../Organessonium/media/runtime-package.zip') And !$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-')) And !$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('osx-'))" />
+  </ItemGroup>
+</Project>

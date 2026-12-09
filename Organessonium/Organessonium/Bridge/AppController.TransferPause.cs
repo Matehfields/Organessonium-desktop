@@ -74,7 +74,7 @@ public sealed partial class AppController
 
     private async Task CancelUploadCheckpointAsync(TransferState? state)
     {
-        if (state == null || state.Status is TransferStatuses.Completed or TransferStatuses.Cancelled) return;
+        if (_closing || state == null || state.Status is TransferStatuses.Completed or TransferStatuses.Cancelled) return;
         await Registry().SharedStorage.CancelReservationAsync(state, CancellationToken.None, deferCleanup: true);
         var settings = _store.Load();
         await _transferManager.CancelAsync(state, settings.KeepTransferHistory, settings.CleanupTempOnCancel, CancellationToken.None);
@@ -85,7 +85,7 @@ public sealed partial class AppController
     {
         using var pause = RegisterTransferPause(op, lifetime);
         using var networkWait = NetworkRetryPolicy.TransferScope(lifetime,
-            () => { if (!pause.Requested && !lifetime.IsCancellationRequested) _ = OpsUpdateAsync(op, "active", "Aguardando rede..."); });
+            () => { if (!pause.Requested && !lifetime.IsCancellationRequested) _ = OpsUpdateAsync(op, "waiting", "Aguardando rede..."); });
         var networkAttempt = 0;
         try
         {
@@ -104,7 +104,7 @@ public sealed partial class AppController
                 }
                 catch (Exception error) when (!lifetime.IsCancellationRequested && !pause.Requested && NetworkRetryPolicy.IsTransient(error))
                 {
-                    await OpsUpdateAsync(op, "active", "Aguardando rede...");
+                    await OpsUpdateAsync(op, "waiting", "Aguardando rede...");
                     try { await NetworkRetryPolicy.DelayAsync(++networkAttempt, pause.Token); }
                     catch (OperationCanceledException) when (!lifetime.IsCancellationRequested && pause.Requested) { }
                 }

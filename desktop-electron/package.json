@@ -1,0 +1,19 @@
+{
+  "name": "organessonium-electron",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Organessônium para Windows, Linux e macOS",
+  "homepage": "https://github.com/Matehfields/Organessonium-desktop",
+  "author": "Matehfields",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build": "node build.mjs",
+    "test": "node --test test/host.test.cjs",
+    "test:ui": "electron test/smoke.cjs"
+  },
+  "devDependencies": {
+    "electron": "45.6.2",
+    "electron-builder": "26.18.0"
+  }
+}

@@ -72,6 +72,12 @@ let pdfJsSelectionPointerDown = false;
 let pdfJsPreviousSelectionRange = null;
 let pendingVideoQualitySwitch = null;
 const transferRateStates = new Map();
+const uploadBatches = new Map();
+const uploadTerminalStates = new Set(['done','error','cancelled']);
+const uploadFileStates = new Set(['queued','active','processing','finalizing','waiting','paused','done','error','cancelled']);
+const uploadRowHeight = 54;
+const uploadRowOverscan = 3;
+let uploadRowsFrame = 0;
 
 const PDF_DEFAULT_BATCH_SIZE = 10;
 
@@ -103,6 +109,11 @@ const I18N = {
         loading:'Carregando...', validatingServer:'Verificando alterações no servidor...', backgroundInProgress:'Em andamento...', creatingFolder:'Criando pasta...', waiting:'Aguardando...', transfers:'Transferências',
         filesFound:v => v.count + ' arquivo(s) encontrado(s)...',
         uploadProgress:'Enviando', downloadProgress:'Baixando', deleteProgress:'Apagando', moveProgress:'Movendo', cleanupProgress:'Limpando',
+        renameProgress:'Renomeando', trashProgress:'Enviando à lixeira', restoreProgress:'Restaurando', releaseStorageProgress:'Liberando armazenamento',
+        libraryQueued:'Aguardando na fila', libraryPreparing:'Conferindo itens', libraryIndex:'Sincronizando índices',
+        libraryMetadata:'Publicando metadados', libraryMoved:'Itens movidos', libraryDeleted:'Arquivos excluídos',
+        libraryFoldersDeleted:'Pastas excluídas', libraryReleased:'Arquivos com anexos liberados',
+        libraryCleanupWaiting:'Aguardando liberação segura dos anexos', libraryRetry:'Aguardando nova tentativa', libraryNetwork:'Aguardando rede…', libraryDone:'Concluído',
         cancelTransfersTitle:'Cancelar transferência?',
         closeAppTitle:'Fechar o Organessônium?',
         closeAppTransfers:'Há transferências em andamento. Fechar agora interrompe essas transferências.',
@@ -116,6 +127,15 @@ const I18N = {
         interruptedTransfersTitle:'Transferências interrompidas',
         interruptedTransfersMessage:v => 'Há ' + v.count + ' transferência(s) interrompida(s). Deseja retomar agora?',
         resumeTransfers:'Retomar',
+        removeFailedTransfer:'Remover transferência', removeFailedTransferTitle:'Remover transferência com erro?',
+        removeFailedTransferText:'O registro desta falha será removido da lista.',
+        failedTransfers:v => 'Transferências com erro (' + v.count + ')',
+        creatingUploadFolders:'Criando pastas', readingUploadFolders:'Contando pastas…',
+        createdUploadFolders:v => v.done + '/' + v.total + ' pastas preparadas',
+        readingSavedDownload:v => 'Partes salvas no disco · ' + v.read + ' / ' + v.total + ' lidos',
+        verifyingDownload:'Verificando integridade do arquivo…',
+        verifiedDownloadBytes:v => v.read + ' / ' + v.total + ' verificados',
+        simultaneousTransferRates:v => '↑ ' + v.upload + '  ·  ↓ ' + v.download,
         errorPrefix:'Erro: ',
         selectedCount:v => v.count + (v.count === 1 ? ' selecionado' : ' selecionados'),
         download:'Baixar', downloadFolderAction:'Baixar pasta', move:'Mover', delete:'Apagar', clearSelection:'Limpar seleção',
@@ -268,6 +288,11 @@ const I18N = {
         loading:'Loading...', validatingServer:'Checking for server changes...', backgroundInProgress:'In progress...', creatingFolder:'Creating folder...', waiting:'Waiting...', transfers:'Transfers',
         filesFound:v => v.count + ' file(s) found...',
         uploadProgress:'Uploading', downloadProgress:'Downloading', deleteProgress:'Deleting', moveProgress:'Moving', cleanupProgress:'Cleaning',
+        renameProgress:'Renaming', trashProgress:'Moving to trash', restoreProgress:'Restoring', releaseStorageProgress:'Releasing storage',
+        libraryQueued:'Queued', libraryPreparing:'Checking items', libraryIndex:'Synchronizing indexes',
+        libraryMetadata:'Publishing metadata', libraryMoved:'Items moved', libraryDeleted:'Files deleted',
+        libraryFoldersDeleted:'Folders deleted', libraryReleased:'Files with attachments removed',
+        libraryCleanupWaiting:'Waiting to safely remove attachments', libraryRetry:'Waiting to retry', libraryNetwork:'Waiting for network…', libraryDone:'Completed',
         cancelTransfersTitle:'Cancel transfer?',
         closeAppTitle:'Close Organessônium?',
         closeAppTransfers:'Transfers are in progress. Closing now interrupts these transfers.',
@@ -281,6 +306,15 @@ const I18N = {
         interruptedTransfersTitle:'Interrupted transfers',
         interruptedTransfersMessage:v => 'There are ' + v.count + ' interrupted transfer(s). Resume now?',
         resumeTransfers:'Resume',
+        removeFailedTransfer:'Remove transfer', removeFailedTransferTitle:'Remove failed transfer?',
+        removeFailedTransferText:'This failure will be removed from the list.',
+        failedTransfers:v => 'Failed transfers (' + v.count + ')',
+        creatingUploadFolders:'Creating folders', readingUploadFolders:'Counting folders…',
+        createdUploadFolders:v => v.done + '/' + v.total + ' folders ready',
+        readingSavedDownload:v => 'Saved parts on disk · ' + v.read + ' / ' + v.total + ' read',
+        verifyingDownload:'Verifying file integrity…',
+        verifiedDownloadBytes:v => v.read + ' / ' + v.total + ' verified',
+        simultaneousTransferRates:v => '↑ ' + v.upload + '  ·  ↓ ' + v.download,
         errorPrefix:'Error: ',
         selectedCount:v => v.count + (v.count === 1 ? ' selected' : ' selected'),
         download:'Download', downloadFolderAction:'Download folder', move:'Move', delete:'Delete', clearSelection:'Clear selection',
@@ -744,7 +778,9 @@ function applyI18n() {
     setText('setting-force-upload-help', 'forceUploadParallelismHelp');
     setText('settings-downloads-title', 'downloads');
     setText('setting-dlpath-label', 'downloadFolder');
-    $('setting-dlpath').placeholder = t('defaultDownloadFolder');
+    const windows = (window.organessoniumHost?.platform ?? 'win32') === 'win32';
+    $('setting-dlpath').placeholder = windows ? t('defaultDownloadFolder') :
+        (document.documentElement.lang === 'en' ? 'Default: Downloads' : 'Padrão: Downloads');
     setText('setting-datapath-label', 'dataFolder');
     setText('setting-datapath-help', 'dataFolderHelp');
     setText('btn-choose-dl', 'choose');
@@ -2468,8 +2504,12 @@ function updateTransferPauseButton(container, id, index, status) {
         container.appendChild(button);
     }
     const paused = status === 'paused';
-    button.disabled = ['finalizing','done','error','cancelled'].includes(status);
-    button.innerHTML = icon(paused ? 'play_arrow' : 'pause', 17);
+    button.disabled = status === 'finalizing' || uploadTerminalStates.has(status);
+    const action = paused ? 'play_arrow' : 'pause';
+    if (button.dataset.action !== action) {
+        button.dataset.action = action;
+        button.innerHTML = icon(action, 17);
+    }
     button.setAttribute('aria-label', t(paused ? 'resumeTransfer' : 'pauseTransfer'));
     button.title = button.getAttribute('aria-label');
     container.classList.toggle('transfer-paused', paused);
@@ -2478,18 +2518,43 @@ function updateTransferPauseButton(container, id, index, status) {
 
 window._opsTransferResumed = (id, index = -1) => {
     if (index >= 0) {
-        const row = $('op-file-' + id + '-' + index);
-        if (row && !['done','error','cancelled'].includes(row.dataset.fileStatus)) {
-            row.dataset.fileStatus = 'queued';
-            window._opsUploadFileProgress(id, index, 'queued', -1, t('queuedUpload'));
-        }
+        const batch = uploadBatches.get(id);
+        if (batch) updateUploadFile(batch, index, 'queued', -1, t('queuedUpload'), true, true);
     } else {
         const item = $('op-' + id);
-        if (item) item.dataset.opStatus = 'active';
+        if (item) {
+            item.dataset.opStatus = 'active';
+            if (item.dataset.opType === 'download') transferRateStates.delete(id);
+        }
     }
 };
 
+function removeOperation(item) {
+    const id = item.dataset.operationId;
+    transferRateStates.delete(id);
+    if (uploadBatches.delete(id)) scheduleUploadRows();
+    item.remove();
+    if (!opsList.children.length) opsPanel.classList.add('hidden');
+    refreshOpsTitle();
+}
+
+window._opsRemove = id => {
+    const item = $('op-' + id);
+    if (item) removeOperation(item);
+};
+
+window._opsClearTransferFailure = transferId => {
+    for (const item of Array.from(opsList.children))
+        if (item.dataset.opStatus === 'error' && item.dataset.failedTransferId === transferId) removeOperation(item);
+};
+
+function operationIcon(type) {
+    return {upload:'upload','folder-preparation':'create_new_folder',delete:'delete',cleanup:'delete',move:'drive_file_move',
+        rename:'edit',trash:'delete',restore:'restore_from_trash',releaseStorage:'delete_sweep'}[type] || 'download';
+}
+
 window._opsAdd = (id, type, name) => {
+    window._opsRemove(id);
     opsPanel.classList.remove('hidden');
     const item = document.createElement('div');
     item.className = 'op-item';
@@ -2498,12 +2563,12 @@ window._opsAdd = (id, type, name) => {
     item.dataset.opType = type || 'download';
     item.dataset.opStatus = 'active';
     item.classList.toggle('op-cleanup-indeterminate', type === 'cleanup');
-    const opIcon = type === 'upload' ? 'upload' : (['delete','cleanup'].includes(type) ? 'delete' : (type === 'move' ? 'drive_file_move' : 'download'));
-    item.innerHTML = `<span class="op-icon ${type}">${icon(opIcon,17)}</span>
+    item.innerHTML = `<span class="op-icon ${type}">${icon(operationIcon(type),17)}</span>
         <div class="op-info">
-            <div class="op-name">${esc(truncate(name,34))}</div>
+            <div class="op-header"><div class="op-name">${esc(truncate(name || opTypeTitle(type),34))}</div></div>
             <div class="op-msg" id="op-msg-${id}">${esc(t('waiting'))}</div>
-            <div class="op-eta hidden" id="op-eta-${id}"></div>
+            <div class="op-meta"><span class="op-speed hidden" id="op-speed-${id}"></span><div class="op-eta hidden" id="op-eta-${id}"></div></div>
+            <div class="op-check hidden" id="op-check-${id}"></div>
             <div class="op-progress-line"><div class="op-progress"><div class="op-progress-bar" id="op-progress-${id}" style="width:0%"></div></div><span class="op-percent" id="op-percent-${id}">0%</span></div>
         </div>`;
     opsList.appendChild(item);
@@ -2525,88 +2590,170 @@ window._opsUploadBatch = (id, names, sizes) => {
     item.dataset.opType = 'upload';
     item.dataset.opStatus = 'active';
     item.dataset.itemCount = String(safeNames.length);
-    const rows = safeNames.map((name, index) => `<div class="op-file-row" id="op-file-${id}-${index}" data-file-status="queued" data-byte-size="${Math.max(1, Number(sizes?.[index]) || 1)}">
-        <span class="op-file-icon">${icon(fileIcon(fileType(name)),16)}</span>
-        <div class="op-file-copy">
-            <div class="op-file-name" title="${esc(name)}">${esc(name)}</div>
-            <div class="op-file-detail" id="op-file-detail-${id}-${index}">${esc(t('queuedUpload'))}</div>
-        </div>
-        <span class="op-file-percent" id="op-file-percent-${id}-${index}">0%</span>
-        <span class="op-file-action">
-            <span class="op-file-progress queued" id="op-file-progress-${id}-${index}" style="--progress:0" aria-label="0%"></span>
-            <button type="button" class="op-file-cancel" data-file-index="${index}" aria-label="${esc(t('cancelFileUpload'))}: ${esc(name)}">${icon('close',16)}</button>
-        </span>
-    </div>`).join('');
     item.innerHTML = `<div class="op-batch-summary">
             <span id="op-msg-${id}">${esc(t('startingUploads'))}</span>
             <button type="button" class="op-batch-cancel">${esc(t('cancelUpload'))}</button>
         </div>
         <div class="op-batch-track-line"><div class="op-batch-track"><span id="op-progress-${id}" style="width:0%"></span></div><span class="op-percent" id="op-percent-${id}">0%</span></div>
         <div class="op-eta hidden" id="op-eta-${id}"></div>
-        <div class="op-file-list">${rows}</div>`;
+        <div class="op-file-list"><div class="op-file-spacer" aria-hidden="true"></div><div class="op-file-spacer" aria-hidden="true"></div></div>`;
     item.querySelector('.op-batch-cancel').addEventListener('click', e => {
         e.stopPropagation();
         requestCancelUploadBatch(id);
     });
-    item.querySelectorAll('.op-file-cancel').forEach(button => button.addEventListener('click', e => {
+    const files = safeNames.map((name, index) => ({
+        name, size:Math.max(1, Number(sizes?.[index]) || 1), status:'queued', progress:0, message:'', cancelling:false
+    }));
+    const list = item.querySelector('.op-file-list');
+    const batch = {
+        id, item, files, list, top:list.firstElementChild, bottom:list.lastElementChild, visible:new Map(),
+        weight:files.reduce((sum, file) => sum + file.size, 0), progress:0, completed:0, finished:0, finalizing:0
+    };
+    uploadBatches.set(id, batch);
+    list.addEventListener('click', e => {
+        const button = e.target.closest('.op-file-cancel');
+        if (!button) return;
         e.stopPropagation();
         const index = Number(button.dataset.fileIndex);
-        const row = $('op-file-' + id + '-' + index);
-        if (!row || ['done','error','cancelled'].includes(row.dataset.fileStatus)) return;
-        button.disabled = true;
-        $('op-file-detail-' + id + '-' + index).textContent = t('cancellingFileUpload');
+        const file = files[index];
+        if (!file || file.cancelling || uploadTerminalStates.has(file.status)) return;
+        file.cancelling = true;
+        paintUploadRow(batch, index, batch.visible.get(index));
         if (window.bridge?.cancelUploadFile) window.bridge.cancelUploadFile(id, index);
-    }));
+    });
     opsList.appendChild(item);
-    item.querySelectorAll('.op-file-row').forEach((row, index) => updateTransferPauseButton(row.querySelector('.op-file-icon'), id, index, 'queued'));
-    opsList.scrollTop = opsList.scrollHeight;
+    renderUploadRows(batch);
     refreshOpsTitle();
 };
 
-window._opsUploadFileProgress = (id, fileIndex, status, percent, message) => {
-    const row = $('op-file-' + id + '-' + fileIndex);
+function createUploadRow(batch, index) {
+    const file = batch.files[index];
+    const suffix = batch.id + '-' + index;
+    const row = document.createElement('div');
+    row.id = 'op-file-' + suffix;
+    row.className = 'op-file-row';
+    row.innerHTML = `<span class="op-file-icon">${icon(fileIcon(fileType(file.name)),16)}</span>
+        <div class="op-file-copy">
+            <div class="op-file-name" title="${esc(file.name)}">${esc(file.name)}</div>
+            <div class="op-file-detail" id="op-file-detail-${suffix}"></div>
+        </div>
+        <span class="op-file-percent" id="op-file-percent-${suffix}"></span>
+        <span class="op-file-action">
+            <span class="op-file-progress" id="op-file-progress-${suffix}"></span>
+            <button type="button" class="op-file-cancel" data-file-index="${index}" aria-label="${esc(t('cancelFileUpload'))}: ${esc(file.name)}">${icon('close',16)}</button>
+        </span>`;
+    paintUploadRow(batch, index, row);
+    return row;
+}
+
+function paintUploadRow(batch, index, row) {
     if (!row) return;
-    const normalizedStatus = ['queued','active','processing','finalizing','waiting','paused','done','error','cancelled'].includes(status) ? status : 'active';
-    if (row.dataset.fileStatus === 'paused' && ['queued','active','processing','finalizing','waiting'].includes(normalizedStatus)) return;
-    if (row.dataset.fileStatus === 'finalizing' && ['queued','active','processing','waiting'].includes(normalizedStatus)) return;
-    if (['done','error','cancelled'].includes(row.dataset.fileStatus)) return;
-    row.dataset.fileStatus = normalizedStatus;
-    updateTransferPauseButton(row.querySelector('.op-file-icon'), id, fileIndex, normalizedStatus);
+    const file = batch.files[index];
+    const previousStatus = row.dataset.fileStatus;
+    row.dataset.fileStatus = file.status;
+    updateTransferPauseButton(row.querySelector('.op-file-icon'), batch.id, index, file.status);
     const cancelButton = row.querySelector('.op-file-cancel');
-    if (cancelButton) cancelButton.disabled = ['done','error','cancelled'].includes(normalizedStatus);
-    const detail = $('op-file-detail-' + id + '-' + fileIndex);
-    if (detail) detail.textContent = normalizedStatus === 'queued' ? t('queuedUpload') : message || detail.textContent;
-    const indicator = $('op-file-progress-' + id + '-' + fileIndex);
-    if (!indicator) return;
-    const incomingPercent = Number(percent);
-    const previousPercent = Math.max(0, Number(row.dataset.progress) || 0);
-    const hasProgress = Number.isFinite(incomingPercent) && incomingPercent >= 0;
-    const safePercent = hasProgress
-        ? Math.max(previousPercent, Math.min(100, incomingPercent))
-        : previousPercent;
-    if (hasProgress) {
-        const displayPercent = Math.round(safePercent);
-        row.dataset.progress = String(safePercent);
-        indicator.style.setProperty('--progress', safePercent);
-        indicator.setAttribute('aria-label', displayPercent + '%');
-        const percentEl = $('op-file-percent-' + id + '-' + fileIndex);
-        if (percentEl) percentEl.textContent = displayPercent + '%';
+    cancelButton.disabled = file.cancelling || uploadTerminalStates.has(file.status);
+    const detail = row.querySelector('.op-file-detail');
+    const message = file.cancelling ? t('cancellingFileUpload') : file.status === 'queued' ? t('queuedUpload') : file.message;
+    if (detail.textContent !== message) detail.textContent = message;
+    const indicator = row.querySelector('.op-file-progress');
+    const percent = Math.round(file.progress) + '%';
+    if (row.dataset.progress !== String(file.progress)) {
+        row.dataset.progress = String(file.progress);
+        indicator.style.setProperty('--progress', file.progress);
+        indicator.setAttribute('aria-label', percent);
+        row.querySelector('.op-file-percent').textContent = percent;
     }
-    indicator.className = 'op-file-progress ' + normalizedStatus;
-    if (normalizedStatus === 'done') indicator.innerHTML = icon('check',15);
-    else if (normalizedStatus === 'waiting') indicator.innerHTML = icon('schedule',15);
-    else if (normalizedStatus === 'paused') indicator.innerHTML = icon('pause',15);
-    else if (normalizedStatus === 'error') indicator.innerHTML = icon('error',15);
-    else if (normalizedStatus === 'cancelled') indicator.innerHTML = icon('block',15);
-    else indicator.innerHTML = '';
-    refreshBatchProgress(id);
+    if (previousStatus === file.status) return;
+    indicator.className = 'op-file-progress ' + file.status;
+    const symbol = {done:'check',waiting:'schedule',paused:'pause',error:'error',cancelled:'block'}[file.status];
+    indicator.innerHTML = symbol ? icon(symbol,15) : '';
+}
+
+function renderUploadRows(batch) {
+    const viewport = $('ops-body');
+    const height = viewport.clientHeight;
+    const offset = batch.list.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    const count = batch.files.length;
+    const start = Math.min(count, Math.max(0, Math.floor(-offset / uploadRowHeight) - uploadRowOverscan));
+    const end = height === 0 ? start : Math.min(count, Math.max(start, Math.ceil((height - offset) / uploadRowHeight) + uploadRowOverscan));
+    if (start === batch.start && end === batch.end) return;
+    batch.start = start;
+    batch.end = end;
+    batch.top.style.height = start * uploadRowHeight + 'px';
+    batch.bottom.style.height = (count - end) * uploadRowHeight + 'px';
+    for (const [index, row] of batch.visible) {
+        if (index >= start && index < end) continue;
+        row.remove();
+        batch.visible.delete(index);
+    }
+    let next = batch.bottom;
+    for (let index = end - 1; index >= start; index--) {
+        let row = batch.visible.get(index);
+        if (!row) {
+            row = createUploadRow(batch, index);
+            batch.visible.set(index, row);
+            batch.list.insertBefore(row, next);
+        }
+        next = row;
+    }
+}
+
+function scheduleUploadRows() {
+    if (uploadRowsFrame || !uploadBatches.size) return;
+    uploadRowsFrame = requestAnimationFrame(() => {
+        uploadRowsFrame = 0;
+        renderVisibleUploadRows();
+    });
+}
+
+function renderVisibleUploadRows() {
+    for (const batch of uploadBatches.values()) renderUploadRows(batch);
+}
+
+function updateUploadFile(batch, index, status, percent, message, refresh = true, resuming = false) {
+    const file = batch.files[index];
+    if (!file || uploadTerminalStates.has(file.status)) return;
+    const normalizedStatus = uploadFileStates.has(status) ? status : 'active';
+    if (!resuming && file.status === 'paused' && ['queued','active','processing','finalizing','waiting'].includes(normalizedStatus)) return;
+    if (!resuming && file.status === 'finalizing' && ['queued','active','processing','waiting'].includes(normalizedStatus)) return;
+    const incomingPercent = Number(percent);
+    const previous = file.progress;
+    if (Number.isFinite(incomingPercent) && incomingPercent >= 0)
+        file.progress = Math.max(previous, Math.min(100, incomingPercent));
+    const terminal = uploadTerminalStates.has(normalizedStatus);
+    batch.progress += file.size * ((terminal ? 100 : file.progress) - previous);
+    batch.completed += Number(normalizedStatus === 'done');
+    batch.finished += Number(terminal);
+    batch.finalizing += Number(normalizedStatus === 'finalizing') - Number(file.status === 'finalizing');
+    file.status = normalizedStatus;
+    if (terminal) file.cancelling = false;
+    if (message) file.message = message;
+    paintUploadRow(batch, index, batch.visible.get(index));
+    if (refresh) refreshBatchProgress(batch.id);
+}
+
+window._opsUploadFileProgress = (id, fileIndex, status, percent, message) => {
+    const batch = uploadBatches.get(id);
+    if (batch) updateUploadFile(batch, fileIndex, status, percent, message);
 };
 
 window._opsUpdate = (id, status, msg) => {
     const item = $('op-'+id); if (!item) return;
-    if (item.dataset.opStatus === 'paused' && ['active','waiting'].includes(status)) return;
-    if (item.classList.contains('op-batch') && ['done','error','cancelled'].includes(item.dataset.opStatus) && status === 'active') return;
+    const priorStatus = item.dataset.opStatus;
+    if (priorStatus === 'paused' && ['active','waiting','verifying'].includes(status)) return;
+    if (priorStatus === 'verifying' && status === 'active') return;
+    if (uploadTerminalStates.has(priorStatus) && !uploadTerminalStates.has(status)) return;
     item.dataset.opStatus = status || 'active';
+    if (uploadTerminalStates.has(status) && item.dataset.opType === 'folder-preparation') {
+        item.classList.remove('op-folder-counting');
+        item.setAttribute('aria-busy', 'false');
+    }
+    if (uploadTerminalStates.has(status)) {
+        item.classList.remove('op-library-indeterminate');
+        item.setAttribute('aria-busy', 'false');
+    }
     if (item.dataset.opType === 'cleanup') {
         item.setAttribute('aria-busy', status === 'active' ? 'true' : 'false');
         if (status === 'done') item.classList.remove('op-cleanup-indeterminate');
@@ -2615,36 +2762,28 @@ window._opsUpdate = (id, status, msg) => {
             if (cleanupIcon) { cleanupIcon.className = 'op-icon cleanup'; cleanupIcon.innerHTML = icon('delete',17); }
         }
     }
-    if (['done', 'cancelled', 'error', 'waiting', 'paused'].includes(status)) {
+    if (['done', 'cancelled', 'error', 'waiting', 'paused', 'verifying'].includes(status)) {
         const rate = transferRateStates.get(id);
         if (rate && ['waiting','paused'].includes(status)) rate.etaSamples = [];
         const etaEl = $('op-eta-' + id);
         if (etaEl) { etaEl.textContent = ''; etaEl.classList.add('hidden'); }
+        $('op-speed-' + id)?.classList.add('hidden');
+        if (status !== 'verifying') $('op-check-' + id)?.classList.add('hidden');
     }
     const msgEl = $('op-msg-'+id); if (msgEl) msgEl.textContent = msg;
     if (item.classList.contains('op-batch')) {
+        const batch = uploadBatches.get(id);
+        const removeBatch = () => { if (item.isConnected) removeOperation(item); };
         if (status === 'done') {
             setOpProgress(id, 100);
-            setTimeout(() => { transferRateStates.delete(id); item.remove(); if (!opsList.children.length) opsPanel.classList.add('hidden'); refreshOpsTitle(); }, 4500);
-        } else if (status === 'cancelled') {
-            item.querySelectorAll('.op-file-row').forEach(row => {
-                if (!['done','error'].includes(row.dataset.fileStatus)) {
-                    window._opsUploadFileProgress(id, Number(row.id.split('-').pop()), 'cancelled', -1, msg);
-                }
-            });
-            setTimeout(() => { transferRateStates.delete(id); item.remove(); if (!opsList.children.length) opsPanel.classList.add('hidden'); refreshOpsTitle(); }, 4500);
-        } else if (status === 'error') {
-            item.querySelectorAll('.op-file-row').forEach(row => {
-                if (row.dataset.fileStatus === 'queued') {
-                    window._opsUploadFileProgress(id, Number(row.id.split('-').pop()), 'error', -1, msg);
-                }
-            });
-        } else if (status === 'waiting') {
-            item.querySelectorAll('.op-file-row').forEach(row => {
-                if (!['done','error','cancelled'].includes(row.dataset.fileStatus)) {
-                    window._opsUploadFileProgress(id, Number(row.id.split('-').pop()), 'waiting', -1, msg);
-                }
-            });
+            setTimeout(removeBatch, 4500);
+        } else if (batch && ['cancelled','error','waiting'].includes(status)) {
+            for (let index = 0; index < batch.files.length; index++) {
+                if (status === 'error' && batch.files[index].status !== 'queued') continue;
+                updateUploadFile(batch, index, status, -1, msg, false);
+            }
+            refreshBatchProgress(id);
+            if (status === 'cancelled') setTimeout(removeBatch, 4500);
         }
         refreshOpsTitle();
         return;
@@ -2654,20 +2793,110 @@ window._opsUpdate = (id, status, msg) => {
     if (status==='done') {
         setOpProgress(id, 100);
         if (iconEl) { iconEl.className='op-icon done'; iconEl.innerHTML=icon('check_circle',17); }
-        setTimeout(()=>{ transferRateStates.delete(id); item.remove(); if(!opsList.children.length) opsPanel.classList.add('hidden'); refreshOpsTitle(); },3000);
+        setTimeout(()=>{ if(item.isConnected) removeOperation(item); },3000);
     } else if (status==='cancelled') {
         if (iconEl) { iconEl.className='op-icon error'; iconEl.innerHTML=icon('block',17); }
-        setTimeout(()=>{ transferRateStates.delete(id); item.remove(); if(!opsList.children.length) opsPanel.classList.add('hidden'); refreshOpsTitle(); },3500);
+        setTimeout(()=>{ if(item.isConnected) removeOperation(item); },3500);
     } else if (status==='waiting' && iconEl) {
         iconEl.className='op-icon waiting'; iconEl.innerHTML=icon('schedule',17);
     } else if (status==='error' && iconEl) {
         iconEl.className='op-icon error'; iconEl.innerHTML=icon('error',17);
+        if (msgEl) msgEl.title = msg;
+        if (!item.querySelector('.op-dismiss')) {
+            const dismiss = document.createElement('button');
+            dismiss.type = 'button'; dismiss.className = 'op-dismiss';
+            dismiss.innerHTML = icon('close', 16);
+            dismiss.title = t('removeFailedTransfer');
+            dismiss.setAttribute('aria-label', dismiss.title);
+            dismiss.addEventListener('click', () => {
+                const transferId = item.dataset.failedTransferId;
+                if (!transferId) { removeOperation(item); return; }
+                askConfirm(t('removeFailedTransferTitle'), t('removeFailedTransferText'), () => {
+                    window.bridge?.discardFailedTransfer?.(id, transferId);
+                }, 'removeFailedTransfer');
+            });
+            item.querySelector('.op-header').appendChild(dismiss);
+        }
+    } else if (status==='active' && priorStatus==='waiting' && iconEl) {
+        iconEl.className='op-icon ' + item.dataset.opType;
+        iconEl.innerHTML=icon(operationIcon(item.dataset.opType),17);
     }
     if (['upload','download'].includes(item.dataset.opType)) updateTransferPauseButton(iconEl, id, -1, status);
+    refreshOpsTitle();
+};
+
+window._opsTransferFailure = (id, transferId, message) => {
+    const item = $('op-' + id);
+    if (!item) return;
+    if (transferId) {
+        for (const other of Array.from(opsList.children))
+            if (other !== item && other.dataset.failedTransferId === transferId) removeOperation(other);
+        item.dataset.failedTransferId = transferId;
+    }
+    window._opsUpdate(id, 'error', message);
+};
+
+window._opsFolderProgress = (id, done, total) => {
+    const item = $('op-' + id);
+    if (!item) return;
+    item.classList.toggle('op-folder-counting', total === 0);
+    item.setAttribute('aria-busy', String(total === 0));
+    window._opsProgress(id, total ? done * 100 / total : 0,
+        total ? t('createdUploadFolders', {done,total}) : t('readingUploadFolders'));
+    if (total === 0) $('op-percent-' + id).textContent = '…';
+};
+
+window._opsLibraryProgress = (id, stage, done, total) => {
+    const item = $('op-' + id);
+    if (!item || uploadTerminalStates.has(item.dataset.opStatus)) return;
+    if (stage === 'done') {
+        item.setAttribute('aria-busy', 'false');
+        window._opsUpdate(id, 'done', done > 0 ? `${t('libraryReleased')} · ${done}/${total}` : t('libraryDone'));
+        return;
+    }
+    const label = {queued:'libraryQueued',prepare:'libraryPreparing',index:'libraryIndex',metadata:'libraryMetadata',
+        move:'libraryMoved',delete:'libraryDeleted',folders:'libraryFoldersDeleted',cleanup:'libraryReleased',
+        cleanupWaiting:'libraryCleanupWaiting',retry:'libraryRetry',network:'libraryNetwork'}[stage];
+    const waiting = ['queued','cleanupWaiting','retry','network'].includes(stage);
+    if (!waiting) {
+        if (item.dataset.libraryStage === stage) done = Math.max(done, Number(item.dataset.libraryDone) || 0);
+        item.dataset.libraryStage = stage;
+        item.dataset.libraryDone = String(done);
+        item.dataset.libraryTotal = String(total);
+    } else if (!total) {
+        done = Number(item.dataset.libraryDone) || 0;
+        total = Number(item.dataset.libraryTotal) || 0;
+    }
+    item.classList.toggle('op-library-indeterminate', !waiting && total === 0);
+    item.setAttribute('aria-busy', String(!waiting));
+    window._opsUpdate(id, waiting ? 'waiting' : 'active', t(label) + (total > 0 ? ` · ${done}/${total}` : ''));
+    setOpProgress(id, total ? Math.min(99, done * 100 / total) : 0);
+    if (!total) $('op-percent-' + id).textContent = '…';
+};
+
+window._opsDownloadCheck = (id, stage, bytes, total, complete) => {
+    const item = $('op-' + id);
+    const detail = $('op-check-' + id);
+    if (!item || !detail || item.dataset.opStatus === 'paused' || uploadTerminalStates.has(item.dataset.opStatus)) return;
+    const values = {read:fmtSize(bytes),total:fmtSize(total)};
+    if (stage === 'resume') {
+        detail.textContent = t('readingSavedDownload', values);
+        detail.classList.toggle('hidden', Boolean(complete));
+        return;
+    }
+    window._opsUpdate(id, 'verifying', t('verifyingDownload'));
+    detail.textContent = t('verifiedDownloadBytes', values);
+    detail.classList.remove('hidden');
+    setOpProgress(id, total > 0 ? Math.min(99, bytes * 100 / total) : 0);
 };
 
 window._opsProgress = (id, percent, msg) => {
     const item = $('op-' + id);
+    if (!item || uploadTerminalStates.has(item.dataset.opStatus)) return;
+    if (item.dataset.opStatus === 'verifying') {
+        item.dataset.opStatus = 'active';
+        $('op-check-' + id)?.classList.add('hidden');
+    }
     if (item?.dataset.batchPhase || Number(item?.dataset.batchCompleted) > 0)
         msg = t('uploadCompletedCount', { done:Number(item.dataset.batchCompleted), total:Number(item.dataset.itemCount) });
     window._opsUpdate(id, 'active', msg);
@@ -2696,6 +2925,7 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
         };
         transferRateStates.set(id, state);
     } else {
+        const beginningReception = direction === 'download' && state.highWaterRateBytes === 0 && reportedRateBytes > 0;
         state.highWaterBytes = Math.max(state.highWaterBytes, reportedBytes);
         state.highWaterRateBytes = Math.max(state.highWaterRateBytes, reportedRateBytes);
         if (hasActiveClock) {
@@ -2708,6 +2938,7 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
                 ? Math.max(0, state.highWaterRateBytes - baseline[1]) / elapsed
                 : 0;
         } else {
+            if (beginningReception) state.samples = [];
             state.samples.push([now, state.highWaterRateBytes, 0]);
             const cutoff = now - 60000;
             while (state.samples.length > 1 && state.samples[1][0] <= cutoff) state.samples.shift();
@@ -2735,11 +2966,17 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
     item.dataset.metricReady = 'true';
     item.dataset.metricBytes = String(bytes);
     item.dataset.metricByteTotal = String(total);
+    const rateLabel = $('op-speed-' + id);
+    if (rateLabel && direction === 'download') {
+        rateLabel.textContent = item.dataset.metricSpeed;
+        rateLabel.classList.toggle('hidden', item.dataset.opStatus !== 'active');
+    }
 
     const etaEl = $('op-eta-' + id);
     if (etaEl) {
         const remaining = Math.max(0, total - bytes);
-        const payloadEta = logicalRate > 0 && remaining > 0 ? remaining / logicalRate : 0;
+        const payloadRate = direction === 'download' ? state.speed : logicalRate;
+        const payloadEta = payloadRate > 0 && remaining > 0 ? remaining / payloadRate : 0;
         const publicationEta = direction === 'upload' && Number(totalItems) > 1 && completedRate > 0
             ? Math.max(0,Number(totalItems) - completed) / completedRate : 0;
         const etaSeconds = Math.max(payloadEta,publicationEta);
@@ -2751,6 +2988,14 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
     refreshBatchProgress(id);
     refreshOpsTitle();
 };
+
+const transferNotifications = new Set(['_opsAdd','_opsUploadBatch','_opsUploadFileProgress','_opsUpdate',
+    '_opsProgress','_opsTransferMetrics','_opsTransferResumed','_opsDownloadCheck','_opsFolderProgress',
+    '_opsTransferFailure','_opsClearTransferFailure','_opsRemove','_opsLibraryProgress']);
+window.chrome?.webview?.addEventListener('message', ({data}) => {
+    if (data?.kind === 'transferProgress' && transferNotifications.has(data.functionName) && Array.isArray(data.args))
+        window[data.functionName](...data.args);
+});
 
 window._onInterruptedTransfers = count => {
     const total = Number(count) || 0;
@@ -2795,28 +3040,17 @@ function scheduleVisibleFolderStatistics() {
 }
 
 function refreshBatchProgress(id) {
-    const item = $('op-' + id);
-    if (!item || !item.classList.contains('op-batch')) return;
-    const rows = item.querySelectorAll('.op-file-row');
-    if (!rows.length) return;
-    let completed = 0, finished = 0, finalizing = 0, weight = 0, progress = 0;
-    for (const row of rows) {
-        const status = row.dataset.fileStatus;
-        const terminal = status === 'done' || status === 'error' || status === 'cancelled';
-        const bytes = Number(row.dataset.byteSize) || 1;
-        if (status === 'done') completed++;
-        if (status === 'finalizing') finalizing++;
-        if (terminal) finished++;
-        weight += bytes;
-        progress += bytes * (terminal ? 100 : Math.max(0, Number(row.dataset.progress) || 0));
-    }
-    const phase = completed === rows.length ? 'done' : finalizing && finished + finalizing === rows.length ? 'finalizing' : '';
+    const batch = uploadBatches.get(id);
+    if (!batch?.files.length) return;
+    const {item, completed, finished, finalizing, weight, progress} = batch;
+    const total = batch.files.length;
+    const phase = completed === total ? 'done' : finalizing && finished + finalizing === total ? 'finalizing' : '';
     const titleChanged = item.dataset.batchCompleted !== String(completed) || item.dataset.batchPhase !== phase;
     item.dataset.batchCompleted = String(completed);
     item.dataset.batchPhase = phase;
-    item.querySelector('.op-batch-cancel').disabled = finished === rows.length;
+    item.querySelector('.op-batch-cancel').disabled = finished === total;
     if (item.dataset.opStatus === 'active' && (completed || phase))
-        $('op-msg-' + id).textContent = t('uploadCompletedCount', { done:completed, total:rows.length });
+        $('op-msg-' + id).textContent = t('uploadCompletedCount', { done:completed, total });
     if (phase) $('op-eta-' + id)?.classList.add('hidden');
     setOpProgress(id, item.dataset.opStatus === 'done' || phase === 'done' ? 100 : Math.min(99, progress / weight));
     if (titleChanged) refreshOpsTitle();
@@ -2846,9 +3080,13 @@ function formatTransferEta(seconds) {
 
 function opTypeTitle(type) {
     if (type === 'cleanup') return t('cleanupProgress');
+    if (type === 'folder-preparation') return t('creatingUploadFolders');
+    const libraryTitle = {delete:'deleteProgress',move:'moveProgress',rename:'renameProgress',trash:'trashProgress',
+        restore:'restoreProgress',releaseStorage:'releaseStorageProgress'}[type];
+    if (libraryTitle) return t(libraryTitle);
     return type === 'upload'
         ? t('uploadProgress')
-        : (type === 'delete' ? t('deleteProgress') : (type === 'move' ? t('moveProgress') : t('downloadProgress')));
+        : t('downloadProgress');
 }
 
 function refreshOpsTitle() {
@@ -2857,8 +3095,36 @@ function refreshOpsTitle() {
         $('ops-title').textContent = t('transfers');
         return;
     }
-    if (items.length === 1 && items[0].classList.contains('op-batch')) {
-        const item = items[0];
+    const running = items.filter(item => !uploadTerminalStates.has(item.dataset.opStatus));
+    const uploads = running.filter(item => item.dataset.opType === 'upload');
+    const downloads = running.filter(item => item.dataset.opType === 'download');
+    const speed = rows => formatTransferRate(rows.reduce((sum, item) => sum +
+        (item.dataset.opStatus === 'active' ? (transferRateStates.get(item.dataset.operationId)?.speed || 0) : 0), 0));
+    if (uploads.length && downloads.length) {
+        $('ops-title').textContent = t('simultaneousTransferRates', {upload:speed(uploads),download:speed(downloads)});
+        return;
+    }
+    if (downloads.length) {
+        if (downloads.every(item => item.dataset.opStatus === 'verifying')) {
+            $('ops-title').textContent = t('verifyingDownload');
+            return;
+        }
+        if (downloads.some(item => item.dataset.metricReady === 'true')) {
+            $('ops-title').textContent = t('downloadingProgress', {
+                done:downloads.reduce((total, item) => total + (Number(item.dataset.metricCompleted) || 0), 0),
+                total:downloads.reduce((total, item) => total + (Number(item.dataset.metricTotal) || 1), 0), speed:speed(downloads)
+            });
+            return;
+        }
+    }
+    const errors = items.filter(item => item.dataset.opStatus === 'error').length;
+    if (!running.length && errors) {
+        $('ops-title').textContent = t('failedTransfers', {count:errors});
+        return;
+    }
+    const batch = uploads.length === 1 ? uploads[0] : items.length === 1 ? items[0] : null;
+    if (batch?.classList.contains('op-batch')) {
+        const item = batch;
         const values = { done:Number(item.dataset.batchCompleted) || 0, total:Number(item.dataset.itemCount) || 1,
             speed:item.dataset.metricSpeed || formatTransferRate(0) };
         const phase = item.dataset.batchPhase;
@@ -2885,7 +3151,7 @@ function refreshOpsTitle() {
 
 function activeTransferIds() {
     return Array.from(opsList.children)
-        .filter(item => ['upload', 'download'].includes(item.dataset.opType || 'download'))
+        .filter(item => ['upload', 'download', 'folder-preparation'].includes(item.dataset.opType || 'download'))
         .filter(item => !['done', 'error', 'cancelled'].includes(item.dataset.opStatus || 'active'))
         .map(item => item.dataset.operationId || (item.id && item.id.startsWith('op-') ? item.id.slice(3) : ''))
         .filter(Boolean);
@@ -2903,6 +3169,7 @@ function toggleOpsMinimized() {
     const minimized = body.classList.toggle('minimized');
     $('ops-toggle').innerHTML = icon(minimized ? 'expand_less' : 'expand_more', 18);
     $('ops-toggle').setAttribute('aria-expanded', minimized ? 'false' : 'true');
+    scheduleUploadRows();
 }
 
 function requestCancelTransfers() {
@@ -3094,6 +3361,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Ops
     $('ops-toggle').addEventListener('click', toggleOpsMinimized);
     $('ops-close').addEventListener('click', requestCancelTransfers);
+    $('ops-body').addEventListener('scroll', renderVisibleUploadRows, { passive:true });
+    new ResizeObserver(scheduleUploadRows).observe($('ops-body'));
     $('background-activity-close').addEventListener('click', () => $('background-activity').classList.add('hidden'));
 
     // Context

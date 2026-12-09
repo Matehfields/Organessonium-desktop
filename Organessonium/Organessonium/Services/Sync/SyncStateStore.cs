@@ -17,8 +17,9 @@ public sealed class SyncStateStore
     public SyncStateStore(SettingsStore settings, string? identityPath = null)
     {
         _database = settings.DatabasePath;
-        identityPath ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Organessonium", "installation-id.txt");
+        var identityParent = OperatingSystem.IsWindows() ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) :
+            DesktopPaths.DataParent();
+        identityPath ??= Path.Combine(identityParent, "Organessonium", "installation-id.txt");
         Directory.CreateDirectory(Path.GetDirectoryName(identityPath)!);
         if (File.Exists(identityPath) && Guid.TryParse(File.ReadAllText(identityPath).Trim(), out var id))
             DeviceId = id.ToString("N");

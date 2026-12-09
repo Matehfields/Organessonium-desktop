@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
+using System.IO;
+using Organessonium.Models;
 
 namespace Organessonium.Services;
 
 public sealed partial class AppRegistry
 {
-    private async Task<string> AddUploadFileEntryAsync(Models.AppEntry entry, CancellationToken token,
-        Func<TimeSpan, Task>? onRateLimitWait)
+    private async Task<AppEntry> AddUploadFileEntryAsync(AppEntry entry, CancellationToken token,
+        Func<TimeSpan, Task>? onRateLimitWait, bool initialUpload = false,
+        ulong? previousPayloadId = null, string? knownMetadataId = null)
     {
         entry.Normalize();
         entry.ParentFolderId = NormalizeFolderId(entry.ParentFolderId);
@@ -13,18 +16,71 @@ public sealed partial class AppRegistry
         await _entryMutationGate.WaitAsync(token);
         try
         {
+            if (initialUpload && (previousPayloadId.HasValue || !string.IsNullOrEmpty(knownMetadataId)))
+            {
+                var published = await FindPublishedUploadAsync(parent, entry, previousPayloadId, knownMetadataId, token);
+                if (published != null)
+                {
+                    _store.CacheUploadedEntry(published);
+                    return published;
+                }
+            }
             await OpenEntryIndexAsync(parent.ThreadId, false, token, onRateLimitWait);
             // Preserve the publication/cache ordering used by folder reconciliation.
             // The journal's independent confirmations do not need this index gate.
-            await SendFolderEntryAsync(parent, entry, token, onRateLimitWait);
+            await SendFolderEntryAsync(parent, entry, token, onRateLimitWait, nonce: initialUpload ? entry.VersionId[..24] : null);
             _store.CacheUploadedEntry(entry);
         }
         finally { _entryMutationGate.Release(); }
-        return entry.MetadataMessageId;
+        return entry;
     }
 
     private readonly ConcurrentDictionary<string, byte> _uploadIndexThreads = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (ulong From, Dictionary<string, AppEntry> Entries)> _uploadRecoveryIndexes = new(StringComparer.Ordinal);
     private int _uploadIndexBatches;
+
+    private async Task<AppEntry?> FindPublishedUploadAsync(FolderIndexMapping parent, AppEntry entry,
+        ulong? previousPayloadId, string? knownMetadataId, CancellationToken token)
+    {
+        await VerifyFolderDestinationAsync(parent, entry.ParentFolderId, token);
+        var cached = _store.LoadCachedFileByRequestId(entry.FileId);
+        if (cached != null && NormalizeFolderId(cached.ParentFolderId) != parent.FolderId)
+            throw new IOException("O arquivo deste upload já consta em outra pasta. A transferência foi preservada.");
+        var messageId = string.IsNullOrEmpty(knownMetadataId) ? cached?.MetadataMessageId : knownMetadataId;
+        AppEntry? published;
+        if (!string.IsNullOrEmpty(messageId))
+        {
+            var message = await _discord.GetMessageAsync(parent.ThreadId, messageId, token);
+            var metadata = await _metadata.ReadEnvelopeAsync(message, token);
+            published = metadata == null ? null : _metadata.ToAppEntry(metadata);
+            if (published == null) throw new IOException("Não foi possível validar os metadados já confirmados.");
+        }
+        else
+        {
+            var from = previousPayloadId ?? 0;
+            if (!_uploadRecoveryIndexes.TryGetValue(parent.ThreadId, out var index) || index.From > from)
+            {
+                var entries = new Dictionary<string, AppEntry>(StringComparer.Ordinal);
+                foreach (var message in await _discord.GetMessagesAsync(parent.ThreadId, null, token, stopAtMessageId: from))
+                {
+                    if (ulong.TryParse(message.Id, out var id) && id <= from) break;
+                    var metadata = await _metadata.ReadEnvelopeAsync(message, token);
+                    if (metadata?.Entry is FileMetadata file && _metadata.ToAppEntry(metadata) is { } candidate)
+                        entries.TryAdd(file.FileId, candidate);
+                }
+                index = (from, entries);
+                _uploadRecoveryIndexes[parent.ThreadId] = index;
+            }
+            if (!index.Entries.TryGetValue(entry.FileId, out published)) return null;
+        }
+        if (published.FileId != entry.FileId || published.VersionId != entry.VersionId ||
+            published.ThreadId != entry.ThreadId || NormalizeFolderId(published.ParentFolderId) != parent.FolderId ||
+            published.SizeBytes != entry.SizeBytes ||
+            !(published.ChunkReferences ?? []).SequenceEqual(entry.ChunkReferences ?? []))
+            throw new IOException("Os metadados publicados divergem do upload pendente. Os arquivos foram preservados.");
+        published.Path = entry.Path;
+        return published;
+    }
 
     internal async Task<IAsyncDisposable> BeginUploadIndexBatchAsync()
     {
@@ -57,6 +113,7 @@ public sealed partial class AppRegistry
         try
         {
             if (--_uploadIndexBatches != 0) return;
+            _uploadRecoveryIndexes.Clear();
             foreach (var threadId in _uploadIndexThreads.Keys)
             {
                 _uploadIndexThreads.TryRemove(threadId, out _);

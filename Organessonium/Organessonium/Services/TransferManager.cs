@@ -55,25 +55,44 @@ public sealed partial class TransferManager
             var finalPath = PartialDownloadFile.Destination(destination, entry.Name);
             if (PartialDownloadFile.IsActive(finalPath)) throw new DownloadAlreadyActiveException();
             var identity = DownloadIdentity(entry);
-            foreach (var saved in await RecoverableAsync(cancellationToken))
+            var saved = (await RecoverableAsync(cancellationToken)).FirstOrDefault(Matches);
+            if (saved != null) return saved;
+            var failed = (await _repository.LoadFailedAsync(cancellationToken)).FirstOrDefault(Matches);
+            if (failed != null)
             {
-                if (saved.TransferType != TransferTypes.Download || string.IsNullOrWhiteSpace(saved.DestinationPath)) continue;
-                var savedIdentity = saved.DownloadIdentity;
-                if (savedIdentity == null && saved.DownloadMetadata != null)
-                {
-                    var oldEntry = new MetadataService().ToAppEntry(new MetadataEnvelope(saved.MetadataMessageId ?? "", saved.DownloadMetadata));
-                    if (oldEntry != null) savedIdentity = DownloadIdentity(oldEntry);
-                }
-                if (savedIdentity == identity && string.Equals(finalPath,
-                    PartialDownloadFile.Destination(new DirectoryInfo(saved.DestinationPath), saved.FileName), StringComparison.OrdinalIgnoreCase))
-                    return saved;
+                failed.Status = TransferStatuses.Downloading;
+                failed.LastError = null;
+                await SaveAsync(failed, cancellationToken);
+                await _repository.DeleteFailedAsync(failed.TransferId, cancellationToken);
+                return failed;
             }
             return await CreateDownloadCoreAsync(entry, destination, cancellationToken);
+
+            bool Matches(TransferState candidate)
+            {
+                if (candidate.TransferType != TransferTypes.Download || string.IsNullOrWhiteSpace(candidate.DestinationPath)) return false;
+                var savedIdentity = candidate.DownloadIdentity;
+                if (savedIdentity == null && candidate.DownloadMetadata != null)
+                {
+                    var oldEntry = new MetadataService().ToAppEntry(new MetadataEnvelope(candidate.MetadataMessageId ?? "", candidate.DownloadMetadata));
+                    if (oldEntry != null) savedIdentity = DownloadIdentity(oldEntry);
+                }
+                return savedIdentity == identity && string.Equals(finalPath,
+                    PartialDownloadFile.Destination(new DirectoryInfo(candidate.DestinationPath), candidate.FileName), StringComparison.OrdinalIgnoreCase);
+            }
         }
         finally { _downloadCreationGate.Release(); }
     }
 
-    private async Task<TransferState> CreateDownloadCoreAsync(AppEntry entry, DirectoryInfo destination, CancellationToken cancellationToken)
+    internal async Task<TransferState> ResumeMigrationDownloadAsync(AppEntry entry, DirectoryInfo destination,
+        string transferId, CancellationToken token)
+    {
+        var state = await _repository.LoadActiveByIdAsync(transferId, token);
+        return state ?? await CreateDownloadCoreAsync(entry, destination, token, transferId);
+    }
+
+    private async Task<TransferState> CreateDownloadCoreAsync(AppEntry entry, DirectoryInfo destination,
+        CancellationToken cancellationToken, string? transferId = null)
     {
         var chunks = entry.ChunkReferences != null
             ? ChunkReference.Validate(entry.ChunkReferences, entry.ChunkMessageIds).Select(reference => new TransferChunkState
@@ -88,6 +107,7 @@ public sealed partial class TransferManager
 
         var state = new TransferState
         {
+            TransferId = transferId ?? Guid.NewGuid().ToString("N"),
             TransferType = TransferTypes.Download,
             DownloadMetadata = MetadataService.CreateFileMetadata(entry),
             MetadataMessageId = entry.MetadataMessageId,

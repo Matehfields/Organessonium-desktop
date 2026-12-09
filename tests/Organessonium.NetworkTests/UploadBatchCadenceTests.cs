@@ -128,15 +128,16 @@ internal static partial class Program
             "o painel excedeu dezesseis uploads simultâneos ou reteve operações concluídas");
         RequireSync(transport.FilesBeforePoolCreation.SequenceEqual(poolSizes.Select((_, index) => index * 256)),
             "um pool posterior foi criado antes de encher o anterior");
-        RequireSync(latency == 0 || transport.JournalParallel > 1, "confirmações independentes do journal continuam serializadas por latência HTTP");
+        RequireSync(transport.JournalPosts == poolSizes.Length && transport.JournalReads == 0,
+            "o envio devia escrever somente o catálogo de cada pool no índice técnico");
         var metadata = new MetadataService(Services.MetadataEncryption.MetadataCodec.ForStore(h.Store), api.DownloadAttachmentBytesAsync);
         var claims = 0;
         foreach (var message in h.Server.Messages(journal.ThreadId))
         {
             using var document = await metadata.ReadJsonAsync(message);
-            if (document?.RootElement.GetProperty("entryType").GetString() == "storageMutation") claims++;
+            if (document?.RootElement.GetProperty("entryType").GetString() is "storageMutation" or "storageBatchPlan" or "storageReference") claims++;
         }
-        RequireSync(claims == 0, "identidades novas criaram claims de edição por arquivo");
+        RequireSync(claims == 0, "identidades novas publicaram mensagens técnicas separadas por arquivo ou lote");
         RequireSync(!owner.IsVisible, "o benchmark abriu uma janela");
         return TestOutcome.Pass();
     });
@@ -146,7 +147,7 @@ internal static partial class Program
         private readonly HttpMessageInvoker _forward = new(inner, false);
         private int _activeJournal;
         internal readonly Stopwatch Clock = new();
-        internal int Requests, JournalParallel, SerialWrites, FilesAtFirstSerial, Files, OperationWrites;
+        internal int Requests, JournalParallel, JournalPosts, JournalReads, SerialWrites, FilesAtFirstSerial, Files, OperationWrites;
         internal long FirstPayloadMs = -1;
         internal List<int> FilesBeforePoolCreation = [];
         private string _projection = "root-thread";
@@ -159,7 +160,10 @@ internal static partial class Program
             if (request.Method == HttpMethod.Post && path.EndsWith("/channels/files/threads") && inner is SyncDiscordFixture server)
                 FilesBeforePoolCreation.Add(server.FileThreads().SelectMany(server.Messages).Sum(message => message.Attachments.Count));
             var writing = request.Method == HttpMethod.Post || request.Method == HttpMethod.Patch;
-            var journalWrite = writing && path.EndsWith($"/channels/{journal}/messages", StringComparison.Ordinal);
+            var journalRoute = path.EndsWith($"/channels/{journal}/messages", StringComparison.Ordinal);
+            var journalWrite = writing && journalRoute;
+            if (journalRoute && request.Method == HttpMethod.Post) Interlocked.Increment(ref JournalPosts);
+            if (journalRoute && request.Method == HttpMethod.Get) Interlocked.Increment(ref JournalReads);
             if (journalWrite)
             {
                 var active = Interlocked.Increment(ref _activeJournal);

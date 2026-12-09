@@ -14,7 +14,7 @@ internal static class FfmpegMediaService
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly SemaphoreSlim ThumbnailGate = new(1, 1);
     internal static bool Available => EmbeddedMediaRuntime.Available && Environment.Is64BitOperatingSystem &&
-        (System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.X64 ||
+        (!OperatingSystem.IsWindows() || System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.X64 ||
             OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000));
 
     internal static async Task<IDisposable> EnterAsync(CancellationToken token, bool thumbnail = false)
@@ -24,10 +24,11 @@ internal static class FfmpegMediaService
         return new GateLease(gate);
     }
 
-    internal static async Task<RamMediaPreview> ThumbnailAsync(FileInfo source, CancellationToken token, string? executable = null)
+    internal static async Task<RamMediaPreview> ThumbnailAsync(FileInfo source, CancellationToken token, string? executable = null,
+        byte[]? input = null)
     {
         using var gate = await EnterAsync(token, thumbnail: true).ConfigureAwait(false);
-        using var sourceLock = OpenSourceLock(source);
+        using var sourceLock = input == null ? OpenSourceLock(source) : null;
         using var output = new MemoryStream();
         await ReadOutputAsync(source, false, true, async (stream, cancellation) =>
         {
@@ -43,7 +44,7 @@ internal static class FfmpegMediaService
                 }
             }
             finally { CryptographicOperations.ZeroMemory(buffer); }
-        }, token, executable).ConfigureAwait(false);
+        }, token, executable, input: input).ConfigureAwait(false);
         if (output.Length == 0) throw new IOException("Não foi possível extrair a miniatura da mídia.");
         var bytes = output.ToArray();
         CryptographicOperations.ZeroMemory(output.GetBuffer());
@@ -55,7 +56,7 @@ internal static class FfmpegMediaService
 
     internal static async Task ReadOutputAsync(FileInfo source, bool hardwareAcceleration, bool thumbnail,
         Func<Stream, CancellationToken, Task> consume, CancellationToken token, string? executable = null,
-        Action<TimeSpan>? encodedTime = null, Action<int>? generationProgress = null)
+        Action<TimeSpan>? encodedTime = null, Action<int>? generationProgress = null, byte[]? input = null)
     {
         using var admission = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (!thumbnail) admission.CancelAfter(TimeSpan.FromSeconds(30));
@@ -81,17 +82,19 @@ internal static class FfmpegMediaService
             var info = new ProcessStartInfo(runtime)
             {
                 UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
-                RedirectStandardOutput = true, RedirectStandardError = true
+                RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input != null
             };
-            foreach (var argument in Arguments(source, hardwareAcceleration, thumbnail)) info.ArgumentList.Add(argument);
+            foreach (var argument in Arguments(source, hardwareAcceleration, thumbnail, input != null)) info.ArgumentList.Add(argument);
             using var process = Process.Start(info) ?? throw new IOException("Não foi possível iniciar o FFmpeg.");
             IDisposable? registration = null;
             Task? errors = null;
+            Task? feeding = null;
             using var cancel = token.Register(() => Stop(process));
             try
             {
                 registration = AppMemoryBudget.RegisterMediaWorker(process);
                 errors = DrainProgressAsync(process.StandardError, encodedTime, generationProgress);
+                if (input != null) feeding = WriteInputAsync(process.StandardInput.BaseStream, input, token);
                 await consume(process.StandardOutput.BaseStream, token).ConfigureAwait(false);
                 await process.WaitForExitAsync(token).ConfigureAwait(false);
                 await errors.ConfigureAwait(false);
@@ -107,6 +110,9 @@ internal static class FfmpegMediaService
             finally
             {
                 Stop(process);
+                if (feeding != null)
+                    try { await feeding.ConfigureAwait(false); }
+                    catch (Exception error) when (error is IOException or OperationCanceledException) { }
                 if (errors != null)
                 {
                     try { await errors.ConfigureAwait(false); } catch (IOException) { }
@@ -116,16 +122,26 @@ internal static class FfmpegMediaService
         }
     }
 
-    private static IEnumerable<string> Arguments(FileInfo source, bool hardwareAcceleration, bool thumbnail)
+    private static async Task WriteInputAsync(Stream stream, byte[] input, CancellationToken token)
+    {
+        await using (stream.ConfigureAwait(false))
+            await stream.WriteAsync(input, token).ConfigureAwait(false);
+    }
+
+    private static IEnumerable<string> Arguments(FileInfo source, bool hardwareAcceleration, bool thumbnail, bool piped)
     {
         var args = new List<string> { "-hide_banner", "-loglevel", thumbnail ? "error" : "info", "-nostdin", "-nostats", "-progress", "pipe:2",
             "-threads", "2", "-filter_threads", "1" };
         if (hardwareAcceleration && !thumbnail) args.AddRange(["-hwaccel", "auto"]);
-        args.AddRange(["-i", source.FullName, "-map", "0:v:0", "-sn", "-dn", "-map_metadata", "-1"]);
+        args.AddRange(["-protocol_whitelist", piped ? "pipe" : "file", "-i", piped ? "pipe:0" : source.FullName,
+            "-map", "0:v:0", "-sn", "-dn", "-map_metadata", "-1"]);
         if (thumbnail)
         {
-            args.AddRange(["-vf", "scale=200:200:force_original_aspect_ratio=increase,crop=200:200,setsar=1",
-                "-frames:v", "1", "-threads", "1", "-c:v", ThumbnailCache.IsImage(source.Name) ? "png" : "mjpeg",
+            var image = ThumbnailCache.IsImage(source.Name);
+            var scale = FormattableString.Invariant($"min(1,min({ThumbnailCache.ImageShortEdge}/min(iw,ih),{ThumbnailCache.ImageMaxEdge}/max(iw,ih)))");
+            var filter = image ? $"scale=w='max(1,round(iw*{scale}))':h='max(1,round(ih*{scale}))',setsar=1"
+                : "scale=200:200:force_original_aspect_ratio=increase,crop=200:200,setsar=1";
+            args.AddRange(["-vf", filter, "-frames:v", "1", "-threads", "1", "-c:v", image ? "png" : "mjpeg",
                 "-f", "image2pipe", "pipe:1"]);
         }
         else

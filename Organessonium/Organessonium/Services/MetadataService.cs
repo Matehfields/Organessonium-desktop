@@ -47,9 +47,13 @@ public sealed class MetadataService
         return stored;
     }
 
-    public async Task<MetadataWritePayload> CreateWritePayloadAsync(AppEntry entry, CancellationToken cancellationToken = default)
+    public Task<MetadataWritePayload> CreateWritePayloadAsync(AppEntry entry, CancellationToken cancellationToken = default) =>
+        CreateWritePayloadAsync(entry, cancellationToken, preserveFileTimestamps: false);
+
+    private async Task<MetadataWritePayload> CreateWritePayloadAsync(AppEntry entry, CancellationToken cancellationToken,
+        bool preserveFileTimestamps)
     {
-        var metadata = CreateMetadata(entry);
+        var metadata = CreateMetadata(entry, preserveFileTimestamps);
         var compactJson = EncodeJson(SerializeMetadata(metadata, CompactJsonOptions));
         if (compactJson.Length <= InlineContentLimit)
         {
@@ -72,7 +76,8 @@ public sealed class MetadataService
         if (nonce != null)
         {
             var encoded = EncodeJson(SerializeMetadata(CreateMetadata(entry), CompactJsonOptions));
-            var sent = await discord.WriteEncodedDocumentAsync(channelId, encoded, null, cancellationToken, nonce: nonce);
+            var sent = await discord.WriteEncodedDocumentAsync(channelId, encoded, null, cancellationToken,
+                nonce: nonce, onRateLimitWait: onRateLimitWait);
             return entry.MetadataMessageId = sent.Id;
         }
         var payload = await CreateWritePayloadAsync(entry, cancellationToken);
@@ -144,10 +149,11 @@ public sealed class MetadataService
         string channelId,
         AppEntry entry,
         CancellationToken cancellationToken = default,
-        Func<TimeSpan, Task>? onRateLimitWait = null)
+        Func<TimeSpan, Task>? onRateLimitWait = null,
+        bool preserveFileTimestamps = false)
     {
         entry.Normalize();
-        var payload = await CreateWritePayloadAsync(entry, cancellationToken);
+        var payload = await CreateWritePayloadAsync(entry, cancellationToken, preserveFileTimestamps);
         try
         {
             if (!string.IsNullOrWhiteSpace(entry.MetadataMessageId) && payload.Attachment == null)
@@ -472,8 +478,11 @@ public sealed class MetadataService
         return entry;
     }
 
-    public static FileMetadata CreateFileMetadata(AppEntry entry)
+    public static FileMetadata CreateFileMetadata(AppEntry entry) => CreateFileMetadata(entry, preserveFileTimestamps: false);
+
+    internal static FileMetadata CreateFileMetadata(AppEntry entry, bool preserveFileTimestamps)
     {
+        string Timestamp(string value) => preserveFileTimestamps ? value : NormalizeIsoTimestamp(value);
         return new FileMetadata
         {
             SchemaVersion = SchemaVersion,
@@ -484,10 +493,10 @@ public sealed class MetadataService
             Name = entry.Name,
             MimeType = entry.MimeType,
             SizeBytes = entry.SizeBytes,
-            UploadedAt = NormalizeIsoTimestamp(entry.UploadedAt),
-            ModifiedAt = string.IsNullOrWhiteSpace(entry.ModifiedAt) ? null : NormalizeIsoTimestamp(entry.ModifiedAt),
+            UploadedAt = Timestamp(entry.UploadedAt),
+            ModifiedAt = string.IsNullOrWhiteSpace(entry.ModifiedAt) ? null : Timestamp(entry.ModifiedAt),
             VersionId = string.IsNullOrWhiteSpace(entry.VersionId) ? null : entry.VersionId,
-            VersionUploadedAt = string.IsNullOrWhiteSpace(entry.VersionUploadedAt) ? null : NormalizeIsoTimestamp(entry.VersionUploadedAt),
+            VersionUploadedAt = string.IsNullOrWhiteSpace(entry.VersionUploadedAt) ? null : Timestamp(entry.VersionUploadedAt),
             Versions = entry.Versions.Count == 0 ? null : entry.Versions,
             BatchId = entry.BatchId,
             ParentFolderId = NormalizeParentId(entry.ParentFolderId),
@@ -538,12 +547,12 @@ public sealed class MetadataService
         };
     }
 
-    private static MetadataEntry CreateMetadata(AppEntry entry)
+    private static MetadataEntry CreateMetadata(AppEntry entry, bool preserveFileTimestamps = false)
     {
         entry.Normalize();
         MetadataEntry metadata = entry.Type == "folder"
             ? CreateFolderMetadata(entry)
-            : CreateFileMetadata(entry);
+            : CreateFileMetadata(entry, preserveFileTimestamps);
         Validate(metadata);
         return metadata;
     }

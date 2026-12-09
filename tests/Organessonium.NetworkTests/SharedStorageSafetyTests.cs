@@ -36,9 +36,9 @@ internal static partial class Program
         }
         var held = (await h.UploadAsync([await h.PrepareAsync("held.bin", "held"u8.ToArray())])).Single();
         var checkpoint = await h.Transfers.CreateDownloadAsync(held, h.Directory.CreateSubdirectory("held-download"));
-        var read = await h.Storage.BeginReadAsync("download:" + checkpoint.TransferId, held.FileId,
+        var read = await h.Storage.BeginReadAsync("download:" + checkpoint.TransferId,
             SharedStorageManager.Payloads(MetadataService.CreateFileMetadata(held)), default);
-        await read.LeaveRecoverableAsync();
+        await read.DisposeAsync();
         RequireSync(!await h.DeleteAsync(held), "a exclusão ignorou um download pausado");
         await h.Storage.ReconcileAsync();
         RequireSync(h.Server.Messages(held.ThreadId).Any(message => message.Id == held.ChunkReferences!.Single().MessageId), "reconciliação removeu bytes necessários ao checkpoint");

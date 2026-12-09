@@ -121,14 +121,28 @@ internal static partial class Program
             RequireSync(progress.All(item => item.Percent <= 100) && progress.Last().Percent == 100 &&
                 progress.Any(item => item.Message == "Verificando integridade do arquivo...") && !progress.Any(item => item.Message.Contains("Montando")),
                 "o progresso ainda mostra montagem ou não conclui em 100%");
+            var verification = progress.Where(item => item.Verification == DownloadVerificationStage.Final).ToArray();
+            RequireSync(verification.Length >= 2 && verification[0].DownloadedBytes == 0 &&
+                verification[^1].DownloadedBytes == h.Expected.LongLength && verification.All(item => item.Assembling && item.RateBytes == null),
+                "a conferência final não relatou os bytes lidos separadamente da rede");
         }
         return TestOutcome.Pass();
     }
 
     private static async Task<TestOutcome> DirectDownloadCheckpointSchedulingAsync()
     {
-        using var h = new DirectDownloadFixture(lengths: Enumerable.Repeat(128 * 1024, 20).ToArray());
+        using var h = new DirectDownloadFixture(lengths: Enumerable.Repeat(128 * 1024, 80).ToArray());
         var state = await h.Transfers.CreateDownloadAsync(h.Entry, h.Destination);
+        var activeDirectory = h.Transfers.Repository.ActiveDirectory.FullName;
+        var writes = 0;
+        var observed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var watcher = new FileSystemWatcher(activeDirectory, "*.tmp") { NotifyFilter = NotifyFilters.FileName };
+        watcher.Created += (_, item) =>
+        {
+            if (item.Name == "end.tmp") observed.TrySetResult();
+            else Interlocked.Increment(ref writes);
+        };
+        watcher.EnableRaisingEvents = true;
         var locks = (ConcurrentDictionary<string, SemaphoreSlim>)typeof(TransferStateRepository)
             .GetField("_locks", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .GetValue(h.Transfers.Repository)!;
@@ -156,6 +170,11 @@ internal static partial class Program
         RequireSync((await File.ReadAllBytesAsync(file.FullName)).SequenceEqual(h.Expected) &&
             saved is { DownloadReadyToFinalize: true } && saved.Chunks.All(chunk => chunk.Downloaded && chunk.Sha256?.Length == 64),
             "a sobreposição de rede/checkpoint perdeu integridade ou a confirmação durável");
+        await File.WriteAllTextAsync(Path.Combine(activeDirectory, "end.tmp"), "", timeout.Token);
+        await observed.Task.WaitAsync(timeout.Token);
+        RequireSync(writes is >= 4 and <= 6,
+            $"as 80 partes deveriam gravar poucos checkpoints, incluindo início, lote e finalização: {writes} gravações");
+        Console.WriteLine($"  {h.Plain.Length} partes, {writes} gravações de checkpoint.");
         return TestOutcome.Pass();
     }
 
@@ -249,11 +268,18 @@ internal static partial class Program
             }
             var before = h.Reads.ToDictionary(pair => pair.Key, pair => pair.Value);
             h.BeforeRead = null;
-            var output = await h.Run(state);
+            var resumedProgress = new ConcurrentQueue<DownloadProgress>();
+            var output = await h.Run(state, progress: resumedProgress.Enqueue);
             RequireSync((await File.ReadAllBytesAsync(output.FullName)).SequenceEqual(h.Expected) &&
                 (damage is "truncate" or "missing" ? h.Reads[3] > before[3] : h.Reads[3] == before[3]) &&
                 (damage == "truncate" ? h.Reads[0] == before[0] : h.Reads[0] > before[0]),
                 "a retomada não isolou regiões inválidas: " + damage);
+            var local = resumedProgress.Where(item => item.Verification == DownloadVerificationStage.Resume).ToArray();
+            if (damage != "missing")
+                RequireSync(local.Length >= 2 && local[0].DownloadedBytes == 0 && local[^1].VerificationComplete &&
+                    local.All(item => item.RateBytes == null) &&
+                    (damage != "truncate" || local[^1].DownloadedBytes == state.Chunks[0].LogicalSizeBytes),
+                    "a retomada não distinguiu a conferência local da velocidade de rede");
         }
         return TestOutcome.Pass();
     }
@@ -379,6 +405,51 @@ internal static partial class Program
         RequireSync(file.Length == h.Entry.SizeBytes && AppMemoryBudget.PeakCommittedBytes < AppMemoryBudget.LimitBytes,
             "o download ultrapassou o orçamento ou perdeu bytes após a espera");
         return TestOutcome.Pass();
+    }
+
+    private static async Task<TestOutcome> LargeDownloadCheckpointStreamsAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("organessonium-large-checkpoint-");
+        try
+        {
+            const int count = 9870;
+            const int partSize = DiscordLimits.AttachmentBytes;
+            var checksum = new string('a', 64);
+            var entry = AppEntry.File("large.bin", "large-thread", TransferState.Now(), (long)count * partSize, "/");
+            entry.FileId = "large-file";
+            entry.VersionId = "large-version";
+            entry.ChunkCount = count;
+            entry.Checksums = new PayloadChecksums { ChunkSizeBytes = partSize, Chunks = Enumerable.Repeat(checksum, count).ToList(), Sha256 = checksum };
+            entry.ChunkReferences = Enumerable.Range(0, count).Select(index => new ChunkReference
+            {
+                Index = index, MessageId = (870000000000000000L + index).ToString(), AttachmentId = (890000000000000000L + index).ToString()
+            }).ToList();
+            var repository = new TransferStateRepository(root);
+            var state = await new TransferManager(repository).CreateDownloadAsync(entry, root);
+            state.DownloadCheckpointVersion = TransferState.DirectDownloadVersion;
+            state.DownloadedChunks = Enumerable.Range(0, count - 1000).ToList();
+            state.PendingChunks = Enumerable.Range(count - 1000, 1000).ToList();
+            foreach (var part in state.Chunks)
+            {
+                part.Offset = (long)part.Index * partSize;
+                part.LogicalSizeBytes = partSize;
+                part.Downloaded = part.Index < count - 1000;
+                if (part.Downloaded) part.Sha256 = checksum;
+            }
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            await repository.SaveActiveAsync(state);
+            var allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+            var onDisk = repository.ActiveDirectory.EnumerateFiles("*.json").Single().Length;
+            var restored = await repository.LoadActiveByIdAsync(state.TransferId);
+            RequireSync(onDisk > 4_000_000 && allocated < onDisk && restored?.Chunks.Count == count &&
+                restored.DownloadedChunks.Count == count - 1000 && restored.PendingChunks.Count == 1000 &&
+                restored.Chunks[^1].Offset == (long)(count - 1) * partSize &&
+                restored.DownloadMetadata?.Checksums?.Sha256 == checksum,
+                "gravar o checkpoint criou uma cópia integral na RAM ou perdeu o estado de retomada");
+            Console.WriteLine($"DOWNLOAD_CHECKPOINT diskBytes={onDisk} allocatedBytes={allocated}");
+            return TestOutcome.Pass();
+        }
+        finally { root.Delete(true); }
     }
 
     private static async Task<TestOutcome> DirectDownloadReusesPayloadBuffersAsync()

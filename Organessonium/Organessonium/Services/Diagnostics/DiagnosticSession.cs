@@ -4,7 +4,9 @@ using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+#if !ELECTRON
 using System.Windows.Threading;
+#endif
 
 namespace Organessonium.Services.Diagnostics;
 
@@ -22,10 +24,12 @@ internal sealed class DiagnosticSession : IDisposable
     private readonly ManualResetEventSlim _monitorStop = new(false);
     private readonly string _marker;
     private readonly long _started = Stopwatch.GetTimestamp();
+#if !ELECTRON
     private Dispatcher? _dispatcher;
     private long _dispatcherAck = Stopwatch.GetTimestamp();
     private int _dispatcherPending;
     private bool _dispatcherStalled;
+#endif
     private int _queued;
     private int _pendingFlush;
     private long _dropped;
@@ -49,8 +53,8 @@ internal sealed class DiagnosticSession : IDisposable
         Directory = new DirectoryInfo(Path.Combine(root.FullName, Id));
         _marker = Path.Combine(Directory.FullName, "active.json");
         Record("session.started", "bootstrap", new { protocol = 1, processId = Environment.ProcessId,
-            version = typeof(App).Assembly.GetName().Version?.ToString(),
-            buildId = typeof(App).Assembly.ManifestModule.ModuleVersionId, runtime = Environment.Version.ToString() });
+            version = typeof(DiagnosticSession).Assembly.GetName().Version?.ToString(),
+            buildId = typeof(DiagnosticSession).Assembly.ManifestModule.ModuleVersionId, runtime = Environment.Version.ToString() });
         _writer = new Thread(WriteLoop) { IsBackground = true, Name = "Organessonium diagnostic observer" };
         _watchdog = new Thread(MonitorLoop) { IsBackground = true, Name = "Organessonium responsiveness observer" };
         _writer.Start();
@@ -64,6 +68,7 @@ internal sealed class DiagnosticSession : IDisposable
         TaskScheduler.UnobservedTaskException += OnUnobserved;
     }
 
+#if !ELECTRON
     internal void AttachDispatcher(Dispatcher dispatcher)
     {
         _dispatcher = dispatcher;
@@ -74,6 +79,7 @@ internal sealed class DiagnosticSession : IDisposable
 
     private void OnDispatcherError(object sender, DispatcherUnhandledExceptionEventArgs args) =>
         Exception("exception.dispatcher", "wpf", args.Exception);
+#endif
     private void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs args) =>
         Exception("exception.unobserved", "task", args.Exception);
     private void OnFatal(object sender, UnhandledExceptionEventArgs args)
@@ -205,6 +211,7 @@ internal sealed class DiagnosticSession : IDisposable
             observedExceptions = Interlocked.Exchange(ref _throws, 0), droppedEvents = Interlocked.Exchange(ref _dropped, 0),
             activeOperations = _operations.Values.Take(16).Select(op => new { id = op.Id, label = op.Label,
                 elapsedMilliseconds = Stopwatch.GetElapsedTime(op.Started).TotalMilliseconds }).ToArray() });
+#if !ELECTRON
         var dispatcher = _dispatcher;
         if (dispatcher != null && !dispatcher.HasShutdownStarted)
         {
@@ -219,6 +226,7 @@ internal sealed class DiagnosticSession : IDisposable
                 dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                 { Interlocked.Exchange(ref _dispatcherAck, Stopwatch.GetTimestamp()); Interlocked.Exchange(ref _dispatcherPending, 0); }));
         }
+#endif
         foreach (var (id, browser) in _browsers)
         {
             var delay = Stopwatch.GetElapsedTime(Interlocked.Read(ref browser.Ack)).TotalMilliseconds;
@@ -316,7 +324,9 @@ internal sealed class DiagnosticSession : IDisposable
         AppDomain.CurrentDomain.FirstChanceException -= OnThrow;
         AppDomain.CurrentDomain.UnhandledException -= OnFatal;
         TaskScheduler.UnobservedTaskException -= OnUnobserved;
+#if !ELECTRON
         if (_dispatcher != null) _dispatcher.UnhandledException -= OnDispatcherError;
+#endif
         lock (_gate) { _stop = true; _wake.Set(); _monitorStop.Set(); }
         if (_watchdog.Join(500)) _monitorStop.Dispose();
         if (_writer.Join(1000))

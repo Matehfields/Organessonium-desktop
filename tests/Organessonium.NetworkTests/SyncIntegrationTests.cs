@@ -295,6 +295,7 @@ internal static partial class Program
                     }
                     if (request.Method == HttpMethod.Patch && _channels[channel].TryGetValue(parts[2], out var previous))
                     {
+                        result.Author = previous.Author;
                         if (!payload.TryGetProperty("content", out _)) result.Content = previous.Content;
                         if (uploadedFiles.Count == 0 && payload.TryGetProperty("attachments", out var keep))
                         {

@@ -9,16 +9,18 @@ internal static class DiagnosticLabels
         "setFavorite", "refreshCurrentFolder", "refreshServerIndex", "loadVisibleThumbnails", "loadVisibleFolderStatistics",
         "requestPreview", "videoPlayback", "clearPreviewCache", "getPreviewCacheSize", "openPreviewMedia", "createFolder",
         "moveItems", "moveItem", "updateFolderColor", "renameItem", "requestFileInformation", "copyFile", "downloadVersion",
-        "resumeTransfers", "failInterruptedTransfers", "deleteApp", "deleteItems", "restoreItems", "restoreTrash", "saveMarkdown",
+        "resumeTransfers", "failInterruptedTransfers", "deleteApp", "deleteItems", "emptyTrash", "restoreItems", "restoreTrash", "saveMarkdown",
         "readMarkdown", "uploadFiles", "uploadFolder", "downloadApp", "downloadItems", "cancelOperation", "cancelUploadFile",
         "saveSettings", "updateSettings", "syncCreate", "syncLink", "syncRemove", "syncPause", "syncNow", "syncResolve"
     };
     private static readonly HashSet<string> Labels = new(StringComparer.Ordinal)
     { "bootstrap", "runtime", "wpf", "task", "webview", "javascript", "bridge", "work", "test", "http",
         "constructWpf", "runWpf", "App.DispatcherUnhandledException", "App.UnhandledException", "App.UnobservedTaskException",
-        "Bootstrap.Failed", "Video.Stream", "Video.FastStart", "Video.Progress", "PreviewUpload", "VideoPreviewUpload",
+        "Bootstrap.Failed", "startup.settings", "startup.webview", "Startup.LegacyPreviewCache",
+        "Registry.DeleteLibraryFile", "Registry.DeleteLibraryFolder", "Registry.LibraryMutation",
+        "Video.Stream", "Video.FastStart", "Video.Progress", "PreviewUpload", "VideoPreviewUpload",
         "_onAppsLoaded", "_onLocalAppsChanged", "_onLibraryStatistics", "_onError", "_onNonfatalError", "_opsAdd", "_opsUpdate",
-        "_opsProgress", "_opsUploadFileProgress", "_opsTransferMetrics", "_opsDone", "_onBackgroundActivity" };
+        "_opsProgress", "_opsUploadFileProgress", "_opsTransferMetrics", "_opsDone", "_opsLibraryProgress", "_onBackgroundActivity" };
     private static readonly HashSet<string> HttpWords = new(StringComparer.Ordinal)
     { "api", "v10", "channels", "messages", "threads", "guilds", "users", "me", "attachments", "active", "archived", "public", "id" };
 

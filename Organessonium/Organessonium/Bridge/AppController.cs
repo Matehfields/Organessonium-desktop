@@ -8,8 +8,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
-using System.Windows;
-using Microsoft.Win32;
 using Organessonium.Models;
 using Organessonium.Services;
 using System.Xml;
@@ -96,7 +94,7 @@ public sealed partial class AppController : IAsyncDisposable
             }
         }
     }
-    private readonly Window _owner;
+    private readonly IDesktopHost _host;
     private readonly SettingsStore _store;
     private WebMessageBridge _bridge;
     private readonly Func<DiscordSession, Task> _onConnected;
@@ -140,10 +138,11 @@ public sealed partial class AppController : IAsyncDisposable
     private AppRegistry? _registry;
     private string _currentPath = "/";
     private volatile bool _loggingOut;
+    private volatile bool _closing;
     private int _unindexedPayloadScanStarted;
 
-    public AppController(
-        Window owner,
+    internal AppController(
+        IDesktopHost host,
         SettingsStore store,
         WebMessageBridge bridge,
         Func<DiscordSession, Task> onConnected,
@@ -151,7 +150,7 @@ public sealed partial class AppController : IAsyncDisposable
         Action<bool>? onSplashChanged = null,
         Func<HttpClient>? downloadClientFactory = null)
     {
-        _owner = owner;
+        _host = host;
         _store = store;
         _bridge = bridge;
         _onConnected = onConnected;
@@ -164,7 +163,6 @@ public sealed partial class AppController : IAsyncDisposable
         playbackStore.Prune();
         _videoProgress = new VideoPlaybackTracker(playbackStore);
         _videoMemoryGuard = new VideoPlaybackMemoryGuard(() => !_loggingOut && !_videoSessions.IsEmpty, ReleaseVideoMemoryAsync, ReclaimVideoMemoryAsync);
-        if (Application.Current is App { SyncHost: { } syncHost }) AttachSyncHost(syncHost);
     }
 
     public void SetSession(DiscordSession session)
@@ -213,6 +211,7 @@ public sealed partial class AppController : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _closing = true;
         _closeConfirmationResponse?.TrySetResult(false);
         foreach (var request in _recoveryPasswordRequests.Values) request.TrySetResult(null);
         _recoveryPasswordRequests.Clear();
@@ -313,6 +312,7 @@ public sealed partial class AppController : IAsyncDisposable
             case "toggleTransferPause": ToggleTransferPause(ArgString(args, 0), ArgInt(args, 1, -1)); return Task.CompletedTask;
             case "resumeTransfers": _ = RunAsync(ResumeInterruptedTransfersAsync); return Task.CompletedTask;
             case "failInterruptedTransfers": _ = RunAsync(FailInterruptedTransfersAsync); return Task.CompletedTask;
+            case "discardFailedTransfer": _ = RunAsync(() => DiscardFailedTransferAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
             case "startDownload": return StartDownloadAsync(ArgString(args, 0), ArgString(args, 1));
             case "deleteApp": _ = RunAsync(() => QueueLibraryMutationAsync(ArgBool(args, 2, false) ? LibraryMutationKind.Delete : LibraryMutationKind.Trash, JsonSerializer.Serialize(new[] { ArgString(args, 1) }))); return Task.CompletedTask;
             case "deleteItems": _ = RunAsync(() => DeleteItemsAsync(ArgString(args, 0), ArgBool(args, 1, false))); return Task.CompletedTask;
@@ -334,7 +334,7 @@ public sealed partial class AppController : IAsyncDisposable
             case "saveSettings": SaveSettings(args); return Task.CompletedTask;
             case "testProxy": return TestProxyAsync(args);
             case "applyWindowTheme": _onThemeChanged(ArgString(args, 0, _store.Load().Theme)); return Task.CompletedTask;
-            case "setHostFullscreen": SetHostFullscreen(ArgBool(args, 0, false)); return Task.CompletedTask;
+            case "setHostFullscreen": return _host.SetFullscreenAsync(ArgBool(args, 0, false));
             case "chooseDownloadPath": return ChoosePathAsync("download", "Pasta de downloads");
             case "chooseDataPath": return ChooseDataPathAsync();
             default: return Task.CompletedTask;
@@ -460,7 +460,7 @@ public sealed partial class AppController : IAsyncDisposable
         _onSplashChanged(true);
         try
         {
-            await _owner.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Background);
+            await _host.DispatchAsync(() => Task.CompletedTask, background: true);
             await LogoutAsync();
         }
         catch
@@ -475,7 +475,7 @@ public sealed partial class AppController : IAsyncDisposable
         _loggingOut = true;
         ResetCleanupMonitoring();
         if (_syncHost != null) await _syncHost.SuspendAccountAsync();
-        if (_store.Load().StartWithWindows) await Organessonium.Services.Sync.StartupManager.SetEnabledAsync(false);
+        if (_store.Load().StartWithWindows) await _host.SetStartupAsync(false);
         _loadedApps = [];
         _favoriteApps = [];
         _deviceApps = [];
@@ -501,7 +501,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             await Task.WhenAll(_previewRequests.Values.Select(completion => completion.Task)).WaitAsync(TimeSpan.FromSeconds(15));
             await Task.WhenAll(_accountWork.Values.Select(completion => completion.Task)).WaitAsync(TimeSpan.FromSeconds(15));
-            if (_owner is MainWindow main) await main.ClearAccountBrowserDataAsync();
+            await _host.ClearBrowserDataAsync();
             await Task.Run(_store.ClearLocalDataForLogout);
         }
         catch (Exception)
@@ -517,11 +517,7 @@ public sealed partial class AppController : IAsyncDisposable
         await _bridge.CallAsync("_onLoggedOut");
     }
 
-    private Task OpenGuideAsync()
-    {
-        Process.Start(new ProcessStartInfo("https://github.com/Matehfields/organessonium") { UseShellExecute = true });
-        return Task.CompletedTask;
-    }
+    private Task OpenGuideAsync() => _host.OpenAsync("https://github.com/Matehfields/organessonium", external: true);
 
     private async Task<ResolvedDiscordChannels> ResolveDiscordChannelsAsync(
         string token,
@@ -705,8 +701,6 @@ public sealed partial class AppController : IAsyncDisposable
                 await _bridge.CallAsync("_onCachedAppsLoaded", cached);
             }
             if (hasCache) await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
-            WarmRootFolderStatistics(cached);
-
             _ = RunAsync(async () =>
             {
                 try
@@ -715,12 +709,11 @@ public sealed partial class AppController : IAsyncDisposable
                     var refreshed = await registry.LoadFolderSerialAsync(AppRegistry.RootFolderId, "/");
                     ReplaceLoadedFolder(AppRegistry.RootFolderId, refreshed);
                     await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
-                    WarmRootFolderStatistics(refreshed);
-                    await PublishLibraryFileCountAsync(registry);
+                    _ = RunAsync(() => registry.ResumePendingFolderSerialsAsync());
                 }
                 catch (OperationCanceledException)
                 {
-                    // App shutdown cancels the silent reconciliation.
+                    // App shutdown cancels the root read.
                 }
                 catch (Exception ex)
                 {
@@ -728,7 +721,7 @@ public sealed partial class AppController : IAsyncDisposable
                 }
                 finally
                 {
-                    QueueRegistryMaintenance(registry);
+                    registry.SharedStorage.ResumeRequestedCleanup();
                     await _bridge.CallAsync("_onFolderLoadState", "/", false);
                     await _bridge.CallAsync("_onServerReadState", false);
                 }
@@ -862,7 +855,11 @@ public sealed partial class AppController : IAsyncDisposable
                 ReplaceLoadedFolder(folderId, entries);
                 await Task.CompletedTask;
             }
-            if (rebuildSerials) await registry.RefreshServerIndexAsync(true, onFolderRefreshed: Refreshed);
+            if (rebuildSerials)
+            {
+                await registry.RefreshServerIndexAsync(true, onFolderRefreshed: Refreshed);
+                await ReadRemoteLibraryMutationsAsync(registry, RequireApi().PayloadLifetime);
+            }
             else await registry.RefreshSerialIndexAsync(onFolderRefreshed: Refreshed);
             await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
             var favoriteVersion = Interlocked.Increment(ref _favoriteLoadVersion);
@@ -1122,7 +1119,7 @@ public sealed partial class AppController : IAsyncDisposable
         if (refreshStatistics) _ = RunAsync(() => PublishLibraryFileCountAsync(registry));
     }
 
-    private async Task PublishLibraryFileCountAsync(AppRegistry registry)
+    private async Task PublishLibraryFileCountAsync(AppRegistry registry, bool cachedOnly = false)
     {
         if (_loggingOut)
         {
@@ -1132,7 +1129,8 @@ public sealed partial class AppController : IAsyncDisposable
         try
         {
             var revision = Interlocked.Read(ref _localStatisticsRevision);
-            var statistics = await registry.GetLibraryStatisticsAsync(AppRegistry.RootFolderId);
+            var statistics = cachedOnly ? await registry.GetCachedLibraryStatisticsAsync() :
+                await registry.GetLibraryStatisticsAsync(AppRegistry.RootFolderId);
             Task? publication = null;
             if (statistics != null)
             {
@@ -1176,23 +1174,6 @@ public sealed partial class AppController : IAsyncDisposable
             await _bridge.CallAsync("_onLibraryFileCount", statistics.FileCount);
         }
         finally { _statisticsPublicationGate.Release(); }
-    }
-
-    private void WarmRootFolderStatistics(IReadOnlyList<AppEntry> entries)
-    {
-        var folderIds = entries
-            .Where(entry => IsFolderEntry(entry) &&
-                            entry.ParentFolderId == AppRegistry.RootFolderId &&
-                            !string.IsNullOrWhiteSpace(entry.FolderId) &&
-                            entry.FolderId != AppRegistry.SynchronizedRootFolderId)
-            .Select(entry => entry.FolderId)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (folderIds.Count > 0)
-        {
-            _ = RunAsync(() => LoadVisibleFolderStatisticsAsync(
-                JsonSerializer.Serialize(folderIds, JsonOptions.Web), "/"));
-        }
     }
 
     private async Task LoadVisibleFolderStatisticsAsync(string visibleFolderIdsJson, string? requestedPath = null)
@@ -1381,7 +1362,12 @@ public sealed partial class AppController : IAsyncDisposable
                             }
 
                             var data = await http.GetByteArrayAsync(url, cancellationToken);
+#if ELECTRON
+                            using var thumbnail = await FfmpegMediaService.ThumbnailAsync(new FileInfo("thumbnail.png"), cancellationToken, input: data);
+                            thumb = ThumbnailCache.Store(app.PayloadCacheKey, thumbnail.Bytes);
+#else
                             thumb = ThumbnailCache.GenerateAndStore(app.PayloadCacheKey, data);
+#endif
                         }
 
                         return thumb;
@@ -1768,7 +1754,7 @@ public sealed partial class AppController : IAsyncDisposable
             await using (var output = readable.Create()) await input.CopyToAsync(output);
             file = readable;
         }
-        Process.Start(new ProcessStartInfo(file.FullName) { UseShellExecute = true });
+        await _host.OpenAsync(file.FullName);
     }
 
     private async Task RequestVideoQualityAsync(string threadId, string name, string quality)
@@ -2078,35 +2064,14 @@ public sealed partial class AppController : IAsyncDisposable
 
     private async Task StartUploadDialogAsync()
     {
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFileDialog
-            {
-                Title = "Selecionar arquivos",
-                Multiselect = true
-            };
-
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                _ = RunAsync(() => UploadPathsAsync(dialog.FileNames));
-            }
-        });
+        var paths = await _host.PickAsync(DesktopPicker.Files, "Selecionar arquivos");
+        if (paths.Length > 0) _ = RunAsync(() => UploadPathsAsync(paths));
     }
 
     private async Task StartFolderUploadDialogAsync()
     {
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFolderDialog
-            {
-                Title = "Selecionar pasta para upload"
-            };
-
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                _ = RunAsync(() => UploadPathsAsync([dialog.FolderName]));
-            }
-        });
+        var paths = await _host.PickAsync(DesktopPicker.Folder, "Selecionar pasta para upload");
+        if (paths.Length > 0) _ = RunAsync(() => UploadPathsAsync(paths));
     }
 
     private async Task UploadPathsAsync(IEnumerable<string> paths)
@@ -2124,30 +2089,57 @@ public sealed partial class AppController : IAsyncDisposable
         var all = CurrentLocalEntries();
         var serialFolderIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var path in paths)
+        var selection = paths.Select(path => (Path: path, IsFolder: Directory.Exists(path))).ToArray();
+        var preparationId = selection.Any(item => item.IsFolder) ? NewId() : null;
+        var preparationToken = preparationId == null ? CancellationToken.None : BeginTransferOperation(preparationId);
+        try
         {
-            if (Directory.Exists(path))
+            var directories = Array.Empty<FolderUploadPlan?>();
+            var totalFolders = 0;
+            if (preparationId != null)
             {
-                var dir = new DirectoryInfo(path);
-                var rootFolder = await CreateUploadFolderEntryAsync(registry, all, dir.Name, basePath, serialFolderIds);
-                folderCount++;
-                skipped += await CollectFolderUploadTasksAsync(
-                    registry,
-                    all,
-                    dir,
-                    PathRules.ChildPath(rootFolder),
-                    tasks,
-                    serialFolderIds,
-                    () => folderCount++);
+                await OpsAddAsync(preparationId, "folder-preparation", new DirectoryInfo(selection.First(item => item.IsFolder).Path).Name);
+                await _bridge.CallAsync("_opsFolderProgress", preparationId, 0, 0);
+                directories = await Task.Run(() => selection.Select(item => item.IsFolder
+                    ? ReadFolderUploadPlan(new DirectoryInfo(item.Path), preparationToken, ref skipped)
+                    : null).ToArray(), preparationToken);
+                totalFolders = directories.Sum(plan => plan?.Count ?? 0);
+                await _bridge.CallAsync("_opsFolderProgress", preparationId, 0, totalFolders);
             }
-            else if (File.Exists(path))
+            for (var index = 0; index < selection.Length; index++)
             {
-                tasks.Add(new UploadTask(new FileInfo(path), basePath));
+                var item = selection[index];
+                if (item.IsFolder) await CreatePlannedFolderAsync(directories[index]!, basePath);
+                else if (File.Exists(item.Path)) tasks.Add(new UploadTask(new FileInfo(item.Path), basePath));
+                else skipped++;
             }
-            else
+            if (preparationId != null) await OpsUpdateAsync(preparationId, "done", $"{folderCount}/{totalFolders} pastas preparadas");
+
+            async Task CreatePlannedFolderAsync(FolderUploadPlan plan, string parentPath)
             {
-                skipped++;
+                preparationToken.ThrowIfCancellationRequested();
+                var folder = await CreateUploadFolderEntryAsync(registry, all, plan.Name, parentPath, serialFolderIds, preparationToken);
+                var virtualPath = PathRules.ChildPath(folder);
+                foreach (var file in plan.Files) tasks.Add(new UploadTask(file, virtualPath));
+                await _bridge.CallAsync("_opsFolderProgress", preparationId, ++folderCount, totalFolders);
+                foreach (var child in plan.Children) await CreatePlannedFolderAsync(child, virtualPath);
             }
+        }
+        catch (OperationCanceledException) when (preparationId != null && preparationToken.IsCancellationRequested)
+        {
+            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+            await OpsUpdateAsync(preparationId, "cancelled", "Cancelado");
+            return;
+        }
+        catch (Exception error) when (preparationId != null)
+        {
+            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+            await OpsUpdateAsync(preparationId, "error", error.Message);
+            throw;
+        }
+        finally
+        {
+            if (preparationId != null) EndTransferOperation(preparationId);
         }
 
         if (tasks.Count == 0)
@@ -2156,7 +2148,7 @@ public sealed partial class AppController : IAsyncDisposable
             {
                 await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
                 await serialBatch.DisposeAsync();
-                await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), incremental: true);
+                await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
                 await _bridge.CallAsync("_onStatus", "OK Pasta criada sem arquivos para enviar.", false);
             }
             else
@@ -2167,14 +2159,38 @@ public sealed partial class AppController : IAsyncDisposable
             return;
         }
 
-        var resolved = await ResolveUploadConflictsAsync(tasks, all);
+        var destinations = tasks.Select(task => PathRules.Normalize(task.Path)).Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(path => path, path => path == "/" ? AppRegistry.RootFolderId : FolderIdForPath(all, path),
+                StringComparer.OrdinalIgnoreCase);
+        var confirmed = new List<AppEntry>(all);
+        foreach (var (path, id) in destinations)
+        {
+            if (id != null) confirmed.AddRange(await registry.LoadCachedFolderAsync(id, path));
+        }
+        var journal = (await _transferManager.RecoverableAsync())
+            .Where(state => state.TransferType == TransferTypes.Upload && state.SyncFolderId == null && !string.IsNullOrEmpty(state.SourcePath))
+            .ToLookup(state => UploadConflictKey(state.FileName, state.TargetPath), StringComparer.OrdinalIgnoreCase);
+        var alreadyQueued = tasks.RemoveAll(task =>
+        {
+            var path = PathRules.Normalize(task.Path);
+            var target = destinations[path];
+            return journal[UploadConflictKey(task.File.Name, path)].Any(state =>
+                string.Equals(state.SourcePath, task.File.FullName, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(state.TargetFolderId) ||
+                    string.Equals(state.TargetFolderId, target, StringComparison.OrdinalIgnoreCase)) &&
+                state.SizeBytes == task.File.Length && DateTimeOffset.TryParse(state.CreatedAt, out var added) &&
+                task.File.LastWriteTimeUtc <= added.UtcDateTime);
+        });
+        var resolved = await ResolveUploadConflictsAsync(tasks, confirmed.DistinctBy(EntryCacheKey).ToList());
         tasks = resolved.Tasks;
 
         if (tasks.Count == 0)
         {
             await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
-            await PublishLocalRegistryAsync(registry, CurrentLocalEntries());
-            await _bridge.CallAsync("_onStatus", "OK Upload cancelado.", false);
+            await serialBatch.DisposeAsync();
+            await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
+            await _bridge.CallAsync("_onStatus", alreadyQueued > 0
+                ? $"OK {alreadyQueued} arquivo(s) já estão na fila de upload." : "OK Upload cancelado.", false);
             return;
         }
 
@@ -2194,6 +2210,7 @@ public sealed partial class AppController : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            if (_closing) return;
             foreach (var task in tasks) await CancelUploadCheckpointAsync(task.PreparedTransfer);
             await OpsUpdateAsync(opId, "cancelled", "Cancelado");
             await _bridge.CallAsync("_onStatus", "Upload cancelado.", false);
@@ -2202,9 +2219,9 @@ public sealed partial class AppController : IAsyncDisposable
         {
             try
             {
-                await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+                if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
                 await serialBatch.DisposeAsync();
-                await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), incremental: true);
+                if (!_closing) await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
             }
             finally
             {
@@ -2404,7 +2421,8 @@ public sealed partial class AppController : IAsyncDisposable
         using var originalFiles = new SemaphoreSlim(Math.Max(1, fileParallelism), Math.Max(1, fileParallelism));
         using var smallOriginals = new SemaphoreSlim(DiscordLimits.MaxActiveSharedOriginalFiles, DiscordLimits.MaxActiveSharedOriginalFiles);
         using var pendingFiles = new SemaphoreSlim(DiscordLimits.MaxPendingUploadFiles, DiscordLimits.MaxPendingUploadFiles);
-        await using var journalWrite = await registry.SharedStorage.HoldJournalWriteAsync(cancellationToken);
+        await using var journalWrite = tasks.Any(task => task.PreparedTransfer is { SharedAllocationPending: true } or { Storage.Shared: true })
+            ? await registry.SharedStorage.HoldJournalWriteAsync(cancellationToken) : null;
         var uploadWorkers = settings.EffectiveUploadThreads;
         var partsPerFile = UploadConcurrencyPlanner.PartsPerFile(uploadWorkers, fileParallelism, settings.ForceUploadParallelism);
         using var uploadGate = new AdaptiveUploadGate(uploadWorkers, adaptive: !settings.ForceUploadParallelism);
@@ -2417,6 +2435,7 @@ public sealed partial class AppController : IAsyncDisposable
         var totalBytes = tasks.Sum(task => Math.Max(0, task.File.Length));
         long uploadedBytes = 0;
         long transmittedBytes = 0;
+        long lastTransferSample = 0;
         var fileCancellations = tasks.Select(_ => CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)).ToArray();
         for (var index = 0; index < fileCancellations.Length; index++)
             _uploadFileOperations[opId + ":" + index] = fileCancellations[index];
@@ -2424,6 +2443,11 @@ public sealed partial class AppController : IAsyncDisposable
         var producers = new SharedPayloadBatcher.ProductionExpectation?[tasks.Count];
         var originalsFinished = tasks.Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var waves = new List<Task>();
+        using var recoveryLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var recoveryByPool = new ConcurrentDictionary<string, Lazy<Task<SharedStorageManager.SharedUploadRecovery>>>();
+        Task<SharedStorageManager.SharedUploadRecovery> RecoverUploadPoolAsync(string id, CancellationToken token) =>
+            recoveryByPool.GetOrAdd(id, key => new Lazy<Task<SharedStorageManager.SharedUploadRecovery>>(
+                () => registry.SharedStorage.ReadUploadRecoveryAsync(key, recoveryLifetime.Token))).Value.WaitAsync(token);
         Task RunWorkersAsync(IEnumerable<int> indices) => Task.WhenAll(indices.Select(index =>
             RunPausableUploadAsync(opId, index, tasks[index], fileCancellations[index].Token, async (task, fileToken) =>
         {
@@ -2483,19 +2507,23 @@ public sealed partial class AppController : IAsyncDisposable
                     memoryCoordinator: memoryCoordinator,
                     maxParallelPartsPerFile: partsPerFile,
                     useBatchUi: true,
-                    onBytesUploaded: async (bytes, wireBytes) =>
+                    onBytesUploaded: (bytes, wireBytes) =>
                     {
-                        var currentBytes = Interlocked.Add(ref uploadedBytes, Math.Max(0, bytes));
-                        var currentWireBytes = Interlocked.Add(ref transmittedBytes, Math.Max(0, wireBytes));
-                        await OpsTransferMetricsAsync(
+                        Interlocked.Add(ref uploadedBytes, Math.Max(0, bytes));
+                        Interlocked.Add(ref transmittedBytes, Math.Max(0, wireBytes));
+                        var now = Environment.TickCount64;
+                        var last = Interlocked.Read(ref lastTransferSample);
+                        if (now - last < 250 || Interlocked.CompareExchange(ref lastTransferSample, now, last) != last)
+                            return Task.CompletedTask;
+                        return OpsTransferMetricsAsync(
                             opId,
                             "upload",
                             Volatile.Read(ref done),
                             tasks.Count,
-                            currentBytes,
+                            Interlocked.Read(ref uploadedBytes),
                             totalBytes,
                             transferActivity.ElapsedSeconds,
-                            currentWireBytes);
+                            Interlocked.Read(ref transmittedBytes));
                     },
                     transferActivity: transferActivity,
                     deferSerialSynchronization: true,
@@ -2503,6 +2531,7 @@ public sealed partial class AppController : IAsyncDisposable
                     onPreviewSize: size => Interlocked.Add(ref totalBytes, size), scheduledTransfer: task.PreparedTransfer != null && !task.Resuming,
                     reservationVerified: task.PreparedTransfer?.Storage?.Shared == true,
                     recoverSharedParts: task.Resuming || task.NeedsRemoteRecovery,
+                    recoverUploadPool: task.Resuming && !task.NeedsRemoteRecovery ? RecoverUploadPoolAsync : null,
                     onOriginalUploaded: ReleaseOriginal,
                     onPreviewGeneration: PreviewGenerationAsync,
                     onPublishingMetadata: () =>
@@ -2589,16 +2618,28 @@ public sealed partial class AppController : IAsyncDisposable
                             waitingForPublication: () => Volatile.Read(ref publishing) > 0);
                 waves.Add(RunWorkersAsync(wave));
                 await Task.WhenAll(wave.Select(index => originalsFinished[index].Task));
+                foreach (var thread in wave.Select(index => tasks[index].PreparedTransfer?.ThreadId).OfType<string>().Distinct())
+                    if (recoveryByPool.TryGetValue(thread, out var scan) && scan.IsValueCreated && scan.Value.IsCompletedSuccessfully)
+                        recoveryByPool.TryRemove(thread, out _);
                 pending.RemoveAll(wave.Contains);
             }
             await Task.WhenAll(waves);
-            registry.SharedStorage.RequestReservationReconciliation();
+            try { await registry.SharedStorage.CompletePublishedReservationsAsync(uploadedEntries.Values, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception error) { AppLogger.Error("Upload.ReservationCommit", error); }
         }
         finally
         {
             try { await Task.WhenAll(waves); }
             finally
             {
+                await recoveryLifetime.CancelAsync();
+                foreach (var scan in recoveryByPool.Values.Where(scan => scan.IsValueCreated))
+                {
+                    try { await scan.Value; }
+                    catch (OperationCanceledException) when (recoveryLifetime.IsCancellationRequested) { }
+                    catch (Exception error) { AppLogger.Error("Upload.Recovery", error); }
+                }
                 for (var index = 0; index < fileCancellations.Length; index++)
                 {
                     if (fileCancellations[index].IsCancellationRequested)
@@ -2681,6 +2722,7 @@ public sealed partial class AppController : IAsyncDisposable
         bool scheduledTransfer = false,
         bool reservationVerified = false,
         bool recoverSharedParts = true,
+        Func<string, CancellationToken, Task<SharedStorageManager.SharedUploadRecovery>>? recoverUploadPool = null,
         Action? onOriginalUploaded = null,
         Action? onPublishingMetadata = null,
         Func<bool, CancellationToken, Task>? onPreviewGeneration = null)
@@ -2732,6 +2774,10 @@ public sealed partial class AppController : IAsyncDisposable
         var threadId = "";
         TransferState? transferState = existingTransferState;
         var hadSharedAllocation = existingTransferState?.Storage?.Shared == true;
+        var priorPublication = hadSharedAllocation && existingTransferState!.TotalChunks > 0 &&
+            existingTransferState.UploadedChunks.Count >= existingTransferState.TotalChunks
+            ? existingTransferState.UploadedChunks.Max(chunk => ulong.TryParse(chunk.MessageId, out var id) ? id : 0)
+            : (ulong?)null;
         IAsyncDisposable? payloadLease = null;
         SharedUploadContext? sharedUpload = null;
         try
@@ -2798,7 +2844,7 @@ public sealed partial class AppController : IAsyncDisposable
                 var reservation = new SharedStorageReservation(transferState.FileId, transferState.TransferId, transferState.ThreadId, transferState.Storage);
                 if (!scheduledTransfer && !reservationVerified) await registry.SharedStorage.VerifyReservationAsync(reservation, cancellationToken);
                 sharedUpload = new SharedUploadContext(registry.SharedStorage, reservation);
-                payloadLease = await registry.SharedStorage.HoldWritesAsync([transferState.ThreadId], cancellationToken);
+                payloadLease = await RequireApi().AcquireThreadWriteAsync(transferState.ThreadId, cancellationToken);
             }
             transferState.FileName = name;
             transferState.SourcePath = originalFile.FullName;
@@ -2862,16 +2908,22 @@ public sealed partial class AppController : IAsyncDisposable
             {
                 await ReportUploadItemProgressAsync(opId, fileIndex, fileTotal, -1,
                     "Verificando partes do upload anterior...", throttle, true, useBatchUi, batchStatus: "queued", progressTracker: progressTracker);
-                var recovered = await sharedUpload.Manager.RecoverChunksAsync(sharedUpload.Reservation,
-                    EncryptedPayloadRoles.Original, totalChunks, cancellationToken);
-                foreach (var reference in recovered.Where(reference => !transferState.UploadedChunks.Any(chunk => chunk.Index == reference.Index)))
+                var recovery = await (recoverUploadPool ?? sharedUpload.Manager.ReadUploadRecoveryAsync)(transferState.ThreadId, cancellationToken);
+                var recovered = recovery.Find(sharedUpload.Reservation, EncryptedPayloadRoles.Original, totalChunks);
+                foreach (var (part, reference) in recovered.Where(item => !transferState.UploadedChunks.Any(chunk => chunk.Index == item.Reference.Index)))
                 {
-                    var message = await RequireApi().ResolvePayloadMessageAsync(transferState.ThreadId, reference.MessageId, cancellationToken);
-                    var attachment = message.Attachments.Single(item => item.Id == reference.AttachmentId);
                     var recoveredBatch = string.IsNullOrEmpty(transferState.BatchId) ? transferState.TransferId[..10] : transferState.BatchId;
                     await _transferManager.MarkUploadChunksAsync(transferState, new ForumUploadedBatch(transferState.ThreadId, recoveredBatch,
                         [new ForumUploadedChunk(transferState.ThreadId, recoveredBatch, reference.Index, reference.MessageId,
-                            attachment.Size, attachment.Size - EncryptionService.EnvelopeOverheadBytes, reference.AttachmentId)]), cancellationToken);
+                            part.SizeBytes, part.SizeBytes - EncryptionService.EnvelopeOverheadBytes, reference.AttachmentId)]), cancellationToken);
+                }
+                if (transferState.ThumbnailRef == null &&
+                    recovery.Find(sharedUpload.Reservation, EncryptedPayloadRoles.Preview, 1).FirstOrDefault().Reference is { } thumbnail)
+                {
+                    transferState.ThumbnailRef = new AttachmentReference
+                        { MessageId = thumbnail.MessageId, AttachmentId = thumbnail.AttachmentId };
+                    transferState.ThumbnailMessageId = thumbnail.MessageId;
+                    await _transferManager.SaveAsync(transferState, cancellationToken);
                 }
             }
             var uploadedMap = transferState.UploadedChunks
@@ -3087,8 +3139,9 @@ public sealed partial class AppController : IAsyncDisposable
             entry.VideoPreviewSizeBytes = previewIds.VideoPreviewSizeBytes;
             if (transferState.Replacement != null)
                 entry = await PublishFileVersionAsync(registry, transferState.Replacement, entry, cancellationToken, ReportRateLimitWaitAsync);
-            else if (scheduledTransfer && entry.Storage?.Shared == true)
-                await registry.AddNewUploadEntryAsync(entry, cancellationToken, ReportRateLimitWaitAsync);
+            else if (entry.Storage?.Shared == true && (scheduledTransfer || reservationVerified))
+                entry = await registry.AddNewUploadEntryAsync(entry, cancellationToken, ReportRateLimitWaitAsync,
+                    priorPublication, transferState.MetadataMessageId);
             else
                 await registry.AddEntryAsync(entry, cancellationToken, ReportRateLimitWaitAsync,
                     synchronizeSerials: !deferSerialSynchronization);
@@ -3391,7 +3444,7 @@ public sealed partial class AppController : IAsyncDisposable
         _ = RunAsync(async () =>
         {
             using var networkStatus = NetworkRetryPolicy.TransferScope(cancellationToken,
-                () => { if (!cancellationToken.IsCancellationRequested) _ = OpsUpdateAsync(opId, "active", "Aguardando rede..."); });
+                () => { if (!cancellationToken.IsCancellationRequested) _ = OpsUpdateAsync(opId, "waiting", "Aguardando rede..."); });
             TransferState? transferState = null;
             long totalDownloadBytes = 0;
             long totalReceivedBytes = 0;
@@ -3408,6 +3461,7 @@ public sealed partial class AppController : IAsyncDisposable
                 if (entry != null)
                 {
                     transferState = await _transferManager.CreateDownloadAsync(entry, dest, cancellationToken);
+                    await _bridge.CallAsync("_opsClearTransferFailure", transferState.TransferId);
                     await RunPausableDownloadAsync(opId, transferState, cancellationToken, async attemptToken =>
                     {
                         await Downloader().DownloadAndAssembleAsync(
@@ -3419,8 +3473,10 @@ public sealed partial class AppController : IAsyncDisposable
                         attemptToken,
                         progress =>
                         {
-                            _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent), progress.Assembling ? progress.Message
-                                : $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
+                            if (ReportDownloadCheck(opId, progress)) return;
+                            if (!progress.Assembling)
+                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                    $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
                                 Interlocked.Exchange(ref totalDownloadBytes, Math.Max(0, progress.TotalBytes));
@@ -3436,8 +3492,10 @@ public sealed partial class AppController : IAsyncDisposable
                     await Downloader().DownloadAndAssembleAsync(threadId, dest, msg => _ = OpsUpdateAsync(opId, "active", msg), cancellationToken,
                         progress =>
                         {
-                            _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent), progress.Assembling ? progress.Message
-                                : $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
+                            if (ReportDownloadCheck(opId, progress)) return;
+                            if (!progress.Assembling)
+                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                    $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
                                 Interlocked.Exchange(ref totalDownloadBytes, Math.Max(0, progress.TotalBytes));
@@ -3484,7 +3542,7 @@ public sealed partial class AppController : IAsyncDisposable
                     await _transferManager.RecordDownloadFailureAsync(transferState, ex, CancellationToken.None);
                 }
 
-                await OpsUpdateAsync(opId, "error", ex.Message);
+                await ShowTransferFailureAsync(opId, transferState, ex.Message);
                 if (ex is EncryptedPayloadIntegrityException integrity &&
                     await OfferRetryEncryptedDownloadAsync(integrity))
                 {
@@ -3553,6 +3611,7 @@ public sealed partial class AppController : IAsyncDisposable
                     try
                     {
                         transferState = await _transferManager.CreateDownloadAsync(app, destDir, cancellationToken);
+                        await _bridge.CallAsync("_opsClearTransferFailure", transferState.TransferId);
                         await RunPausableDownloadAsync(opId, transferState, cancellationToken, async attemptToken =>
                     {
                         await Downloader().DownloadAndAssembleAsync(
@@ -3564,6 +3623,8 @@ public sealed partial class AppController : IAsyncDisposable
                             attemptToken,
                             progress =>
                             {
+                                if (ReportDownloadCheck(opId, progress)) return;
+                                if (progress.Assembling) return;
                                 Interlocked.Exchange(ref currentFileBytes, Math.Max(0, progress.DownloadedBytes));
                                 Interlocked.Exchange(ref currentFileTotal, Math.Max(0, progress.TotalBytes));
                                 var aggregate = completedBeforeFile + Math.Max(0, progress.DownloadedBytes);
@@ -3620,6 +3681,11 @@ public sealed partial class AppController : IAsyncDisposable
                         if (transferState != null)
                         {
                             await _transferManager.RecordDownloadFailureAsync(transferState, ex, CancellationToken.None);
+                            if (transferState.Status == TransferStatuses.Failed)
+                            {
+                                await OpsAddAsync(transferState.TransferId, "download", transferState.FileName);
+                                await ShowTransferFailureAsync(transferState.TransferId, transferState, ex.Message);
+                            }
                         }
 
                         if (ex is EncryptedPayloadIntegrityException integrity &&
@@ -3670,13 +3736,24 @@ public sealed partial class AppController : IAsyncDisposable
         await _bridge.CallAsync("_onAppsRemoved", deleted);
     }
 
-    private async Task<int> DeleteLibraryEntriesAsync(AppRegistry registry, IReadOnlyList<AppEntry> selected, CancellationToken token)
+    private async Task<int> DeleteLibraryEntriesAsync(AppRegistry registry, LibraryMutation job, CancellationToken token)
     {
         await using var serialBatch = registry.BeginSerialBatch();
+        var selected = job.Changes.Select(change => change.Source).ToList();
         var all = new List<AppEntry>();
+        var verified = new Dictionary<string, (AppEntry Entry, string ChannelId)>(StringComparer.Ordinal);
+        await ReportLibraryOperationAsync(job.OperationId, "prepare");
         foreach (var folder in selected.Where(IsFolderEntry))
         {
-            try { all.AddRange(await registry.LoadFolderTreeAsync(folder, allowOrphanThread: true, cancellationToken: token)); }
+            try
+            {
+                all.AddRange(await registry.LoadFolderTreeAsync(folder, allowOrphanThread: true, cancellationToken: token,
+                    onVerifiedEntry: (entry, channel) =>
+                    {
+                        if (entry.Type == "file" && (entry.SizeBytes == 0 || entry.LogicalChunkCount > 0))
+                            verified[entry.MetadataMessageId] = (entry, channel);
+                    }));
+            }
             catch (DiscordApiException error) when ((int)error.StatusCode == 404 &&
                 !_store.LoadFolderIndexMappings().ContainsKey(folder.FolderId))
             {
@@ -3689,6 +3766,11 @@ public sealed partial class AppController : IAsyncDisposable
         var cleanups = new ConcurrentBag<StorageCleanupRecord>();
         if (plan.Files.Count > 0)
         {
+            var remaining = plan.Files.Where(file => !verified.ContainsKey(file.MetadataMessageId)).ToList();
+            foreach (var source in await registry.FindLibraryDeletionSourcesAsync(remaining, token)) verified[source.Key] = source.Value;
+            var confirmed = 0;
+            long lastProgress = 0;
+            await ReportLibraryOperationAsync(job.OperationId, "delete", 0, plan.Files.Count);
             var mappings = _store.LoadFolderIndexMappings();
             var indices = plan.Files.Select(file => mappings.GetValueOrDefault(file.ParentFolderId ?? AppRegistry.RootFolderId)?.ThreadId)
                 .Where(thread => !string.IsNullOrWhiteSpace(thread)).Cast<string>();
@@ -3698,18 +3780,27 @@ public sealed partial class AppController : IAsyncDisposable
             {
                 try
                 {
-                    if (await registry.FindLibrarySourceAsync(file, cancellation) is { } source)
+                    var live = verified.TryGetValue(file.MetadataMessageId, out var known) ? known :
+                        await registry.FindLibrarySourceAsync(file, cancellation);
+                    if (live is { } source)
                     {
                         var details = source.Entry;
-                        var cleanup = await registry.SharedStorage.BeginCleanupAsync(details, cancellation);
-                        await registry.DeleteEntryAsync(details, cancellation, synchronizeSerials: false, allowMissing: true);
+                        var cleanup = await registry.SharedStorage.BeginCleanupAsync(details, cancellation, source.ChannelId);
+                        await registry.DeleteVerifiedLibraryFileAsync(details, source.ChannelId, cancellation);
                         cleanups.Add(cleanup);
                         ThumbnailCache.Remove(details.ThumbnailCacheKey);
                         _videoProgress.Delete(details.FileId);
                     }
+                    else await registry.RemoveCachedDeletedLibraryFileAsync(file, cancellation);
                     deleted.Add(file);
+                    var count = Interlocked.Increment(ref confirmed);
+                    var now = Environment.TickCount64;
+                    var last = Interlocked.Read(ref lastProgress);
+                    if (count == plan.Files.Count || (now - last >= 250 && Interlocked.CompareExchange(ref lastProgress, now, last) == last))
+                        await ReportLibraryOperationAsync(job.OperationId, "delete", Volatile.Read(ref confirmed), plan.Files.Count);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                catch (Microsoft.Data.Sqlite.SqliteException error) when (error.SqliteErrorCode is 5 or 6) { throw; }
                 catch (Exception error)
                 {
                     Interlocked.Increment(ref failed);
@@ -3720,12 +3811,15 @@ public sealed partial class AppController : IAsyncDisposable
 
         if (failed == 0)
         {
+            var confirmedFolders = 0;
+            if (plan.Folders.Count > 0) await ReportLibraryOperationAsync(job.OperationId, "folders", 0, plan.Folders.Count);
             foreach (var folder in plan.Folders)
             {
                 try
                 {
                     await registry.DeleteEntryAsync(folder, token, synchronizeSerials: false, allowMissing: true);
                     deleted.Add(folder);
+                    await ReportLibraryOperationAsync(job.OperationId, "folders", ++confirmedFolders, plan.Folders.Count);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception error)
@@ -3738,7 +3832,7 @@ public sealed partial class AppController : IAsyncDisposable
         await PublishDeletedEntriesAsync(deleted.ToArray());
         await registry.SynchronizeFolderSerialsAsync(deleted.Select(entry => entry.ParentFolderId), token);
         await serialBatch.DisposeAsync();
-        await QueuePhysicalCleanupAsync(registry, cleanups.ToArray());
+        await QueuePhysicalCleanupAsync(registry, job.OperationId, cleanups.ToArray());
         return failed;
     }
 
@@ -3775,6 +3869,7 @@ public sealed partial class AppController : IAsyncDisposable
         var files = new List<AppEntry>();
         var folders = new List<AppEntry>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var children = all.ToLookup(entry => entry.ParentFolderId, StringComparer.OrdinalIgnoreCase);
 
         void Add(AppEntry entry)
         {
@@ -3786,6 +3881,10 @@ public sealed partial class AppController : IAsyncDisposable
             if (IsFolderEntry(entry))
             {
                 folders.Add(entry);
+                var descendants = string.IsNullOrWhiteSpace(entry.FolderId)
+                    ? all.Where(child => child != entry && IsInsideFolder(child, PathRules.ChildPath(entry)))
+                    : children[entry.FolderId];
+                foreach (var child in descendants) Add(child);
             }
             else
             {
@@ -3793,22 +3892,7 @@ public sealed partial class AppController : IAsyncDisposable
             }
         }
 
-        foreach (var entry in selected)
-        {
-            if (IsFolderEntry(entry))
-            {
-                foreach (var child in all.Where(child => child != entry && IsDescendantOfFolder(child, entry, all)))
-                {
-                    Add(child);
-                }
-
-                Add(entry);
-            }
-            else
-            {
-                Add(entry);
-            }
-        }
+        foreach (var entry in selected) Add(entry);
 
         folders = folders
             .OrderByDescending(folder => PathRules.ChildPath(folder).Count(ch => ch == '/'))
@@ -3944,21 +4028,8 @@ public sealed partial class AppController : IAsyncDisposable
             return;
         }
 
-        string? selected = null;
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFileDialog
-            {
-                Title = "Selecionar imagem",
-                Multiselect = false,
-                Filter = "Imagens|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.tif;*.tiff|Todos os arquivos|*.*"
-            };
-
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                selected = dialog.FileName;
-            }
-        });
+        var selected = (await _host.PickAsync(DesktopPicker.File, "Selecionar imagem",
+            "Imagens|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg;*.tif;*.tiff|Todos os arquivos|*.*")).FirstOrDefault();
 
         if (string.IsNullOrWhiteSpace(selected))
         {
@@ -4106,14 +4177,6 @@ public sealed partial class AppController : IAsyncDisposable
     }
 
 
-    private void SetHostFullscreen(bool enabled)
-    {
-        if (_owner is Organessonium.MainWindow mainWindow)
-        {
-            mainWindow.SetBridgeFullscreen(enabled);
-        }
-    }
-
     private Task ResolveEncryptedMarkdownImageAsync(string tabId, string documentId, string value) =>
         ResolveMarkdownImagePreviewAsync(tabId, value, async () =>
         {
@@ -4227,22 +4290,8 @@ public sealed partial class AppController : IAsyncDisposable
 
         CustomEncryptionKeyProvider.ValidateRecoveryPassword(password);
 
-        string? selected = null;
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new SaveFileDialog
-            {
-                Title = "Exportar chave de recuperação",
-                Filter = "Chave de recuperação do Organessônium|*.organessonium-key",
-                DefaultExt = ".organessonium-key",
-                AddExtension = true,
-                FileName = "organessonium-recovery.organessonium-key"
-            };
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                selected = dialog.FileName;
-            }
-        });
+        var selected = (await _host.PickAsync(DesktopPicker.Save, "Exportar chave de recuperação",
+            "Chave de recuperação do Organessônium|*.organessonium-key", "organessonium-recovery.organessonium-key")).FirstOrDefault();
 
         if (string.IsNullOrWhiteSpace(selected))
         {
@@ -4255,19 +4304,8 @@ public sealed partial class AppController : IAsyncDisposable
 
     private async Task ImportCustomEncryptionKeyAsync()
     {
-        string? selected = null;
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFileDialog
-            {
-                Title = "Importar chave de recuperação",
-                Filter = "Chave de recuperação do Organessônium|*.organessonium-key"
-            };
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                selected = dialog.FileName;
-            }
-        });
+        var selected = (await _host.PickAsync(DesktopPicker.File, "Importar chave de recuperação",
+            "Chave de recuperação do Organessônium|*.organessonium-key")).FirstOrDefault();
 
         if (string.IsNullOrWhiteSpace(selected))
         {
@@ -4435,29 +4473,13 @@ public sealed partial class AppController : IAsyncDisposable
 
     private async Task ChoosePathAsync(string type, string title)
     {
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFolderDialog { Title = title };
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                _ = _bridge.CallAsync("_onPathChosen", type, dialog.FolderName);
-            }
-        });
+        var selected = (await _host.PickAsync(DesktopPicker.Folder, title)).FirstOrDefault();
+        if (selected != null) await _bridge.CallAsync("_onPathChosen", type,
+            type == "data" ? SettingsStore.NormalizeDataDirectorySelection(selected) : selected);
     }
 
 
-    private async Task ChooseDataPathAsync()
-    {
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new OpenFolderDialog { Title = "Pasta onde salvar OrganessoniumData" };
-            if (dialog.ShowDialog(_owner) == true)
-            {
-                var dataPath = SettingsStore.NormalizeDataDirectorySelection(dialog.FolderName);
-                _ = _bridge.CallAsync("_onPathChosen", "data", dataPath);
-            }
-        });
-    }
+    private Task ChooseDataPathAsync() => ChoosePathAsync("data", "Pasta onde salvar OrganessoniumData");
     private Task<DirectoryInfo?> ResolveDownloadDirectoryAsync(string title)
     {
         var path = WindowsDownloadsFolder.Resolve(_store.Load().DownloadPath);
@@ -4686,6 +4708,17 @@ public sealed partial class AppController : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _interruptedTransfersChecked, 1) != 0) return;
         var states = (await _transferManager.RecoverableAsync()).Where(state => state.SyncFolderId == null).ToList();
+        foreach (var state in states.Where(state => state.TransferType == TransferTypes.Download &&
+            state.Status == TransferStatuses.Paused && state.LastError == "O metadata criptografado não contém referências aos chunks."))
+            await _transferManager.FailAsync(state, new InvalidDataException(state.LastError!));
+        var failures = (await _transferManager.Repository.LoadFailedAsync()).Where(state => state.SyncFolderId == null).ToList();
+        foreach (var failed in failures)
+        {
+            await OpsAddAsync(failed.TransferId, failed.TransferType, failed.FileName);
+            await ShowTransferFailureAsync(failed.TransferId, failed, failed.LastError ?? "Falha na transferência.");
+        }
+        var failedIds = failures.Select(state => state.TransferId).ToHashSet(StringComparer.Ordinal);
+        states.RemoveAll(state => !TransferStatuses.IsRecoverable(state.Status) || failedIds.Contains(state.TransferId));
         if (states.Count == 0)
         {
             return;
@@ -4750,7 +4783,9 @@ public sealed partial class AppController : IAsyncDisposable
             if (!await Task.Run(() => source.Exists))
             {
                 await OpsAddAsync(state.TransferId, "upload", state.FileName);
-                await OpsUpdateAsync(state.TransferId, "error", "Arquivo de origem não existe mais.");
+                const string missingSource = "Arquivo de origem não existe mais.";
+                await _transferManager.FailAsync(state, new FileNotFoundException(missingSource));
+                await ShowTransferFailureAsync(state.TransferId, state, missingSource);
                 continue;
             }
             uploads.Add(new UploadTask(source, state.TargetPath, state.Replacement) { PreparedTransfer = state, Resuming = true });
@@ -4767,10 +4802,11 @@ public sealed partial class AppController : IAsyncDisposable
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
+                if (_closing) return;
                 foreach (var task in uploads) await CancelUploadCheckpointAsync(task.PreparedTransfer);
                 await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
                 await serialBatch.DisposeAsync();
-                await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), incremental: true);
+                await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
                 await OpsUpdateAsync(uploadId, "cancelled", "Cancelado");
                 return;
             }
@@ -4789,7 +4825,8 @@ public sealed partial class AppController : IAsyncDisposable
 
                 if (state.TransferType.Equals(TransferTypes.Download, StringComparison.OrdinalIgnoreCase))
                 {
-                    var entry = state.DownloadMetadata == null ? all.FirstOrDefault(app =>
+                    var entry = state.DownloadMetadata == null ? _store.LoadCachedFileByRequestId(state.MetadataMessageId ?? state.FileId) ??
+                        all.FirstOrDefault(app =>
                         (!string.IsNullOrWhiteSpace(state.FileId) && app.FileId == state.FileId) ||
                         (state.Storage?.Shared != true && !string.IsNullOrWhiteSpace(state.ThreadId) && app.ThreadId == state.ThreadId))
                         : new MetadataService().ToAppEntry(new MetadataEnvelope(state.MetadataMessageId ?? "", state.DownloadMetadata));
@@ -4816,7 +4853,10 @@ public sealed partial class AppController : IAsyncDisposable
                         attemptToken,
                         progress =>
                         {
-                            _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent), progress.Message);
+                            if (ReportDownloadCheck(opId, progress)) return;
+                            if (!progress.Assembling)
+                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                    $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
                                 Interlocked.Exchange(ref receivedBytes, progress.RateBytes ?? progress.DownloadedBytes);
@@ -4850,7 +4890,7 @@ public sealed partial class AppController : IAsyncDisposable
             {
                 AppLogger.Error("Transfer.Resume", ex, state.TransferId);
                 await _transferManager.RecordDownloadFailureAsync(state, ex, CancellationToken.None);
-                await OpsUpdateAsync(opId, "error", ex.Message);
+                await ShowTransferFailureAsync(opId, state, ex.Message);
             }
             finally
             {
@@ -4860,7 +4900,7 @@ public sealed partial class AppController : IAsyncDisposable
 
         await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
         await serialBatch.DisposeAsync();
-        await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), incremental: true);
+        await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
         if (!silent)
         {
             await _bridge.CallAsync("_onStatus", $"{resumed}/{states.Count} transferência(s) retomada(s).", false);
@@ -4921,149 +4961,19 @@ public sealed partial class AppController : IAsyncDisposable
         }
     }
 
-    private async Task<bool> OfferRetryEncryptedDownloadAsync(EncryptedPayloadIntegrityException integrity)
-    {
-        var shouldRetry = false;
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            var dialog = new Window
-            {
-                Owner = _owner,
-                Title = "Organessônium",
-                Width = 500,
-                SizeToContent = SizeToContent.Height,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                ResizeMode = ResizeMode.NoResize,
-                ShowInTaskbar = false
-            };
-
-            var panel = new System.Windows.Controls.StackPanel
-            {
-                Margin = new Thickness(24),
-                Width = 452
-            };
-            panel.Children.Add(new System.Windows.Controls.TextBlock
-            {
-                Text = integrity.EncryptionMode == EncryptionModes.Custom
-                    ? "Não foi possível autenticar este arquivo. Verifique se a chave de criptografia correta está configurada."
-                    : "Não foi possível verificar a integridade deste arquivo.",
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 14
-            });
-            panel.Children.Add(new System.Windows.Controls.TextBlock
-            {
-                Text = "O download foi tentado três vezes com dados novos. Nenhum conteúdo foi aberto.",
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 12, 0, 0),
-                Opacity = 0.72
-            });
-
-            var buttons = new System.Windows.Controls.StackPanel
-            {
-                Orientation = System.Windows.Controls.Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 22, 0, 0)
-            };
-            var closeButton = new System.Windows.Controls.Button
-            {
-                Content = "Fechar",
-                MinWidth = 88,
-                IsCancel = true
-            };
-            closeButton.Click += (_, _) => dialog.DialogResult = false;
-            var retryButton = new System.Windows.Controls.Button
-            {
-                Content = "Tentar novamente",
-                MinWidth = 136,
-                Margin = new Thickness(8, 0, 0, 0),
-                IsDefault = true
-            };
-            retryButton.Click += (_, _) =>
-            {
-                shouldRetry = true;
-                dialog.DialogResult = true;
-            };
-            buttons.Children.Add(closeButton);
-            buttons.Children.Add(retryButton);
-            panel.Children.Add(buttons);
-            dialog.Content = panel;
-            dialog.ShowDialog();
-        });
-        return shouldRetry;
-    }
+    private Task<bool> OfferRetryEncryptedDownloadAsync(EncryptedPayloadIntegrityException integrity) =>
+        _host.ConfirmAsync(integrity.EncryptionMode == EncryptionModes.Custom
+                ? "Não foi possível autenticar este arquivo. Verifique se a chave de criptografia correta está configurada."
+                : "Não foi possível verificar a integridade deste arquivo.",
+            "O download foi tentado três vezes com dados novos. Nenhum conteúdo foi aberto.", "Tentar novamente");
 
     private async Task<bool> OfferOpenVerifiedSizeMismatchAsync(VerifiedPayloadSizeMismatchException mismatch)
     {
-        var shouldOpen = false;
-        await _owner.Dispatcher.InvokeAsync(() =>
-        {
-            mismatch.RecoveredFile.Refresh();
-            if (!mismatch.RecoveredFile.Exists)
-            {
-                return;
-            }
-
-            var dialog = new Window
-            {
-                Owner = _owner,
-                Title = "Organessônium",
-                Width = 500,
-                SizeToContent = SizeToContent.Height,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                ResizeMode = ResizeMode.NoResize,
-                ShowInTaskbar = false
-            };
-
-            var panel = new System.Windows.Controls.StackPanel
-            {
-                Margin = new Thickness(24),
-                Width = 452
-            };
-            panel.Children.Add(new System.Windows.Controls.TextBlock
-            {
-                Text = "A integridade criptográfica foi validada, mas os metadados do arquivo não correspondem ao conteúdo recuperado.",
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 14
-            });
-            panel.Children.Add(new System.Windows.Controls.TextBlock
-            {
-                Text = $"Esperado: {mismatch.ExpectedLength:N0} bytes\nRecuperado: {mismatch.ActualLength:N0} bytes",
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 12, 0, 0),
-                Opacity = 0.72
-            });
-
-            var buttons = new System.Windows.Controls.StackPanel
-            {
-                Orientation = System.Windows.Controls.Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 22, 0, 0)
-            };
-            var closeButton = new System.Windows.Controls.Button
-            {
-                Content = "Fechar",
-                MinWidth = 88,
-                IsCancel = true
-            };
-            closeButton.Click += (_, _) => dialog.DialogResult = false;
-            var openButton = new System.Windows.Controls.Button
-            {
-                Content = "Abrir mesmo assim",
-                MinWidth = 148,
-                Margin = new Thickness(8, 0, 0, 0),
-                IsDefault = true
-            };
-            openButton.Click += (_, _) =>
-            {
-                shouldOpen = true;
-                dialog.DialogResult = true;
-            };
-            buttons.Children.Add(closeButton);
-            buttons.Children.Add(openButton);
-            panel.Children.Add(buttons);
-            dialog.Content = panel;
-            dialog.ShowDialog();
-        });
+        mismatch.RecoveredFile.Refresh();
+        if (!mismatch.RecoveredFile.Exists) return false;
+        var shouldOpen = await _host.ConfirmAsync(
+            "A integridade criptográfica foi validada, mas os metadados do arquivo não correspondem ao conteúdo recuperado.",
+            $"Esperado: {mismatch.ExpectedLength:N0} bytes\nRecuperado: {mismatch.ActualLength:N0} bytes", "Abrir mesmo assim");
 
         if (!shouldOpen)
         {
@@ -5072,7 +4982,7 @@ public sealed partial class AppController : IAsyncDisposable
 
         try
         {
-            Process.Start(new ProcessStartInfo(mismatch.RecoveredFile.FullName) { UseShellExecute = true });
+            await _host.OpenAsync(mismatch.RecoveredFile.FullName);
             return true;
         }
         catch (Exception ex)
@@ -5133,11 +5043,12 @@ public sealed partial class AppController : IAsyncDisposable
         List<AppEntry> all,
         string name,
         string parentPath,
-        ISet<string> serialFolderIds)
+        ISet<string> serialFolderIds,
+        CancellationToken token)
     {
         var folder = AppEntry.Folder(PathRules.CleanFileName(name), parentPath);
         folder.ParentFolderId = FolderIdForPath(all, parentPath);
-        await registry.AddEntryAsync(folder, synchronizeSerials: false);
+        await registry.AddEntryAsync(folder, token, synchronizeSerials: false);
         ReplaceLocalEntry(all, folder);
         var visibleEntries = CurrentLocalEntries();
         ReplaceLocalEntry(visibleEntries, folder);
@@ -5147,64 +5058,33 @@ public sealed partial class AppController : IAsyncDisposable
         return folder;
     }
 
-    private async Task<int> CollectFolderUploadTasksAsync(
-        AppRegistry registry,
-        List<AppEntry> all,
-        DirectoryInfo folder,
-        string folderVirtualPath,
-        List<UploadTask> output,
-        ISet<string> serialFolderIds,
-        Action onFolderCreated)
+    private static FolderUploadPlan ReadFolderUploadPlan(DirectoryInfo directory, CancellationToken token, ref int skipped)
     {
-        var skipped = 0;
-        async Task WalkAsync(DirectoryInfo dir, string virtualPath)
+        token.ThrowIfCancellationRequested();
+        FileInfo[] files;
+        try { files = directory.GetFiles(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            FileInfo[] files;
-            try
-            {
-                files = dir.GetFiles();
-            }
-            catch
-            {
-                skipped++;
-                return;
-            }
-
-            foreach (var file in files)
-            {
-                var relativeParent = Path.GetRelativePath(folder.FullName, file.DirectoryName ?? folder.FullName);
-                var rel = relativeParent == "." ? "" : relativeParent.Replace(System.IO.Path.DirectorySeparatorChar, '/');
-                var targetPath = string.IsNullOrWhiteSpace(rel) ? virtualPath : folderVirtualPath + "/" + rel;
-                output.Add(new UploadTask(file, PathRules.Normalize(targetPath)));
-            }
-
-            DirectoryInfo[] dirs;
-            try
-            {
-                dirs = dir.GetDirectories();
-            }
-            catch
-            {
-                skipped++;
-                return;
-            }
-
-            foreach (var child in dirs)
-            {
-                if (FfmpegPreviewUpload.IsStagingDirectory(child.Name)) continue;
-                var childFolder = await CreateUploadFolderEntryAsync(
-                    registry,
-                    all,
-                    child.Name,
-                    virtualPath,
-                    serialFolderIds);
-                onFolderCreated();
-                await WalkAsync(child, PathRules.ChildPath(childFolder));
-            }
+            skipped++;
+            return new FolderUploadPlan(directory.Name, [], []);
         }
+        DirectoryInfo[] directories;
+        try { directories = directory.GetDirectories(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            skipped++;
+            return new FolderUploadPlan(directory.Name, files, []);
+        }
+        var children = new List<FolderUploadPlan>();
+        foreach (var child in directories)
+            if (!FfmpegPreviewUpload.IsStagingDirectory(child.Name))
+                children.Add(ReadFolderUploadPlan(child, token, ref skipped));
+        return new FolderUploadPlan(directory.Name, files, children);
+    }
 
-        await WalkAsync(folder, folderVirtualPath);
-        return skipped;
+    private sealed record FolderUploadPlan(string Name, FileInfo[] Files, IReadOnlyList<FolderUploadPlan> Children)
+    {
+        public int Count { get; } = 1 + Children.Sum(child => child.Count);
     }
 
     private DirectoryInfo CreatePreviewTempDir(string threadId)
@@ -6380,7 +6260,8 @@ public sealed partial class AppController : IAsyncDisposable
 
     private static string? FindSevenZip()
     {
-        var candidates = new List<string> { "7z.exe", "7z" };
+        if (!OperatingSystem.IsWindows()) return DesktopPaths.FindTool("7zz") ?? DesktopPaths.FindTool("7z");
+        var candidates = new List<string> { "7z.exe", "7z", "7zz" };
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         var pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
         if (!string.IsNullOrWhiteSpace(pf)) candidates.Add(Path.Combine(pf, "7-Zip", "7z.exe"));

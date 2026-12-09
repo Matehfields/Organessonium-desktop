@@ -11,6 +11,44 @@ internal sealed partial class SharedStorageManager
     private string CancelOutboxDirectory => Path.Combine(_store.DataDirectory.FullName, "StorageCleanupOutbox",
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OwnerId + ":" + _settings.BotToken + ":" + _settings.NamesChannelId + ":" + _settings.AppsForumId))));
 
+    internal void ResumeRequestedCleanup()
+    {
+        var directory = CancelOutboxDirectory;
+        if (Directory.Exists(directory) && (Directory.EnumerateFiles(directory, "*.json").Any() ||
+            Directory.EnumerateFiles(directory, "*.pending").Any())) RequestCleanup();
+    }
+
+    private static string CleanupKey(string operationId) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(operationId)));
+
+    private HashSet<string> RequestedCleanupKeys()
+    {
+        var directory = CancelOutboxDirectory;
+        return Directory.Exists(directory)
+            ? Directory.EnumerateFiles(directory, "*.pending").Select(path => Path.GetFileNameWithoutExtension(path)!).ToHashSet(StringComparer.Ordinal)
+            : [];
+    }
+
+    private void TrackRequestedCleanup(string operationId, bool completed = false)
+    {
+        var directory = CancelOutboxDirectory;
+        var path = Path.Combine(directory, CleanupKey(operationId) + ".pending");
+        try
+        {
+            if (completed) { if (File.Exists(path)) File.Delete(path); }
+            else
+            {
+                Directory.CreateDirectory(directory);
+                using var marker = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+                marker.Flush(true);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            AppLogger.Error("SharedStorage.CleanupCheckpoint", error);
+        }
+    }
+
     private async Task EnqueueCancelledUploadAsync(TransferState transfer)
     {
         if (string.IsNullOrEmpty(transfer.ThreadId) || transfer.Storage?.Shared != true && transfer.Replacement != null) return;
@@ -26,7 +64,7 @@ internal sealed partial class SharedStorageManager
         var request = new StorageCleanupRecord { OperationId = transfer.TransferId, FileId = transfer.FileId,
             Scope = "upload:" + transfer.TransferId, Payloads = [payload] };
         var directory = CancelOutboxDirectory;
-        var name = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(transfer.TransferId))) + ".json";
+        var name = CleanupKey(transfer.TransferId) + ".json";
         var body = JsonSerializer.Serialize(request, JsonOptions.Web);
         await Task.Run(() =>
         {
@@ -52,6 +90,7 @@ internal sealed partial class SharedStorageManager
             var request = JsonSerializer.Deserialize<StorageCleanupRecord>(await File.ReadAllTextAsync(path, cancellation), JsonOptions.Web)
                 ?? throw new InvalidDataException("Intent de cancelamento inválido.");
             await WriteRecordAsync(request, null, cancellation);
+            TrackRequestedCleanup(request.OperationId);
             await ReleaseReferenceAsync(request.Scope, request.FileId, cancellation);
             imported.Add((path, request));
         });

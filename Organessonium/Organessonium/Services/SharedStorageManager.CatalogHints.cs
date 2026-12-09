@@ -6,29 +6,6 @@ namespace Organessonium.Services;
 
 internal sealed partial class SharedStorageManager
 {
-    private Task<List<DiscordMessageDto>>? _reservationWarmup;
-    private int _reservationReconcileDirty, _reservationReconcileRunning;
-    internal void RequestReservationReconciliation()
-    {
-        Interlocked.Exchange(ref _reservationReconcileDirty, 1);
-        if (Interlocked.CompareExchange(ref _reservationReconcileRunning, 1, 0) != 0) return;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                while (Interlocked.Exchange(ref _reservationReconcileDirty, 0) != 0)
-                    await RunBackgroundAsync(ReconcileReservationsAsync, _api.PayloadLifetime);
-            }
-            catch (OperationCanceledException) when (_api.PayloadLifetime.IsCancellationRequested) { }
-            catch (Exception error) { AppLogger.Error("SharedStorage.ReservationReconciliation", error); }
-            finally
-            {
-                Interlocked.Exchange(ref _reservationReconcileRunning, 0);
-                if (Volatile.Read(ref _reservationReconcileDirty) != 0 && !_api.PayloadLifetime.IsCancellationRequested)
-                    RequestReservationReconciliation();
-            }
-        });
-    }
     private string CatalogHintsKey => "storageCatalogHints:" + OwnerId + ":" + _settings.NamesChannelId + ":" + _settings.FoldersForumId + ":" + _settings.AppsForumId;
 
     // These encrypted local locators are hints, never a quota or ownership decision.
@@ -42,7 +19,7 @@ internal sealed partial class SharedStorageManager
             var stored = ((IEncryptionSecretStore)_store).ReadEncryptionSecret(CatalogHintsKey);
             if (stored.Length > 0)
                 foreach (var hint in JsonSerializer.Deserialize<List<CatalogHint>>(
-                    ProtectedData.Unprotect(Convert.FromBase64String(stored), null, DataProtectionScope.CurrentUser), JsonOptions.Web) ?? [])
+                    LocalDataProtection.Unprotect(Convert.FromBase64String(stored), null), JsonOptions.Web) ?? [])
                 {
                     if (hint.OwnerId != OwnerId || string.IsNullOrEmpty(hint.CatalogMessageId)) continue;
                     var row = new StorageThreadRecord
@@ -72,25 +49,10 @@ internal sealed partial class SharedStorageManager
             var hints = _catalog.Values.Where(row => row.OwnerId == OwnerId && row.CatalogMessageId.Length > 0)
                 .Select(row => new CatalogHint(row.StorageId, row.OwnerId, row.ThreadId, row.ControlMessageId,
                     row.CatalogMessageId, row.CatalogChannelId, row.State, row.Members.Select(member => member.FileId).ToArray())).ToList();
-            var protectedHints = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(hints, JsonOptions.Web),
-                null, DataProtectionScope.CurrentUser);
+            var protectedHints = LocalDataProtection.Protect(JsonSerializer.SerializeToUtf8Bytes(hints, JsonOptions.Web), null);
             ((IEncryptionSecretStore)_store).WriteEncryptionSecret(CatalogHintsKey, Convert.ToBase64String(protectedHints));
         }
         catch (Exception error) { AppLogger.Error("SharedStorage.SaveCatalogHints", error); }
-    }
-
-    private void WarmReservationJournal(CancellationToken token)
-    {
-        if (_initialized || _reservationWarmup != null) return;
-        _reservationWarmup = Task.Run(() => ReadJournalMessagesAsync(null, token), token);
-        _ = _reservationWarmup.ContinueWith(task => _ = task.Exception,
-            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-    }
-
-    private async Task AwaitReservationJournalAsync(CancellationToken token)
-    {
-        var warmup = _reservationWarmup;
-        if (warmup != null) await warmup.WaitAsync(token).ConfigureAwait(false);
     }
 
     private sealed record CatalogHint(string StorageId, string OwnerId, string ThreadId, string ControlMessageId,

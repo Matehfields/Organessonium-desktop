@@ -1,7 +1,11 @@
 using System.Net;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Web.WebView2.Wpf;
+using Organessonium.Bridge;
 using Organessonium.Models;
 using Organessonium.Services;
 using Organessonium.Services.MetadataEncryption;
@@ -137,78 +141,89 @@ internal static partial class Program
         return TestOutcome.Pass();
     }
 
-    private static async Task<TestOutcome> ColdUploadJournalReadsInParallelAsync()
+    private static Task<TestOutcome> ResumeUploadsWithoutJournalScanAsync() => OnHiddenDispatcherAsync(async () =>
     {
         using var h = new SharedHarness();
-        await h.UploadAsync(await Task.WhenAll(Enumerable.Range(0, 40).Select(index => h.PrepareAsync("history-" + index + ".bin", [1, 2, 3]))));
-        var metadata = new MetadataService(MetadataCodec.ForStore(h.Store), h.Api.DownloadAttachmentBytesAsync);
-        var planPaths = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var row in h.Server.Messages((await h.Registry.GetStorageJournalIndexAsync(default)).ThreadId))
+        await h.Registry.RefreshMappingsAsync();
+        var interrupted = await Task.WhenAll(Enumerable.Range(0, 3).Select(index => h.PrepareAsync($"restart-{index}.bin", [1, 2, 3])));
+        var sent = await h.UploadAsync(interrupted, publish: false);
+        foreach (var state in interrupted.Skip(1))
         {
-            using var json = await metadata.ReadJsonAsync(row);
-            if (json?.RootElement.GetProperty("entryType").GetString() == "storageBatchPlan")
-                foreach (var attachment in row.Attachments) planPaths.Add(new Uri(attachment.Url).AbsolutePath);
+            state.UploadedChunks = [];
+            state.PendingChunks = [0];
+            await h.Transfers.SaveAsync(state);
         }
-        RequireSync(planPaths.Count >= 4, "o histórico de teste não contém os anexos técnicos necessários");
-        var snapshotCache = new DirectoryInfo(Path.Combine(h.Store.DataDirectory.FullName, "StorageJournalCache"));
-        if (snapshotCache.Exists) snapshotCache.Delete(true);
-        using var gate = new JournalAttachmentGate(h.Server, planPaths);
+        var queued = await h.PrepareAsync("never-sent.bin", [4, 5, 6]);
+        queued.SharedAllocationPending = true;
+        await h.Transfers.SaveAsync(queued);
+        var journal = await h.Registry.GetStorageJournalIndexAsync(default);
+        using var gate = new UploadRecoveryBarrier(h.Server, journal.ThreadId, sent[0].ThreadId);
         using var api = new DiscordApiClient(h.Settings.BotToken, new HttpClient(gate, false));
         var registry = new AppRegistry(api, h.Store, h.Settings);
-        await registry.RefreshMappingsAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var state = await h.PrepareAsync("cold-start.bin", [7, 8, 9]);
-        var reservation = await registry.SharedStorage.ReserveAsync(state.FileId, state.TransferId, timeout.Token);
-        await gate.Started.Task.WaitAsync(timeout.Token);
-        using var memory = new UploadMemoryCoordinator(1);
-        var encryption = new EncryptedPayloadContext(state.FileId, state.Encryption!, EncryptedPayloadRoles.Original, 0, 1);
-        var uploader = new ForumUploader(api, "files", MetadataCodec.ForStore(h.Store));
-        var sent = await uploader.UploadResumableGeneratedAsync(state.FileName, 1,
-            _ => memory.PreparePartAsync(h.Encryption, new FileInfo(state.SourcePath), 3,
-                EncryptionService.MaximumPlaintextPayloadBytes, encryption, timeout.Token, deferBuffers: true),
-            reservation.ThreadId, "", new Dictionary<int, string>(), encryptedPayload: encryption,
-            useAttachmentReferences: true, streamPreparedParts: true, cancellationToken: timeout.Token,
-            sharedUpload: new SharedUploadContext(registry.SharedStorage, reservation));
-        RequireSync(!gate.Release.Task.IsCompleted && sent.ChunkReferences?.Count == 1,
-            "o corpo do upload aguardou a leitura completa do histórico");
-        var entry = AppEntry.File(state.FileName, sent.ThreadId, TransferState.Now(), 3, "/");
-        entry.FileId = state.FileId; entry.VersionId = state.TransferId;
-        entry.ParentFolderId = "root"; entry.Storage = reservation.Layout; entry.Encryption = state.Encryption;
-        entry.ChunkReferences = sent.ChunkReferences!.ToList(); entry.ChunkCount = 1; entry.BatchId = sent.BatchId;
-        await using (await registry.BeginUploadIndexBatchAsync())
-            await registry.AddNewUploadEntryAsync(entry, timeout.Token, null);
-        RequireSync(!gate.Release.Task.IsCompleted && h.Server.Messages("root-thread").Any(message => message.Id == entry.MetadataMessageId),
-            "a publicação inicial aguardou o histórico ou não confirmou os metadados");
-        gate.Release.TrySetResult();
-        await registry.SharedStorage.EnsureMetadataAvailableAsync(state.FileId, timeout.Token);
-        RequireSync(gate.MaximumConcurrent >= 4 && gate.MaximumConcurrent <= 8 && planPaths.All(path => gate.Reads.GetValueOrDefault(path) == 1),
-            "a preparação serializou os anexos técnicos ou baixou novamente os planos já autenticados");
-        RequireSync((await h.CatalogAsync()).Single(row => row.ThreadId == reservation.ThreadId).Members.Count == 41,
-            "a preparação paralela perdeu membros do catálogo");
+        using var web = new WebView2();
+        var firstDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allDone = 0;
+        var bridge = new WebMessageBridge(web, script =>
+        {
+            if (script.Contains("_opsUploadFileProgress", StringComparison.Ordinal) &&
+                script.Contains("\"done\"", StringComparison.Ordinal))
+            {
+                allDone++;
+                firstDone.TrySetResult();
+            }
+            return Task.CompletedTask;
+        });
+        await using var controller = new AppController(new System.Windows.Window(), h.Store, bridge, _ => Task.CompletedTask);
+        var session = new DiscordSession();
+        typeof(DiscordSession).GetProperty("Api")!.SetValue(session, api);
+        typeof(DiscordSession).GetProperty("Settings")!.SetValue(session, h.Settings);
+        controller.SetSession(session);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(AppController).GetField("_registry", flags)!.SetValue(controller, registry);
+        var stopwatch = Stopwatch.StartNew();
+        var run = (Task)typeof(AppController).GetMethod("ResumeInterruptedTransfersCoreAsync", flags)!
+            .Invoke(controller, [interrupted.Append(queued).ToArray(), true])!;
+        try
+        {
+            await firstDone.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            RequireSync(allDone == 1 && !run.IsCompleted && !gate.AllowPool.Task.IsCompleted && gate.JournalReads == 0,
+                "o primeiro arquivo confirmado ficou preso atrás de outras verificações");
+            Console.WriteLine($"UPLOAD_RESUME firstDoneMs={stopwatch.ElapsedMilliseconds}");
+        }
+        finally { gate.AllowPool.TrySetResult(); }
+        await run.WaitAsync(TimeSpan.FromSeconds(15));
+        var projected = h.Store.LoadCachedEntriesForFolder("root").Where(entry => entry.Type == "file").ToArray();
+        RequireSync(allDone == 4 && projected.Length == 4 && gate.JournalReads == 0 && gate.JournalPosts == 0 &&
+            gate.PoolReads == 1, "a retomada releu o histórico, repetiu a leitura do pool ou perdeu arquivos");
+        RequireSync(projected.Where(entry => entry.FileId != queued.FileId).All(entry =>
+            entry.ChunkReferences!.Single() == sent.Single(before => before.FileId == entry.FileId).ChunkReferences!.Single()) &&
+            h.Server.Messages(sent[0].ThreadId).Sum(message => message.Attachments.Count) == 4,
+            "partes confirmadas foram reenviadas");
+        RequireSync((await h.CatalogAsync()).All(row => row.Members.All(member => member.PendingVersions.Count == 0)),
+            "as reservas confirmadas continuaram pendentes no catálogo");
         return TestOutcome.Pass();
-    }
+    });
 
-    private sealed class JournalAttachmentGate(HttpMessageHandler inner, HashSet<string> planPaths) : HttpMessageHandler
+    private sealed class UploadRecoveryBarrier(HttpMessageHandler inner, string journal, string pool) : HttpMessageHandler
     {
         private readonly HttpMessageInvoker _forward = new(inner, false);
-        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _active;
-        internal int MaximumConcurrent;
-        internal ConcurrentDictionary<string, int> Reads { get; } = new(StringComparer.Ordinal);
+        internal TaskCompletionSource AllowPool { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int PoolReads, JournalReads, JournalPosts;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
-            if (request.Method != HttpMethod.Get || !planPaths.Contains(path))
-                return await _forward.SendAsync(request, token);
-            Reads.AddOrUpdate(path, 1, (_, count) => count + 1);
-            var active = Interlocked.Increment(ref _active);
-            int previous;
-            do { previous = MaximumConcurrent; }
-            while (active > previous && Interlocked.CompareExchange(ref MaximumConcurrent, active, previous) != previous);
-            if (active >= 4) Started.TrySetResult();
-            try { await Release.Task.WaitAsync(token); return await _forward.SendAsync(request, token); }
-            finally { Interlocked.Decrement(ref _active); }
+            if (path.EndsWith($"/channels/{journal}/messages", StringComparison.Ordinal))
+            {
+                if (request.Method == HttpMethod.Get) Interlocked.Increment(ref JournalReads);
+                if (request.Method == HttpMethod.Post) Interlocked.Increment(ref JournalPosts);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            if (request.Method == HttpMethod.Get && path.EndsWith($"/channels/{pool}/messages", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref PoolReads);
+                await AllowPool.Task.WaitAsync(token);
+            }
+            return await _forward.SendAsync(request, token);
         }
         protected override void Dispose(bool disposing) { if (disposing) _forward.Dispose(); base.Dispose(disposing); }
     }

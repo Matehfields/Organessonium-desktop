@@ -40,8 +40,9 @@ public sealed class FolderWatcher : IDisposable
     }
     private void Add(string path)
     {
-        var relative = Path.GetRelativePath(_watcher.Path, path).Replace('\\', '/');
+        var relative = SyncPaths.FromLocal(_watcher.Path, path);
         if (relative.Split('/').Any(SyncPaths.Excluded)) return;
+        if (!OperatingSystem.IsWindows()) { _overflow = true; return; }
         _paths.Add(relative);
         if (_paths.Count > 4096) { _paths.Clear(); _overflow = true; }
     }

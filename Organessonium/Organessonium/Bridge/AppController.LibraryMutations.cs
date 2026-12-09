@@ -12,6 +12,7 @@ public sealed partial class AppController
         List<LibraryMutation> Pending)
     {
         internal bool Running;
+        internal readonly HashSet<string> VisibleOperations = new(StringComparer.Ordinal);
     }
 
     private LibraryMutationSession LibraryMutations()
@@ -44,7 +45,7 @@ public sealed partial class AppController
     {
         var remote = await registry.LoadLibraryOperationSerialsAsync(token);
         if (remote.Count == 0) return;
-        await _owner.Dispatcher.InvokeAsync(async () =>
+        await _host.DispatchAsync(async () =>
         {
             if (_registry != registry || _loggingOut || token.IsCancellationRequested) return;
             var session = LibraryMutations();
@@ -56,7 +57,7 @@ public sealed partial class AppController
             catch { foreach (var job in incoming) session.Pending.Remove(job); throw; }
             await PublishPendingLibraryChangesAsync(session);
             StartLibraryMutationWorker(session);
-        }).Task.Unwrap();
+        });
     }
 
     private Task DeleteItemsAsync(string idsJson, bool permanently) =>
@@ -118,7 +119,8 @@ public sealed partial class AppController
         var all = entries.Values.ToList();
         var selected = all.Where(entry => ids == null ? entry.ParentFolderId == AppRegistry.TrashFolderId :
             ids.Contains(entry.MetadataMessageId)).ToList();
-        selected = selected.Where(entry => !selected.Any(parent => parent != entry && IsFolderEntry(parent) &&
+        var selectedFolders = selected.Where(IsFolderEntry).ToArray();
+        selected = selected.Where(entry => !selectedFolders.Any(parent => parent != entry &&
             IsDescendantOfFolder(entry, parent, all))).ToList();
         if (selected.Count == 0)
         {
@@ -183,6 +185,7 @@ public sealed partial class AppController
         try { SaveLibraryMutations(session); }
         catch { session.Pending.Remove(job); throw; }
         await PublishPendingLibraryChangesAsync(session);
+        await ShowLibraryOperationAsync(session, job);
         if (job.Kind == LibraryMutationKind.CreateFolder)
             await _bridge.CallAsync("_onStatus", "Pasta disponível localmente.", false);
         StartLibraryMutationWorker(session);
@@ -195,6 +198,27 @@ public sealed partial class AppController
         session.Running = true;
         _ = RunAsync(() => DrainLibraryMutationsAsync(session));
     }
+
+    private static string? LibraryOperationType(LibraryMutationKind kind) => kind switch
+    {
+        LibraryMutationKind.Move => "move",
+        LibraryMutationKind.Rename => "rename",
+        LibraryMutationKind.Trash => "trash",
+        LibraryMutationKind.Delete => "delete",
+        LibraryMutationKind.Restore => "restore",
+        _ => null
+    };
+
+    private async Task ShowLibraryOperationAsync(LibraryMutationSession session, LibraryMutation job)
+    {
+        if (LibraryOperationType(job.Kind) is not { } type || !session.VisibleOperations.Add(job.OperationId)) return;
+        var name = job.Changes.Count == 1 ? job.Changes[0].Source.Name : "";
+        await OpsAddAsync(job.OperationId, type, name);
+        await ReportLibraryOperationAsync(job.OperationId, "queued");
+    }
+
+    private Task ReportLibraryOperationAsync(string id, string stage, int done = 0, int total = 0) =>
+        _bridge.CallAsync("_opsLibraryProgress", id, stage, done, total);
 
     private async Task DrainLibraryMutationsAsync(LibraryMutationSession session)
     {
@@ -210,7 +234,11 @@ public sealed partial class AppController
                 var changingRemoteMarker = false;
                 try
                 {
-                    using var network = NetworkRetryPolicy.TransferScope(token);
+                    await ShowLibraryOperationAsync(session, job);
+                    var showProgress = LibraryOperationType(job.Kind) != null;
+                    if (showProgress) await ReportLibraryOperationAsync(job.OperationId, "prepare");
+                    using var network = NetworkRetryPolicy.TransferScope(token, showProgress
+                        ? () => _ = ReportLibraryOperationAsync(job.OperationId, "network") : null);
                     await using var priority = registry.SharedStorage.PrioritizeMutations();
                     if (job.ReadWholeTrash)
                     {
@@ -232,8 +260,11 @@ public sealed partial class AppController
                     }
                     else if (job.Kind == LibraryMutationKind.Delete)
                     {
+                        await ReportLibraryOperationAsync(job.OperationId, "index");
                         await registry.PublishPendingDeletionSerialsAsync(job, () => SaveLibraryMutations(session), token);
-                        var failed = await DeleteLibraryEntriesAsync(registry, job.Changes.Select(change => change.Source).ToList(), token);
+                        lock (_localStatisticsSync) _localStatisticsRevision++;
+                        await Task.Run(() => PublishLibraryFileCountAsync(registry, cachedOnly: true), token);
+                        var failed = await DeleteLibraryEntriesAsync(registry, job, token);
                         if (failed > 0)
                         {
                             foreach (var change in job.Changes.DistinctBy(change => change.Source.ParentFolderId))
@@ -249,9 +280,11 @@ public sealed partial class AppController
                     }
                     else if (await registry.EnsureLibraryOperationSerialAsync(job, () => SaveLibraryMutations(session), token))
                     {
+                        if (job.Kind == LibraryMutationKind.Rename) await ReportLibraryOperationAsync(job.OperationId, "metadata");
                         completed = job.Kind == LibraryMutationKind.Rename
                             ? await registry.ApplyLibraryRenameAsync(job, token)
-                            : await registry.ApplyLibraryRelocationsAsync(job, () => SaveLibraryMutations(session), token);
+                            : await registry.ApplyLibraryRelocationsAsync(job, () => SaveLibraryMutations(session), token,
+                                (stage, done, total) => ReportLibraryOperationAsync(job.OperationId, stage, done, total));
                         await PublishRelocatedEntriesAsync(job, completed);
                         changingRemoteMarker = true;
                         await registry.CompleteLibraryOperationSerialAsync(job, token);
@@ -266,6 +299,7 @@ public sealed partial class AppController
                         job.Relocations?.Any(move => move.Destination.MetadataMessageId.Length > 0) == true ||
                         NetworkRetryPolicy.IsTransient(error) || error is DiscordApiException api && NetworkRetryPolicy.IsTransientStatus(api.StatusCode))
                     {
+                        if (LibraryOperationType(job.Kind) != null) await ReportLibraryOperationAsync(job.OperationId, "retry");
                         await NetworkRetryPolicy.DelayAsync(++retry, token);
                         continue;
                     }
@@ -323,6 +357,11 @@ public sealed partial class AppController
                 });
                 SaveLibraryMutations(session);
                 await PublishPendingLibraryChangesAsync(session);
+                if (session.VisibleOperations.Remove(job.OperationId))
+                {
+                    if (rejected == null) await ReportLibraryOperationAsync(job.OperationId, "done");
+                    else await OpsUpdateAsync(job.OperationId, "error", rejected.Message);
+                }
                 if (rejected == null)
                 {
                     var status = requestedFolder == null ? "OK Alteração sincronizada." :

@@ -8,6 +8,26 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+## [1.1.0] - 2026-12-09
+
+Build 15 do Organessônium Desktop.
+
+- Edição Electron para Windows, Linux e macOS com a mesma interface e os mesmos serviços C# da edição WebView2. Os workflows testam e geram instaladores para essas plataformas.
+- Os controles nativos da janela acompanham a cor da barra de prévia no Electron. No Windows, o backend em segundo plano usa o ícone e a identidade do aplicativo.
+- Exclusões em lote reaproveitam páginas do índice e a prova de referências. Mover, renomear e excluir voltaram a mostrar progresso, com uma etapa para a liberação dos anexos solicitada pelo usuário.
+- A abertura deixa de aguardar a varredura de miniaturas e prévias. A exclusão permanente evita leituras repetidas de metadados e atualiza o resumo lateral assim que os seriais confirmam a remoção.
+- Entrar em uma pasta mantém o título, os filtros e os cards alinhados. Uploads de pastas mostram o avanço da preparação antes de enviar os arquivos.
+- Downloads mostram os bytes lidos do disco na retomada e o progresso da verificação final. Envios e recebimentos simultâneos exibem as duas velocidades. Falhas de download podem ser removidas pelo painel.
+- Uploads conferem conflitos por destino no índice e no diário locais. A publicação dos seriais afetados sobrevive ao fechamento e a falhas de conexão.
+
+- A retomada de um upload já indexado confirma a entrada existente. O painel monta apenas as linhas à vista e limita a frequência das amostras de velocidade.
+- Downloads grandes gravam o checkpoint em UTF-8 diretamente no disco, agrupam a sincronização de novas partes e reutilizam o buffer que verifica as partes já baixadas.
+- Confirmações HTTP incompletas deixam de travar a publicação de arquivos. O cliente limita a espera pela resposta e repete uma confirmação de upload protegida contra duplicatas.
+- Fechar o aplicativo preserva a fila de upload e as partes enviadas para a próxima sessão.
+- Uploads retomam a partir dos checkpoints e dos metadados do destino. Arquivos confirmados entram no índice sem esperar a leitura do histórico do armazenamento.
+- Os metadados necessários à retomada seguem junto com os anexos. Downloads e reprodução deixam de enviar registros técnicos, e a biblioteca deixa de fazer auditorias automáticas.
+- Miniaturas novas de imagens preservam o enquadramento inteiro em resolução reduzida. Os cards continuam mostrando o centro.
+
 ## [1.0.1] - 2026-11-25
 
 Build 14 do Organessônium Desktop. Esta versão atualiza o reprodutor de vídeo, a busca da biblioteca e a proteção das credenciais locais.

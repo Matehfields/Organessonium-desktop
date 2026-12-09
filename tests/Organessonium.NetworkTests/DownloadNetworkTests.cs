@@ -159,7 +159,7 @@ internal static partial class Program
                 using var limit = new CancellationTokenSource(timeout);
                 while (await view.ExecuteScriptAsync(script) != "true") await Task.Delay(50, limit.Token);
             }
-            const string waiting = "window.__waiting>0&&document.getElementById('op-msg-'+window.__networkOp)?.textContent==='Aguardando rede...'&&document.getElementById('op-'+window.__networkOp)?.dataset.opStatus==='active'";
+            const string waiting = "window.__waiting>0&&$('op-msg-'+window.__networkOp)?.textContent==='Aguardando rede...'&&$('op-'+window.__networkOp)?.dataset.opStatus==='waiting'&&$('op-speed-'+window.__networkOp)?.classList.contains('hidden')";
             await WaitUi(waiting, TimeSpan.FromSeconds(10));
             var transport = new HttpRequestException("Synthetic TLS EOF", new IOException("Synthetic connection closed"));
             await window.NotifyUnexpectedErrorAsync(new AggregateException(transport));

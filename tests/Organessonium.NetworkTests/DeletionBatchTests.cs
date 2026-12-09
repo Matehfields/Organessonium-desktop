@@ -56,16 +56,7 @@ internal static partial class Program
             view.Navigate("https://organessonium.local/index.html");
             await loaded.Task.WaitAsync(TimeSpan.FromSeconds(15));
             using var dummy = new WebView2();
-            var observeMaintenance = false;
-            long maintenanceScriptBytes = 0;
-            var maintenancePublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var bridge = new WebMessageBridge(dummy, async script =>
-            {
-                var publication = observeMaintenance && (script.Contains("_onFolderIndexReconciled") || script.Contains("_onAppsLoaded"));
-                if (publication) maintenanceScriptBytes += Encoding.UTF8.GetByteCount(script);
-                await view.ExecuteScriptAsync(script);
-                if (publication && script.Contains("Found during maintenance.bin", StringComparison.Ordinal)) maintenancePublished.TrySetResult();
-            });
+            var bridge = new WebMessageBridge(dummy, async script => { await view.ExecuteScriptAsync(script); });
             controller = new AppController(new System.Windows.Window(), h.Store, bridge, _ => Task.CompletedTask);
             view.WebMessageReceived += async (_, message) =>
             {
@@ -93,8 +84,9 @@ internal static partial class Program
             var task = (Task)delete.Invoke(controller, [JsonSerializer.Serialize(entries.Take(8).Select(entry => entry.MetadataMessageId)), true])!;
             await transport.FourDeletes.Task.WaitAsync(TimeSpan.FromSeconds(15));
             RequireSync(transport.MaximumDeletes == 4 && !task.IsCompleted, "não houve quatro exclusões de metadados simultâneas");
-            RequireSync(await view.ExecuteScriptAsync("document.querySelectorAll('#files-grid .file-card').length===2&&pendingLibraryChanges.length===8") == "true",
-                "a biblioteca esperou pela exclusão remota para remover os cards");
+            RequireSync(transport.MetadataReads == 0 && transport.MetadataPages == 1, "a preparação não validou os oito arquivos em uma única página");
+            RequireSync(await view.ExecuteScriptAsync("document.querySelectorAll('#files-grid .file-card').length===2&&pendingLibraryChanges.length===8&&serverItemCount.textContent==='2'&&document.querySelector('[data-op-type=delete][data-library-stage=delete][data-library-done=\"0\"][data-library-total=\"8\"]')!==null") == "true",
+                "a interface não separou a remoção local do progresso confirmado pelo servidor");
             var browsing = Enumerable.Range(0, 2305).Select(index => new AppEntry { Type = "file", Name = $"photo-{index:D4}.jpg",
                 FileId = "browse-" + index, ThreadId = "browse-thread-" + index, MetadataMessageId = "browse-meta-" + index,
                 ParentFolderId = "browse", Path = "/Browse", SizeBytes = 1024 }).ToArray();
@@ -111,8 +103,8 @@ internal static partial class Program
             phase = "fresh reference proof";
             await transport.ProofStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await task.WaitAsync(TimeSpan.FromSeconds(5));
-            RequireSync(await view.ExecuteScriptAsync("pendingLibraryChanges.length===0&&!document.querySelector('.op-item[data-op-type=delete],.op-item[data-op-type=cleanup]')") == "true",
-                "a remoção do índice aguardou a limpeza física ou mostrou a manutenção silenciosa");
+            RequireSync(await view.ExecuteScriptAsync("pendingLibraryChanges.length===0&&document.querySelector('[data-op-type=releaseStorage][data-library-done=\"0\"][data-library-total=\"8\"]')!==null&&!document.querySelector('.op-item[data-op-type=cleanup]')") == "true",
+                "a exclusão solicitada não mostrou a liberação separada dos anexos");
             RequireSync(h.Server.Messages(entries[0].ThreadId).Sum(message => message.Attachments.Count) == 10,
                 "a limpeza física ocorreu antes da conferência bloqueada");
             transport.ReleaseProof.TrySetResult();
@@ -121,7 +113,7 @@ internal static partial class Program
                 await Task.Delay(50);
             RequireSync(h.Server.Messages(entries[0].ThreadId).Sum(message => message.Attachments.Count) == 2 &&
                 await view.ExecuteScriptAsync("!document.querySelector('.op-item[data-op-type=cleanup]')") == "true",
-                "a limpeza física não concluiu silenciosamente");
+                "a limpeza física falhou ou apareceu uma operação genérica do janitor");
             RequireSync(h.Server.MessagePages.GetValueOrDefault(journalThread) - journalReadsBefore == 2,
                 "a conferência de arquivos releu o journal técnico como uma pasta da biblioteca");
             RequireSync(await view.ExecuteScriptAsync("window.__browsingCard===document.querySelector('.cards-grid .file-card')&&window.__browsingCard.classList.contains('selected')&&document.querySelectorAll('.cards-grid .file-card').length===100") == "true",
@@ -189,7 +181,7 @@ internal static partial class Program
             await bridge.SetSettingsAsync(reopenedStore.Load()); await bridge.NotifyReadyAsync();
             await ((Task)typeof(AppController).GetMethod("LoadAppsAsync", flags)!.Invoke(controller, [])!).WaitAsync(TimeSpan.FromSeconds(15));
             await reopenedTransport.ProofStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            RequireSync(await view.ExecuteScriptAsync("!document.querySelector('.op-item[data-op-type=cleanup]')") == "true",
+            RequireSync(await view.ExecuteScriptAsync("!document.querySelector('.op-item[data-op-type=cleanup],.op-item[data-op-type=releaseStorage]')") == "true",
                 "reabrir o app mostrou a limpeza pendente no painel");
             reopenedTransport.ReleaseProof.TrySetResult();
             for (var attempt = 0; attempt < 150 && h.Server.Messages(entries[9].ThreadId).Sum(message => message.Attachments.Count) != 1; attempt++)
@@ -207,28 +199,6 @@ internal static partial class Program
                 await Task.Delay(50);
             RequireSync(await view.ExecuteScriptAsync(createdFolderVisible) == "true",
                 "a pasta criada não apareceu na interface ou substituiu o arquivo preservado");
-            phase = "large library reconciliation without hidden rendering";
-            var archivedFiles = Enumerable.Range(0, 6653).Select(index => new AppEntry
-            { Type = "file", Name = "archive-" + index + ".bin", FileId = "archive-" + index,
-                ThreadId = "archive-payload-" + index, MetadataMessageId = "archive-metadata-" + index,
-                ParentFolderId = "archive", Path = "/Archive", SizeBytes = 1024 }).ToArray();
-            var largeLibrary = reopenedStore.LoadCachedEntriesForFolder("root").Concat(archivedFiles).ToList();
-            typeof(AppController).GetField("_loadedApps", flags)!.SetValue(controller, largeLibrary);
-            await bridge.CallAsync("_onAppsLoaded", largeLibrary);
-            var external = AppEntry.File("Found during maintenance.bin", "external-thread", TransferState.Now(), 3, "/");
-            external.ChunkCount = 1; external.ChunkMessageIds = ["external-message"];
-            await new MetadataService(Organessonium.Services.MetadataEncryption.MetadataCodec.ForStore(reopenedStore), reopenedApi.DownloadAttachmentBytesAsync)
-                .SendEntryAsync(reopenedApi, "root-thread", external);
-            await view.ExecuteScriptAsync("openSettings();selectSettingsCategory('protection');window.__maintenanceMutations=0;window.__maintenanceObserver=new MutationObserver(records=>window.__maintenanceMutations+=records.length);window.__maintenanceObserver.observe($('main-area'),{subtree:true,childList:true,attributes:true});");
-            observeMaintenance = true;
-            typeof(AppController).GetMethod("QueueRegistryMaintenance", flags)!.Invoke(controller, [reopenedRegistry]);
-            await maintenancePublished.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            RequireSync(maintenanceScriptBytes < 64 * 1024 && await view.ExecuteScriptAsync("isSettingsOpen()&&window.__maintenanceMutations===0&&allApps.some(entry=>entry.name==='Found during maintenance.bin')&&allApps.some(entry=>entry.fileId==='archive-6652')") == "true",
-                "a manutenção reenviou toda a biblioteca, alterou cards ocultos ou perdeu os demais arquivos");
-            await view.ExecuteScriptAsync("window.__maintenanceObserver.disconnect();$('settings-tab-downloads').click();$('setting-threads').value=6;$('setting-threads').dispatchEvent(new Event('input'));$('btn-back').click()");
-            RequireSync(await view.ExecuteScriptAsync("!isSettingsOpen()&&$('thr-val').textContent==='6'&&document.querySelector('#files-grid').textContent.includes('Found during maintenance.bin')&&!document.querySelector('.op-item[data-op-type=cleanup]')") == "true",
-                "a interface deixou de responder durante a manutenção ou não aplicou os dados ao retornar");
-            Console.WriteLine("MAINTENANCE_UI_RESULT libraryFiles=6653 fullLibraryBytes=" + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(largeLibrary, JsonOptions.Web)) + " publicationBytes=" + maintenanceScriptBytes + " hiddenMutations=0");
             RequireSync(!IsWindowVisible(host), "o teste exibiu uma janela");
             return TestOutcome.Pass();
         }
@@ -254,6 +224,8 @@ internal static partial class Program
         private readonly HashSet<string> _metadataIds = metadataIds.ToHashSet(StringComparer.Ordinal);
         private int _deletes;
         internal int MaximumDeletes;
+        internal int MetadataReads;
+        internal int MetadataPages;
         internal int RootProofReads;
         internal int RootArchiveChanges;
         internal bool Enabled;
@@ -266,6 +238,8 @@ internal static partial class Program
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
+            if (Enabled && request.Method == HttpMethod.Get && path.Contains("/channels/root-thread/messages/", StringComparison.Ordinal) &&
+                _metadataIds.Contains(path.Split('/')[^1])) Interlocked.Increment(ref MetadataReads);
             if (Enabled && request.Method == HttpMethod.Delete && path.Contains("/channels/root-thread/messages/", StringComparison.Ordinal) &&
                 _metadataIds.Contains(path.Split('/')[^1]))
             {
@@ -279,6 +253,11 @@ internal static partial class Program
             }
             if (Enabled && request.Method == HttpMethod.Get && path.EndsWith("/channels/root-thread/messages", StringComparison.Ordinal))
             {
+                if (_metadataIds.Count > 0 && !ReleaseDeletes.Task.IsCompleted)
+                {
+                    Interlocked.Increment(ref MetadataPages);
+                    return await _forward.SendAsync(request, token);
+                }
                 Interlocked.Increment(ref RootProofReads);
                 ProofStarted.TrySetResult();
                 await ReleaseProof.Task.WaitAsync(token);

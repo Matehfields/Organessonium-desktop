@@ -32,6 +32,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  electron:
+    uses: ./.github/workflows/electron.yml
+    with:
+      target_ref: ${{ inputs.ref }}
+      package_installers: true
+
   build:
     name: Compilação manual sem publicação
     runs-on: windows-latest

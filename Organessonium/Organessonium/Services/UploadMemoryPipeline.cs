@@ -23,6 +23,7 @@ internal readonly record struct UploadMemorySnapshot(
     public static bool TryCapture(out UploadMemorySnapshot snapshot)
     {
         snapshot = default;
+        if (!OperatingSystem.IsWindows()) return false;
         try
         {
             var status = new MemoryStatusEx

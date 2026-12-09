@@ -28,11 +28,10 @@ public sealed partial class AppController
         catch (JsonException) { }
     }
 
-    private Task PrepareVideoFrameDownloadAsync(string id, string url)
+    private async Task PrepareVideoFrameDownloadAsync(string id, string url)
     {
-        if (!_videoOpenRequests.ContainsKey(id) || _owner is not MainWindow window ||
-            !window.AuthorizeVideoFrameDownload(url))
-            return Task.CompletedTask;
-        return _bridge.CallAsync("_onVideoFrameDownloadReady", id, url);
+        if (!_videoOpenRequests.ContainsKey(id) || !await _host.AuthorizeFrameDownloadAsync(url))
+            return;
+        await _bridge.CallAsync("_onVideoFrameDownloadReady", id, url);
     }
 }

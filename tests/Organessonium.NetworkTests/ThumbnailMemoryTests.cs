@@ -39,11 +39,11 @@ internal static partial class Program
             thumbnailAdapter.Attach();
             using var control = new Microsoft.Web.WebView2.Wpf.WebView2();
             var bridge = new Organessonium.Bridge.WebMessageBridge(control, script => view.ExecuteScriptAsync(script));
-            var pixels = new byte[200 * 200 * 4]; new Random(7).NextBytes(pixels);
+            var pixels = new byte[200 * 400 * 4]; new Random(7).NextBytes(pixels);
             for (var offset = 3; offset < pixels.Length; offset += 4) pixels[offset] = 255;
-            var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(200, 200, 96, 96,
+            var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(200, 400, 96, 96,
                 System.Windows.Media.PixelFormats.Bgra32, null, pixels, 200 * 4);
-            var png = ThumbnailCache.CreateSquarePng(bitmap);
+            var png = ThumbnailCache.CreateImagePng(bitmap);
             var deliveryFailure = new TaskCompletionSource<Exception>();
             view.WebMessageReceived += async (_, args) =>
             {
@@ -114,8 +114,8 @@ internal static partial class Program
             await Check("window.__delivered.size>300&&window.__firstCard.isConnected&&allApps.length===window.__fileCount&&document.querySelectorAll('.cards-grid .file-card').length===window.__fileCount",
                 "o teste não percorreu a biblioteca ou removeu cards ao sair da tela");
             RequireSync(!processFailure.Task.IsCompleted && !deliveryFailure.Task.IsCompleted, "o runtime ou a entrega binária falhou durante a rolagem");
-            await Check("Object.values(window._thumbs).every(url=>url.startsWith('https://media.organessonium.local/thumbnail/'))&&document.querySelector('[data-thumb] img')?.naturalWidth===200",
-                "a miniatura usou Base64 ou não chegou à interface como imagem binária");
+            await Check("(()=>{const img=document.querySelector('[data-thumb] img');const style=getComputedStyle(img);return img.naturalWidth===200&&img.naturalHeight===400&&style.objectFit==='cover'&&style.objectPosition==='50% 50%'&&Object.values(window._thumbs).every(url=>url.startsWith('https://media.organessonium.local/thumbnail/'))})()",
+                "o card não recebeu uma miniatura proporcional com exibição central");
             await view.ExecuteScriptAsync("document.getElementById('main-area').scrollTop=0");
             await Task.Delay(300);
             await Check("document.querySelector('.cards-grid .file-card')?.dataset.key===itemKey(window.__entries[0])&&document.querySelector('.cards-grid .file-card')?.classList.contains('selected')&&document.querySelector('.cards-grid .file-card img')===window.__firstImage",

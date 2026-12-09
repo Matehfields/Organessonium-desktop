@@ -15,8 +15,22 @@ public sealed partial class TransferManager
             entry.SizeBytes, entry.Encryption, entry.ChunkReferences, entry.ChunkMessageIds, entry.Checksums }, JsonOptions.Web))));
 
     public Task RecordDownloadFailureAsync(TransferState state, Exception error, CancellationToken token = default) =>
-        error is DownloadAlreadyActiveException ? Task.CompletedTask :
-        state.TransferType == TransferTypes.Download ? PauseAsync(state, error, token) : FailAsync(state, error, token);
+        error is DownloadAlreadyActiveException ? Task.CompletedTask : FailAsync(state, error, token);
+
+    internal async Task DiscardFailedTransferAsync(string transferId, bool cleanupTemp, CancellationToken token = default)
+    {
+        await _downloadCreationGate.WaitAsync(token);
+        try
+        {
+            var state = await _repository.LoadFailedByIdAsync(transferId, token);
+            if (state is not { Status: TransferStatuses.Failed } || state.TransferId != transferId) return;
+            if (cleanupTemp && state.TransferType == TransferTypes.Download &&
+                (state.DownloadCheckpointVersion != TransferState.DirectDownloadVersion || PartialDownloadFile.OwnsPartial(state)))
+                CleanupDownload(state);
+            await _repository.DeleteFailedAsync(transferId, token);
+        }
+        finally { _downloadCreationGate.Release(); }
+    }
 
     private static void CleanupDownload(TransferState state)
     {

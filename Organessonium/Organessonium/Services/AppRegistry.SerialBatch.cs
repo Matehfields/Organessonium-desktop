@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using Organessonium.Models;
 
 namespace Organessonium.Services;
@@ -7,6 +8,34 @@ public sealed partial class AppRegistry
 {
     private readonly object _serialBatchSync = new();
     private SerialBatch? _serialBatch;
+    private int _resumingFolderSerials;
+
+    internal async Task ResumePendingFolderSerialsAsync(CancellationToken token = default)
+    {
+        if (Interlocked.Exchange(ref _resumingFolderSerials, 1) != 0) return;
+        try { await SynchronizeFolderSerialsAsync(_store.PendingFolderSerialIds(), token); }
+        finally { Volatile.Write(ref _resumingFolderSerials, 0); }
+    }
+
+    private async Task<List<AppEntry>> ReadChangedFolderIndexAsync(FolderIndexMapping mapping, string path,
+        IReadOnlyList<AppEntry> cached, CancellationToken token)
+    {
+        await VerifyFolderDestinationAsync(mapping, mapping.FolderId, token);
+        var workers = Math.Clamp(_settings.SearchWorkers, 1, 8);
+        var messages = await _discord.GetMessagesInParallelAsync(mapping.ThreadId, workers, token);
+        var envelopes = await _metadata.ReadEnvelopesInParallelAsync(messages, workers, token);
+        if (envelopes.Select(envelope => _metadata.ToAppEntry(envelope)).Any(entry => entry != null &&
+            !string.IsNullOrWhiteSpace(entry.ParentFolderId) && !entry.ParentFolderId.Equals(mapping.FolderId, StringComparison.OrdinalIgnoreCase)))
+            throw IndexDestinationMismatch();
+        var readable = envelopes.Select(envelope => envelope.MessageId).ToHashSet(StringComparer.Ordinal);
+        var present = messages.Select(message => message.Id).ToHashSet(StringComparer.Ordinal);
+        if (cached.Any(entry => present.Contains(entry.MetadataMessageId) && !readable.Contains(entry.MetadataMessageId)))
+            throw new IOException("O índice atualizado tem entradas que não puderam ser validadas.");
+        var entries = _metadata.ToFolderEntries(envelopes, mapping.FolderId, path, MappingSnapshot());
+        NormalizeFolderEntries(entries, mapping.FolderId, path);
+        RecordDescriptors(entries);
+        return entries;
+    }
 
     internal IAsyncDisposable BeginSerialBatch()
     {

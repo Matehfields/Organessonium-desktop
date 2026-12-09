@@ -1,7 +1,5 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Windows;
-using Microsoft.Win32;
 using Organessonium.Models;
 using Organessonium.Services;
 using Organessonium.Services.Sync;
@@ -58,12 +56,12 @@ public sealed partial class AppController
         var ids = _syncDirtyFolders.Keys.Where(id => _syncDirtyFolders.TryRemove(id, out _)).ToList();
         if (ids.Count == 0 || !HasSession) return;
         var folders = ids.Select(id => new FolderLoadResult(id, _store.LoadCachedEntriesForFolder(id))).ToList();
-        await _owner.Dispatcher.InvokeAsync(async () =>
+        await _host.DispatchAsync(async () =>
         {
             if (_loggingOut) return;
             ReplaceLoadedFolders(folders);
             await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
-        }).Task.Unwrap();
+        });
     }
 
     private Task PublishSyncStateAsync()
@@ -97,9 +95,8 @@ public sealed partial class AppController
                 await _bridge.CallAsync("_onSyncNavigate", PathRules.ChildPath(canonicalFolder), canonicalFolder.FolderId);
                 break;
             case "chooseSyncFolder":
-                var dialog = new OpenFolderDialog { Title = "Selecionar pasta sincronizada" };
-                if (dialog.ShowDialog(_owner) == true)
-                    await _bridge.CallAsync("_onSyncFolderPicked", dialog.FolderName);
+                var folder = (await _host.PickAsync(DesktopPicker.Folder, "Selecionar pasta sincronizada")).FirstOrDefault();
+                if (folder != null) await _bridge.CallAsync("_onSyncFolderPicked", folder);
                 break;
             case "addSyncFolder":
                 var binding = JsonSerializer.Deserialize<SyncFolderBinding>(ArgString(args, 0), SyncJson.Options)
@@ -117,7 +114,7 @@ public sealed partial class AppController
                 await host.AddAsync(binding, link);
                 if (binding.StartWithWindows)
                 {
-                    await StartupManager.SetEnabledAsync(true);
+                    await _host.SetStartupAsync(true);
                     var settings = _store.Load(); settings.StartWithWindows = true; _store.Save(settings);
                 }
                 await Registry().RefreshMappingsAsync();
@@ -141,7 +138,7 @@ public sealed partial class AppController
             case "setSyncPreferences":
                 var preferences = _store.Load();
                 var startup = ArgBool(args, 0, false);
-                await StartupManager.SetEnabledAsync(startup);
+                await _host.SetStartupAsync(startup);
                 preferences.StartWithWindows = startup;
                 preferences.CloseToTray = ArgBool(args, 1, false);
                 _store.Save(preferences);

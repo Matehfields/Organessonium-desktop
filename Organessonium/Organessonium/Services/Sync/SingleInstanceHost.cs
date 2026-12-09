@@ -3,9 +3,11 @@ using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Runtime.Versioning;
 
 namespace Organessonium.Services.Sync;
 
+[SupportedOSPlatform("windows")]
 public sealed class SingleInstanceHost : IAsyncDisposable
 {
     private readonly Mutex _mutex;
@@ -17,7 +19,8 @@ public sealed class SingleInstanceHost : IAsyncDisposable
 
     public SingleInstanceHost(string? scope = null)
     {
-        var user = WindowsIdentity.GetCurrent().User?.Value ?? Environment.UserName;
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User?.Value ?? Environment.UserName;
         _pipeName = "Organessonium-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(user + scope)))[..20];
         _mutex = new Mutex(true, "Local\\" + _pipeName, out var created);
         IsPrimary = created;

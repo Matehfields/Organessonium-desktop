@@ -13,7 +13,6 @@ internal sealed partial class SharedStorageManager
 
     internal async Task EnsureMetadataAvailableAsync(string fileId, CancellationToken token)
     {
-        await AwaitReservationJournalAsync(token);
         await _gate.WaitAsync(token);
         try
         {
@@ -31,7 +30,6 @@ internal sealed partial class SharedStorageManager
         string? pendingOperation = null)
     {
         if (entry.Type != "file" || !Payloads(MetadataService.CreateFileMetadata(entry)).Any(payload => payload.Storage?.Shared == true)) return null;
-        await AwaitReservationJournalAsync(token);
         var operation = pendingOperation ?? Guid.NewGuid().ToString("N");
         var journalWrite = await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token), token);
         try
@@ -105,10 +103,11 @@ internal sealed partial class SharedStorageManager
         finally { _gate.Release(); }
     }
 
-    private async Task RecoverOwnedMutationsAsync(CancellationToken token, string? fileId = null)
+    private async Task RecoverOwnedMutationsAsync(CancellationToken token, string? fileId = null, IReadOnlySet<string>? requestedFiles = null)
     {
         var abandoned = _mutations.Where(pair => pair.Value.Pending && pair.Value.OwnerId == OwnerId &&
             !pair.Key.StartsWith("library-", StringComparison.Ordinal) &&
+            (requestedFiles == null || requestedFiles.Contains(pair.Value.FileId)) &&
             (fileId == null || pair.Value.FileId == fileId) && !ActiveMetadataMutations.ContainsKey(pair.Key)).ToArray();
         if (abandoned.Length == 0) return;
         await using var journalWrite = await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token), token);

@@ -21,8 +21,11 @@ internal static class AppMemoryBudget
         Initialize();
         lock (Sync)
         {
-            if (!IsProcessInJob(process.Handle, _job!, out var attached)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (!attached && !AssignProcessToJobObject(_job!, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (_job != null)
+            {
+                if (!IsProcessInJob(process.Handle, _job, out var attached)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!attached && !AssignProcessToJobObject(_job, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
             _mediaWorkerIds = [.. _mediaWorkerIds, process.Id];
         }
         return new MediaWorkerRegistration(process.Id);
@@ -38,6 +41,7 @@ internal static class AppMemoryBudget
 
     internal static void Initialize()
     {
+        if (!OperatingSystem.IsWindows()) return;
         lock (Sync)
         {
             if (_job != null) return;
@@ -70,11 +74,11 @@ internal static class AppMemoryBudget
         if (job != null && QueryJobMemory(job, 28, out var usage, (uint)Marshal.SizeOf<MemoryUsage>(), IntPtr.Zero))
             return checked((long)usage.Current);
         using var current = Process.GetCurrentProcess();
-        var bytes = current.PrivateMemorySize64;
+        var bytes = OperatingSystem.IsWindows() ? current.PrivateMemorySize64 : current.WorkingSet64;
         foreach (var id in Volatile.Read(ref _mediaWorkerIds).Distinct())
         {
             if (id == current.Id) continue;
-            try { using var child = Process.GetProcessById(id); bytes += child.PrivateMemorySize64; }
+            try { using var child = Process.GetProcessById(id); bytes += OperatingSystem.IsWindows() ? child.PrivateMemorySize64 : child.WorkingSet64; }
             catch (ArgumentException) { }
             catch (InvalidOperationException) { }
         }
@@ -96,6 +100,7 @@ internal static class AppMemoryBudget
     internal static long ApplicationPrivateWorkingSetBytes()
     {
         using var process = Process.GetCurrentProcess();
+        if (!OperatingSystem.IsWindows()) return process.WorkingSet64;
         var size = (uint)Marshal.SizeOf<ProcessMemoryCounters>();
         var counters = new ProcessMemoryCounters { Size = size };
         return GetProcessMemoryInfo(process.Handle, ref counters, size)
@@ -107,6 +112,11 @@ internal static class AppMemoryBudget
         get
         {
             Initialize();
+            if (_job == null)
+            {
+                using var process = Process.GetCurrentProcess();
+                return process.PeakWorkingSet64;
+            }
             if (!QueryInformationJobObject(_job!, 9, out var limits, (uint)Marshal.SizeOf<ExtendedLimits>(), IntPtr.Zero))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return checked((long)limits.PeakJobMemory.ToUInt64());

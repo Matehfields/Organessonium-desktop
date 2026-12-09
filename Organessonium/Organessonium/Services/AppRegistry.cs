@@ -62,7 +62,8 @@ public sealed partial class AppRegistry
         // Confirmed upload metadata can be newer than the serial until the batch ends.
         var reconciled = _reconciledFolderMappings.TryGetValue(normalizedFolderId, out var scanned) &&
             _mappings.TryGetValue(normalizedFolderId, out var current) && scanned == current;
-        var serial = reconciled || Volatile.Read(ref _uploadIndexBatches) > 0 || _publishingLibraryFolders.ContainsKey(normalizedFolderId) ? null
+        var serial = reconciled || Volatile.Read(ref _uploadIndexBatches) > 0 || _publishingLibraryFolders.ContainsKey(normalizedFolderId) ||
+            _store.HasPendingFolderSerial(normalizedFolderId) ? null
             : await _serials.LoadCachedFolderAsync(normalizedFolderId, cancellationToken);
         var entries = serial == null
             ? cached
@@ -533,6 +534,15 @@ public sealed partial class AppRegistry
                     _store.LoadCachedEntriesForFolder(parentFolderId),
                     path,
                     MappingSnapshot()).ToList();
+                await _entryMutationGate.WaitAsync(cancellationToken);
+                try
+                {
+                    if (_store.HasPendingFolderSerial(parentFolderId))
+                        updatedEntries = _store.LoadCachedEntriesForFolder(parentFolderId);
+                    ReplaceEntry(updatedEntries, entry);
+                    _store.CacheFolderEntries(parentFolderId, updatedEntries, serialChanged: true);
+                }
+                finally { _entryMutationGate.Release(); }
                 await SynchronizeFolderSerialAsync(parentFolderId, path, updatedEntries, cancellationToken);
             }
             else
@@ -801,7 +811,8 @@ public sealed partial class AppRegistry
     public async Task<List<AppEntry>> LoadFolderTreeAsync(
         AppEntry folder,
         bool allowOrphanThread = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<AppEntry, string>? onVerifiedEntry = null)
     {
         if (folder.Type != "folder" || string.IsNullOrWhiteSpace(folder.FolderId))
         {
@@ -812,7 +823,7 @@ public sealed partial class AppRegistry
         async Task VisitAsync(AppEntry current)
         {
             var path = PathRules.ChildPath(current);
-            var children = await LoadFolderTreeChildrenAsync(current, path, allowOrphanThread, cancellationToken);
+            var children = await LoadFolderTreeChildrenAsync(current, path, allowOrphanThread, cancellationToken, onVerifiedEntry);
             foreach (var child in children)
             {
                 result.Add(child);
@@ -832,12 +843,14 @@ public sealed partial class AppRegistry
         AppEntry folder,
         string folderPath,
         bool allowOrphanThread,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<AppEntry, string>? onVerifiedEntry)
     {
         try
         {
             await GetMappingAsync(folder.FolderId, cancellationToken);
-            return await RefreshFolderAsync(folder.FolderId, folderPath, cancellationToken);
+            return onVerifiedEntry == null ? await RefreshFolderAsync(folder.FolderId, folderPath, cancellationToken) :
+                await RefreshFolderCoreAsync(folder.FolderId, folderPath, cancellationToken, readOnly: true, onVerifiedEntry);
         }
         catch (InvalidOperationException ex) when (
             allowOrphanThread &&
@@ -862,29 +875,29 @@ public sealed partial class AppRegistry
         CancellationToken cancellationToken = default,
         Func<TimeSpan, Task>? onRateLimitWait = null,
         bool synchronizeSerials = true) =>
-        PublishEntryAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials, newUploadIdentity: false);
+        PublishEntryAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials);
 
-    internal Task<string> AddNewUploadEntryAsync(AppEntry entry, CancellationToken token,
-        Func<TimeSpan, Task>? onRateLimitWait)
+    internal async Task<AppEntry> AddNewUploadEntryAsync(AppEntry entry, CancellationToken token,
+        Func<TimeSpan, Task>? onRateLimitWait, ulong? previousPayloadId = null, string? knownMetadataId = null)
     {
         if (entry.Type != "file" || entry.Storage?.Shared != true ||
             !Guid.TryParseExact(entry.FileId, "N", out _) || !Guid.TryParseExact(entry.VersionId, "N", out _) ||
             !string.IsNullOrEmpty(entry.MetadataMessageId) || entry.Versions.Count > 0 || Volatile.Read(ref _uploadIndexBatches) == 0)
             throw new InvalidOperationException("A publicação inicial exige uma identidade nova reservada pelo lote.");
-        return PublishEntryAsync(entry, token, onRateLimitWait, synchronizeSerials: false, newUploadIdentity: true);
+        await using var priority = SharedStorage.PrioritizeMutations();
+        return await AddUploadFileEntryAsync(entry, token, onRateLimitWait, initialUpload: true,
+            previousPayloadId, knownMetadataId);
     }
 
     private async Task<string> PublishEntryAsync(AppEntry entry, CancellationToken cancellationToken,
-        Func<TimeSpan, Task>? onRateLimitWait, bool synchronizeSerials, bool newUploadIdentity)
+        Func<TimeSpan, Task>? onRateLimitWait, bool synchronizeSerials)
     {
         await using var priority = SharedStorage.PrioritizeMutations();
-        // A freshly generated, already reserved identity only creates a new message.
-        // Existing identities, versions and resumptions still acquire the remote edit claim.
-        await using var mutation = newUploadIdentity ? null : await SharedStorage.AcquireMetadataMutationAsync(entry, cancellationToken);
+        await using var mutation = await SharedStorage.AcquireMetadataMutationAsync(entry, cancellationToken);
         string messageId;
         if (entry.Type == "file" && !synchronizeSerials && Volatile.Read(ref _uploadIndexBatches) > 0)
         {
-            messageId = await AddUploadFileEntryAsync(entry, cancellationToken, onRateLimitWait);
+            messageId = (await AddUploadFileEntryAsync(entry, cancellationToken, onRateLimitWait)).MetadataMessageId;
         }
         else
         {
@@ -932,7 +945,7 @@ public sealed partial class AppRegistry
             }
             finally
             {
-                _deferredFolderSerials.TryRemove(folderId, out _);
+                if (!_store.HasPendingFolderSerial(folderId)) _deferredFolderSerials.TryRemove(folderId, out _);
             }
         }
     }
@@ -1007,7 +1020,7 @@ public sealed partial class AppRegistry
                 replayUnknownResult: creation == null);
             var siblings = _store.LoadCachedEntriesForFolder(parentFolderId);
             ReplaceEntry(siblings, entry);
-            _store.CacheFolderEntries(parentFolderId, siblings);
+            _store.CacheFolderEntries(parentFolderId, siblings, serialChanged: true);
             RecordDescriptors(siblings);
             if (synchronizeSerials)
             {
@@ -1079,10 +1092,18 @@ public sealed partial class AppRegistry
         try
         {
             await UpsertFolderEntryAsync(parent, entry, cancellationToken, onRateLimitWait);
-            var siblings = _store.LoadCachedEntriesForFolder(parentFolderId);
-            ReplaceEntry(siblings, entry);
-            _store.CacheFolderEntries(parentFolderId, siblings);
-            RecordDescriptors(siblings);
+            List<AppEntry> siblings;
+            await _entryMutationGate.WaitAsync(cancellationToken);
+            try
+            {
+                siblings = _store.LoadCachedEntriesForFolder(parentFolderId);
+                ReplaceEntry(siblings, entry);
+                _store.CacheFolderEntries(parentFolderId, siblings, serialChanged: true);
+                if (entry.Type == "folder" && _mappings.ContainsKey(entry.FolderId))
+                    _store.MarkFolderSerialPending(entry.FolderId);
+                RecordDescriptors(siblings);
+            }
+            finally { _entryMutationGate.Release(); }
             await SynchronizeFolderSerialAsync(parentFolderId, entry.Path, siblings, cancellationToken);
 
             if (entry.Type == "folder")
@@ -1138,7 +1159,7 @@ public sealed partial class AppRegistry
             await _metadata.DeleteEntryAsync(_discord, source.ThreadId, entry, cancellationToken);
             var sourceChildren = _store.LoadCachedEntriesForFolder(sourceFolderId);
             RemoveEntry(sourceChildren, entry);
-            _store.CacheFolderEntries(sourceFolderId, sourceChildren);
+            _store.CacheFolderEntries(sourceFolderId, sourceChildren, serialChanged: true);
             if (synchronizeSerials)
             {
                 await SynchronizeFolderSerialAsync(sourceFolderId, entry.Path, sourceChildren, cancellationToken);
@@ -1159,7 +1180,9 @@ public sealed partial class AppRegistry
             await SendFolderEntryAsync(destination, entry, cancellationToken, onRateLimitWait);
             var destinationChildren = _store.LoadCachedEntriesForFolder(destinationFolderId);
             ReplaceEntry(destinationChildren, entry);
-            _store.CacheFolderEntries(destinationFolderId, destinationChildren);
+            _store.CacheFolderEntries(destinationFolderId, destinationChildren, serialChanged: true);
+            if (entry.Type == "folder" && _mappings.ContainsKey(entry.FolderId))
+                _store.MarkFolderSerialPending(entry.FolderId);
             RecordDescriptors(destinationChildren);
             if (synchronizeSerials)
             {
@@ -1207,7 +1230,7 @@ public sealed partial class AppRegistry
             {
                 siblings = _store.LoadCachedEntriesForFolder(parentFolderId);
                 RemoveEntry(siblings, entry);
-                _store.CacheFolderEntries(parentFolderId, siblings);
+                _store.CacheFolderEntries(parentFolderId, siblings, serialChanged: true);
             }
             finally { _entryMutationGate.Release(); }
             if (synchronizeSerials)
@@ -1262,7 +1285,8 @@ public sealed partial class AppRegistry
 
     private async Task RebuildFavoritesSerialAsync(
         IEnumerable<AppEntry> additionalEntries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveRemoteSerials = false)
     {
         if (DeferFavoritesSerial(additionalEntries)) return;
         // Serial publications replace the cache and the remote message before the mapping.
@@ -1270,7 +1294,7 @@ public sealed partial class AppRegistry
         await _serialSynchronizationGate.WaitAsync(cancellationToken);
         try
         {
-            await RebuildFavoritesSerialCoreAsync(additionalEntries, cancellationToken);
+            await RebuildFavoritesSerialCoreAsync(additionalEntries, cancellationToken, preserveRemoteSerials);
         }
         finally
         {
@@ -1280,7 +1304,8 @@ public sealed partial class AppRegistry
 
     private async Task RebuildFavoritesSerialCoreAsync(
         IEnumerable<AppEntry> additionalEntries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveRemoteSerials)
     {
         var favorites = new Dictionary<string, AppEntry>(StringComparer.OrdinalIgnoreCase);
         var mappings = MappingSnapshot();
@@ -1330,14 +1355,15 @@ public sealed partial class AppRegistry
             Children = built.Children,
             Kind = FolderSerialKind.Favorites
         };
-        await PublishFavoritesSerialAsync(result, cancellationToken);
+        await PublishFavoritesSerialAsync(result, cancellationToken, preserveRemoteSerials);
     }
 
-    private async Task PublishFavoritesSerialAsync(FolderSerial serial, CancellationToken cancellationToken)
+    private async Task PublishFavoritesSerialAsync(FolderSerial serial, CancellationToken cancellationToken,
+        bool preserveRemoteSerials = false)
     {
         _mappings.TryGetValue(SerialIndexService.FavoritesSerialId, out var mapping);
         var published = await _serials.SaveStandaloneSerialAsync(
-            serial, cancellationToken, mapping?.SerialMessageId ?? "");
+            serial, cancellationToken, mapping?.SerialMessageId ?? "", preserveRemoteSerials);
         if (published == null || mapping == null ||
             (mapping.SerialMessageId == published.Value.MessageId &&
              mapping.SerialSha256.Equals(published.Value.Sha256, StringComparison.OrdinalIgnoreCase)))
@@ -1365,11 +1391,14 @@ public sealed partial class AppRegistry
         string folderId,
         string folderPath,
         CancellationToken cancellationToken,
-        bool readOnly = false)
+        bool readOnly = false,
+        Action<AppEntry, string>? onVerifiedEntry = null)
     {
         var revision = Volatile.Read(ref _libraryPublicationRevision);
         try
         {
+            if (_store.HasPendingFolderSerial(folderId))
+                return await LoadCachedFolderAsync(folderId, folderPath, cancellationToken);
             if (!_mappings.ContainsKey(folderId))
             {
                 var directSerial = await _serials.LoadStandaloneSerialAsync(
@@ -1386,7 +1415,8 @@ public sealed partial class AppRegistry
                         .ToList();
                     NormalizeFolderEntries(directEntries, folderId, folderPath);
                     RecordDescriptors(directEntries);
-                    _store.CacheFolderEntries(folderId, directEntries);
+                    if (!_store.CacheFolderEntriesFromIndex(folderId, directEntries))
+                        return await LoadCachedFolderAsync(folderId, folderPath, cancellationToken);
                     return directEntries;
                 }
             }
@@ -1420,7 +1450,8 @@ public sealed partial class AppRegistry
             if (!readOnly && !folderId.Equals(TrashFolderId, StringComparison.OrdinalIgnoreCase))
                 await ConsolidateDuplicateFolderEntriesAsync(folderId, entries, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            if (revision != Volatile.Read(ref _libraryPublicationRevision) || _publishingLibraryFolders.ContainsKey(folderId))
+            if (revision != Volatile.Read(ref _libraryPublicationRevision) || _publishingLibraryFolders.ContainsKey(folderId) ||
+                _store.HasPendingFolderSerial(folderId))
                 return await LoadCachedFolderAsync(folderId, folderPath, cancellationToken);
             if (entries.Count == 0 && mapping.SerialMessageId.Length > 0 &&
                 await _serials.LoadFolderAsync(mapping, cancellationToken) is { Children.Count: > 0 })
@@ -1446,10 +1477,13 @@ public sealed partial class AppRegistry
                     current != mapping || _publishingLibraryFolders.ContainsKey(folderId))
                     return await LoadCachedFolderAsync(folderId, folderPath, cancellationToken);
             }
-            _store.CacheFolderEntries(folderId, entries);
+            if (!_store.CacheFolderEntriesFromIndex(folderId, entries, mapping))
+                return await LoadCachedFolderAsync(folderId, folderPath, cancellationToken);
             if (readOnly)
             {
                 _reconciledFolderMappings[folderId] = mapping;
+                if (onVerifiedEntry != null)
+                    foreach (var entry in entries) onVerifiedEntry(entry, mapping.ThreadId);
             }
             else
             {
@@ -1757,6 +1791,7 @@ public sealed partial class AppRegistry
             _store.UpsertFolderIndexMapping(mapping);
         }
         _descriptors[folderId] = new FolderDescriptor(folderId, parentFolderId, name, folderPath);
+        if (folderId != StorageJournalFolderId) _store.MarkFolderSerialPending(folderId);
         if (synchronizeSerials)
         {
             await SynchronizeFolderSerialAsync(folderId, folderPath, [], cancellationToken);
@@ -1774,7 +1809,8 @@ public sealed partial class AppRegistry
         string folderPath,
         IEnumerable<AppEntry> entries,
         CancellationToken cancellationToken,
-        bool publishImmediately = false)
+        bool publishImmediately = false,
+        bool preserveRemoteSerials = false)
     {
         if (!publishImmediately && DeferFolderSerial(folderId)) return;
         await _serialSynchronizationGate.WaitAsync(cancellationToken);
@@ -1789,15 +1825,30 @@ public sealed partial class AppRegistry
             }
 
             var descriptor = ResolveFolderDescriptor(normalizedFolderId, folderPath);
+            var pending = _store.ReadPendingFolderSerial(normalizedFolderId);
+            if (pending != null)
+            {
+                if (!string.Equals(pending.BaseSha256, mapping.SerialSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    var currentEntries = await ReadChangedFolderIndexAsync(mapping, descriptor.Path, pending.Entries, cancellationToken);
+                    if (!_mappings.TryGetValue(normalizedFolderId, out var current) || current != mapping ||
+                        !_store.ReconcilePendingFolderSerial(normalizedFolderId, pending.Revision, mapping.SerialSha256, currentEntries))
+                        return;
+                    entries = currentEntries;
+                }
+                else entries = pending.Entries;
+            }
             var serial = _serials.BuildFolderSerial(
                 normalizedFolderId,
                 descriptor.ParentFolderId,
                 descriptor.Name,
                 entries,
                 MappingSnapshot());
-            var updated = await _serials.SaveFolderAsync(serial, mapping, cancellationToken);
+            var updated = await _serials.SaveFolderAsync(serial, mapping, cancellationToken, preserveRemoteSerials);
             if (updated == mapping)
             {
+                if (pending != null && !string.IsNullOrEmpty(mapping.SerialMessageId))
+                    _store.FinishFolderSerial(normalizedFolderId, pending.Revision);
                 return;
             }
 
@@ -1812,10 +1863,11 @@ public sealed partial class AppRegistry
             }
             catch
             {
-                await _serials.TryDeleteRemoteSerialAsync(
-                    updated.SerialMessageId,
-                    mapping.SerialMessageId,
-                    CancellationToken.None);
+                if (!preserveRemoteSerials)
+                    await _serials.TryDeleteRemoteSerialAsync(
+                        updated.SerialMessageId,
+                        mapping.SerialMessageId,
+                        CancellationToken.None);
                 await _serials.InvalidateCachedFolderAsync(normalizedFolderId);
                 throw;
             }
@@ -1826,10 +1878,13 @@ public sealed partial class AppRegistry
                 _mappings[normalizedFolderId] = persisted;
                 _store.UpsertFolderIndexMapping(persisted);
             }
-            await _serials.DeleteSupersededRemoteSerialAsync(
-                mapping.SerialMessageId,
-                persisted.SerialMessageId,
-                cancellationToken);
+            if (pending != null && !string.IsNullOrEmpty(persisted.SerialMessageId))
+                _store.FinishFolderSerial(normalizedFolderId, pending.Revision);
+            if (!preserveRemoteSerials)
+                await _serials.DeleteSupersededRemoteSerialAsync(
+                    mapping.SerialMessageId,
+                    persisted.SerialMessageId,
+                    cancellationToken);
         }
         finally
         {

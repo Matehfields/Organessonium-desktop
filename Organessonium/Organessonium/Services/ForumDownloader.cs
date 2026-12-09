@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -666,7 +667,7 @@ public sealed partial class ForumDownloader
                     chunkReferences: entry.ChunkReferences)
                 : await CollectPartsAsync(entry.ThreadId, cancellationToken, entry.BatchId);
         }
-        var readLease = _storageReads == null ? null : await _storageReads.Manager.BeginReadAsync("preview:" + Guid.NewGuid().ToString("N"), entry.FileId,
+        var readLease = _storageReads == null ? null : await _storageReads.Manager.BeginReadAsync("preview:" + Guid.NewGuid().ToString("N"),
             SharedStorageManager.Payloads(MetadataService.CreateFileMetadata(entry)).Take(1).ToList(), cancellationToken);
         try
         {
@@ -977,6 +978,7 @@ public sealed partial class ForumDownloader
         long receivedBytes = 0;
         var totalBytes = totalLength >= 0 ? totalLength : destination.Layout.Length;
         var lastDetailedPercent = -1;
+        long lastDetailedReport = 0;
         var parallelism = Math.Min(Math.Clamp(_settings.DownloadThreads, 1, 16), partCount);
         using var semaphore = new SemaphoreSlim(parallelism);
         var tasks = new HashSet<Task>();
@@ -1189,8 +1191,13 @@ public sealed partial class ForumDownloader
             var percent = totalBytes <= 0
                 ? 0
                 : Math.Clamp((int)Math.Round(currentBytes * 99.0 / totalBytes), 0, 99);
-            if (Interlocked.Exchange(ref lastDetailedPercent, percent) != percent)
+            var now = Stopwatch.GetTimestamp();
+            var previous = Interlocked.Read(ref lastDetailedReport);
+            if ((Volatile.Read(ref lastDetailedPercent) != percent ||
+                 Stopwatch.GetElapsedTime(previous, now) >= TimeSpan.FromMilliseconds(250)) &&
+                Interlocked.CompareExchange(ref lastDetailedReport, now, previous) == previous)
             {
+                Volatile.Write(ref lastDetailedPercent, percent);
                 onDetailedProgress(new DownloadProgress(percent, part.Name, currentBytes, totalBytes, RateBytes: Interlocked.Read(ref receivedBytes)));
             }
         }
@@ -1337,7 +1344,8 @@ public sealed partial class ForumDownloader
         return value.ToString(unit == 0 ? "0" : "0.0", System.Globalization.CultureInfo.InvariantCulture) + " " + units[unit];
     }
 
-    private sealed record Part(int Index, string Url, string Name, long Size, string MessageId = "", string BatchId = "", string ProxyUrl = "", string AttachmentId = "", string? VerifiedDigest = null);
+    private sealed record Part(int Index, string Url, string Name, long Size, string MessageId = "", string BatchId = "", string ProxyUrl = "",
+        string AttachmentId = "", string? VerifiedDigest = null, bool ReusedPartial = false);
     private sealed class PartBatch
     {
         public PartBatch(int totalParts)
@@ -1350,7 +1358,11 @@ public sealed partial class ForumDownloader
     }
 }
 
-public sealed record DownloadProgress(int Percent, string Message, long DownloadedBytes, long TotalBytes, bool Assembling = false, long? RateBytes = null);
+public enum DownloadVerificationStage { None, Resume, Final }
+
+public sealed record DownloadProgress(int Percent, string Message, long DownloadedBytes, long TotalBytes,
+    bool Assembling = false, long? RateBytes = null, DownloadVerificationStage Verification = DownloadVerificationStage.None,
+    bool VerificationComplete = false);
 
 
 

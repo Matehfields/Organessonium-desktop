@@ -280,9 +280,9 @@ public static class PathRules
 
     public static string CleanFileName(string name)
     {
-        var invalid = System.IO.Path.GetInvalidFileNameChars();
+        const string invalid = "<>:\"/\\|?*";
         var chars = name.Select(ch => char.IsControl(ch) || invalid.Contains(ch) ? '_' : ch).ToArray();
-        var cleaned = new string(chars).Trim();
+        var cleaned = new string(chars).Trim().TrimEnd('.', ' ');
         return string.IsNullOrWhiteSpace(cleaned) ? "arquivo" : cleaned;
     }
 }

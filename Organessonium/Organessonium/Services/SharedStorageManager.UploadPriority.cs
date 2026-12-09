@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using Organessonium.Models;
+
 namespace Organessonium.Services;
 
 internal sealed partial class SharedStorageManager
@@ -8,6 +11,7 @@ internal sealed partial class SharedStorageManager
         internal bool Pending;
         internal CancellationTokenSource? Cleanup;
         internal readonly HashSet<CancellationTokenSource> Background = [];
+        internal readonly ConcurrentDictionary<string, List<StoragePayloadVersion>> ActiveReads = new(StringComparer.Ordinal);
         internal Func<CleanupUpdate, bool>? CleanupProgress;
     }
 
@@ -62,7 +66,7 @@ internal sealed partial class SharedStorageManager
                 if (current.BotToken != _settings.BotToken || current.NamesChannelId != _settings.NamesChannelId ||
                     current.AppsForumId != _settings.AppsForumId) return;
                 using var operation = Diagnostics.DevelopmentDiagnostics.Begin("cleanup-background");
-                await ReconcileAsync(_api.PayloadLifetime);
+                await ReconcileAsync(_api.PayloadLifetime, requestedOnly: true);
             }
             catch (OperationCanceledException) when (_api.PayloadLifetime.IsCancellationRequested) { }
             catch (Exception error) { AppLogger.Error("SharedStorage.DeferredCleanup", error); }

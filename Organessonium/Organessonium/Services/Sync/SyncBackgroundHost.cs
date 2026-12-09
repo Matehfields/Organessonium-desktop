@@ -94,12 +94,13 @@ public sealed class SyncBackgroundHost : IAsyncDisposable
             folder.LocalPath = Path.GetFullPath(folder.LocalPath);
             if (!Directory.Exists(folder.LocalPath) || File.GetAttributes(folder.LocalPath).HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidOperationException("Selecione uma pasta existente que não seja link ou junction.");
-            var root = folder.LocalPath.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
-            var data = _settings.DataDirectory.FullName.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
-            if (data.StartsWith(root, StringComparison.OrdinalIgnoreCase) || root.StartsWith(data, StringComparison.OrdinalIgnoreCase))
+            static string DirectoryPrefix(string path) => Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar;
+            var root = DirectoryPrefix(folder.LocalPath);
+            var data = DirectoryPrefix(_settings.DataDirectory.FullName);
+            if (data.StartsWith(root, DesktopPaths.Comparison) || root.StartsWith(data, DesktopPaths.Comparison))
                 throw new InvalidOperationException("A pasta de dados internos do Organessônium não pode ser sincronizada.");
-            if (Folders.Any(f => (f.LocalPath.TrimEnd('\\', '/') + Path.DirectorySeparatorChar).StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
-                root.StartsWith(f.LocalPath.TrimEnd('\\', '/') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            if (Folders.Any(f => DirectoryPrefix(f.LocalPath).StartsWith(root, DesktopPaths.Comparison) ||
+                root.StartsWith(DirectoryPrefix(f.LocalPath), DesktopPaths.Comparison)))
                 throw new InvalidOperationException("Esta pasta já pertence a outro vínculo de sincronização local.");
             if (Folders.Any(f => f.SyncFolderId == folder.SyncFolderId))
                 throw new InvalidOperationException("Esta pasta lógica já está vinculada a este computador.");

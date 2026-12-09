@@ -10,13 +10,6 @@ internal sealed partial class SharedStorageManager
 {
     private bool _snapshotAttempted;
     private DateTime _snapshotSaved;
-    internal async Task WarmReadIndexAsync(CancellationToken token)
-    {
-        if (_journalThreadId == null && !_store.LoadFolderIndexMappings().ContainsKey(AppRegistry.StorageJournalFolderId)) return;
-        await _gate.WaitAsync(token);
-        try { await RefreshJournalAsync(token); }
-        finally { _gate.Release(); }
-    }
     private string JournalSnapshotPath => Path.Combine(_store.DataDirectory.FullName, "StorageJournalCache",
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OwnerId + ":" + _settings.BotToken + ":" +
             _settings.NamesChannelId + ":" + _settings.FoldersForumId + ":" + _settings.AppsForumId))) + ".bin");
@@ -31,7 +24,7 @@ internal sealed partial class SharedStorageManager
         {
             var channel = await GetJournalThreadAsync(token);
             var snapshot = await Task.Run(() => JsonSerializer.Deserialize<JournalSnapshot>(
-                ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser), JsonOptions.Web), token);
+                LocalDataProtection.Unprotect(File.ReadAllBytes(path), null), JsonOptions.Web), token);
             if (snapshot == null || snapshot.Version != 1 || snapshot.Channel != channel || snapshot.Frontier == 0) return;
             foreach (var row in snapshot.Catalog) ValidateCatalog(row);
             _catalog.Clear(); _references.Clear(); _cleanups.Clear(); _appliedCleanups.Clear(); _plans.Clear();
@@ -71,7 +64,7 @@ internal sealed partial class SharedStorageManager
                 if (body.Length > 32 * 1024 * 1024) return;
                 await Task.Run(() =>
                 {
-                    var encrypted = ProtectedData.Protect(body, null, DataProtectionScope.CurrentUser);
+                    var encrypted = LocalDataProtection.Protect(body, null);
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                     var temporary = path + ".tmp";
                     File.WriteAllBytes(temporary, encrypted);

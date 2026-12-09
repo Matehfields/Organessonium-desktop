@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.IO;
@@ -13,7 +14,7 @@ public sealed class DownloadAlreadyActiveException() : IOException("Já existe u
 /// <summary>One handle, disjoint checked regions, no chunk files or assembly copy.</summary>
 internal sealed class PartialDownloadFile : IDisposable
 {
-    private static readonly ConcurrentDictionary<string, byte> Active = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> Active = new(DesktopPaths.Comparer);
     private SafeFileHandle? _handle;
     private readonly string _destination;
     internal string Path { get; }
@@ -32,8 +33,8 @@ internal sealed class PartialDownloadFile : IDisposable
 
     internal static bool OwnsPartial(TransferState state) =>
         !string.IsNullOrWhiteSpace(state.FinalFilePath) && !string.IsNullOrWhiteSpace(state.PartialFilePath) &&
-        string.Equals(System.IO.Path.GetFullPath(state.FinalFilePath), Destination(new DirectoryInfo(state.DestinationPath), state.FileName), StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(System.IO.Path.GetFullPath(state.PartialFilePath), PartialPath(state.FinalFilePath, state.TransferId), StringComparison.OrdinalIgnoreCase);
+        string.Equals(System.IO.Path.GetFullPath(state.FinalFilePath), Destination(new DirectoryInfo(state.DestinationPath), state.FileName), DesktopPaths.Comparison) &&
+        string.Equals(System.IO.Path.GetFullPath(state.PartialFilePath), PartialPath(state.FinalFilePath, state.TransferId), DesktopPaths.Comparison);
 
     internal PartialDownloadFile(string path, string destination, DownloadFileLayout layout, bool resume)
     {
@@ -57,6 +58,7 @@ internal sealed class PartialDownloadFile : IDisposable
 
     private void TryEnableSparseFile()
     {
+        if (!OperatingSystem.IsWindows()) return;
         // Out-of-order writes must not physically zero the regions still awaiting the network.
         // The low event bit keeps this control request out of the .NET I/O completion port.
         using var completed = new EventWaitHandle(false, EventResetMode.ManualReset);
@@ -80,11 +82,11 @@ internal sealed class PartialDownloadFile : IDisposable
     private static extern bool GetOverlappedResult(SafeFileHandle file, ref NativeOverlapped overlapped,
         out uint transferred, [MarshalAs(UnmanagedType.Bool)] bool wait);
 
-    internal async Task<bool> MatchesAsync(DownloadRegion region, string? digest, CancellationToken token)
+    internal async Task<bool> MatchesAsync(DownloadRegion region, string? digest, CancellationToken token, Action<int>? progress = null)
     {
         if (!IsDigest(digest) || Length < checked(region.Offset + region.Length)) return false;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[(int)Math.Min(1024 * 1024, Math.Max(1, region.Length))];
+        var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1024 * 1024, Math.Max(1, region.Length)));
         try
         {
             for (long read = 0; read < region.Length;)
@@ -92,10 +94,11 @@ internal sealed class PartialDownloadFile : IDisposable
                 var count = await RandomAccess.ReadAsync(_handle!, buffer.AsMemory(0, (int)Math.Min(buffer.Length, region.Length - read)), region.Offset + read, token);
                 if (count == 0) return false;
                 hash.AppendData(buffer, 0, count); read += count;
+                progress?.Invoke(count);
             }
             return Convert.ToHexStringLower(hash.GetHashAndReset()) == digest;
         }
-        finally { CryptographicOperations.ZeroMemory(buffer); }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     internal async Task<(string Digest, List<int> Invalid)> VerifyAsync(IReadOnlyList<TransferChunkState> chunks,
@@ -130,7 +133,7 @@ internal sealed class PartialDownloadFile : IDisposable
 
     internal static long AllocatedBytes(string path)
     {
-        if (!File.Exists(path)) return 0;
+        if (!File.Exists(path) || !OperatingSystem.IsWindows()) return 0;
         var low = GetCompressedFileSizeW(path, out var high);
         if (low == uint.MaxValue && Marshal.GetLastWin32Error() is var error && error != 0) throw new Win32Exception(error);
         return checked((long)(((ulong)high << 32) | low));

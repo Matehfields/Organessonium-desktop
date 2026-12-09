@@ -1,14 +1,21 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Microsoft.Win32;
+#if !ELECTRON
 using Windows.ApplicationModel;
+#endif
 
 namespace Organessonium.Services.Sync;
 
+#if ELECTRON
+[SupportedOSPlatform("windows")]
+#endif
 public static class StartupManager
 {
     public const string TaskId = "OrganessoniumSync";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Organessônium";
+#if !ELECTRON
     public static bool Packaged
     {
         get { uint length = 0; return GetCurrentPackageFullName(ref length, IntPtr.Zero) != 15700; }
@@ -36,8 +43,22 @@ public static class StartupManager
                 throw new InvalidOperationException("A inicialização está desativada pelo Windows. Ative Organessônium em Aplicativos de Inicialização.");
             return;
         }
+        SetRunEntry(enabled, Environment.ProcessPath!);
+    }
+#else
+    internal static Task SetEnabledAsync(bool enabled, string? executable)
+    {
+        if (enabled && (executable == null || !System.IO.Path.IsPathFullyQualified(executable)))
+            throw new InvalidOperationException("Instale o aplicativo para configurar a inicialização automática.");
+        SetRunEntry(enabled, executable);
+        return Task.CompletedTask;
+    }
+#endif
+
+    private static void SetRunEntry(bool enabled, string? executable)
+    {
         using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-        if (enabled) key.SetValue(ValueName, CommandLine(Environment.ProcessPath!), RegistryValueKind.String);
+        if (enabled) key.SetValue(ValueName, CommandLine(executable!), RegistryValueKind.String);
         else key.DeleteValue(ValueName, false);
         // Never modify StartupApproved or override a Task Manager decision.
     }
@@ -49,6 +70,8 @@ public static class StartupManager
         return command;
     }
 
+#if !ELECTRON
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetCurrentPackageFullName(ref uint length, IntPtr packageFullName);
+#endif
 }

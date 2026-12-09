@@ -9,6 +9,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
     private const string DataFolderName = "OrganessoniumData";
     private const string DataPointerFileName = "OrganessoniumData.path";
     private const string WebViewDataFolderName = "WebView";
+    private const string PreviewCacheMigrationMarker = ".encrypted-cache-v1";
     private const string LogsFolderName = "Logs";
     private const string PreferenceDefaultsVersion = "2";
     internal const string BotTokenSetting = "botToken";
@@ -26,14 +27,14 @@ public sealed class SettingsStore : IEncryptionSecretStore
 
     internal SettingsStore(DirectoryInfo dataDirectory, bool migrateIni = false, bool cleanupDefaultData = false, string? legacyIniPath = null)
     {
+        using var startup = Diagnostics.DevelopmentDiagnostics.Begin("startup", "startup.settings");
         _cleanupDefaultData = cleanupDefaultData;
-        var appData = cleanupDefaultData ? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) : "";
+        var appData = cleanupDefaultData ? DesktopPaths.DataParent() : "";
         _legacyIniPath = legacyIniPath ?? (string.IsNullOrWhiteSpace(appData)
             ? null : Path.Combine(appData, "Organessonium", "config.ini"));
         DataDirectory = dataDirectory;
         AppLogger.Configure(DataDirectory);
         PreviewCacheDirectory = Directory.CreateDirectory(System.IO.Path.Combine(DataDirectory.FullName, "Previews"));
-        RemovePlaintextPreviewCache();
         SerialCacheDirectory = Directory.CreateDirectory(System.IO.Path.Combine(DataDirectory.FullName, "Serials"));
         ThumbnailCache.Configure(PreviewCacheDirectory);
         WebViewDataDirectory = Directory.CreateDirectory(System.IO.Path.Combine(DataDirectory.FullName, WebViewDataFolderName));
@@ -725,14 +726,37 @@ public sealed class SettingsStore : IEncryptionSecretStore
         }
     }
 
-    private void RemovePlaintextPreviewCache()
+    internal Task RemovePlaintextPreviewCacheAsync() => Task.Run(() =>
     {
-        foreach (var file in PreviewCacheDirectory.EnumerateFiles())
+        try
         {
-            if (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) || !EncryptedPreviewCache.IsEncrypted(file))
-                file.Delete();
+            var staleBefore = DateTime.UtcNow.AddHours(-1);
+            foreach (var temporary in PreviewCacheDirectory.EnumerateFiles("*.tmp"))
+                if (temporary.LastWriteTimeUtc < staleBefore) TryDelete(temporary);
+
+            var marker = Path.Combine(PreviewCacheDirectory.FullName, PreviewCacheMigrationMarker);
+            if (Directory.Exists(marker)) return;
+            var complete = true;
+            foreach (var file in PreviewCacheDirectory.EnumerateFiles())
+            {
+                if (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if ((file.Attributes & FileAttributes.ReparsePoint) == 0 && !EncryptedPreviewCache.IsEncrypted(file))
+                        file.Delete();
+                }
+                catch (FileNotFoundException) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    complete = false;
+                    AppLogger.Error("Startup.LegacyPreviewCache", error);
+                }
+            }
+            if (complete && PreviewCacheDirectory.Exists) Directory.CreateDirectory(marker);
         }
-    }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { AppLogger.Error("Startup.LegacyPreviewCache", error); }
+    });
 
     public FileInfo GetPreviewCacheFile(string threadId, string slot, string name)
     {
@@ -828,6 +852,12 @@ public sealed class SettingsStore : IEncryptionSecretStore
                 serial_message_id TEXT NOT NULL DEFAULT '',
                 serial_sha256 TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_folder_serials (
+                folder_id TEXT PRIMARY KEY COLLATE NOCASE,
+                revision TEXT NOT NULL,
+                base_sha256 TEXT NOT NULL
             );
             """;
         cmd.ExecuteNonQuery();
@@ -1007,7 +1037,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
         }
     }
 
-    public void CacheFolderEntries(string folderId, IEnumerable<AppEntry> entries)
+    public void CacheFolderEntries(string folderId, IEnumerable<AppEntry> entries, bool serialChanged = false)
     {
         var normalizedFolderId = string.IsNullOrWhiteSpace(folderId) ? "root" : folderId;
         var list = entries.ToList();
@@ -1015,20 +1045,145 @@ public sealed class SettingsStore : IEncryptionSecretStore
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
-            using (var delete = connection.CreateCommand())
-            {
-                delete.CommandText = "DELETE FROM app_entries WHERE COALESCE(NULLIF(parent_folder_id, ''), 'root') = $folderId";
-                delete.Parameters.AddWithValue("$folderId", normalizedFolderId);
-                delete.ExecuteNonQuery();
-            }
-
-            foreach (var entry in list)
-            {
-                entry.Normalize();
-                InsertCachedEntry(connection, entry);
-            }
-
+            ReplaceCachedFolderEntries(connection, normalizedFolderId, list);
+            if (serialChanged) MarkFolderSerialPending(connection, normalizedFolderId);
             tx.Commit();
+        }
+    }
+
+    internal bool CacheFolderEntriesFromIndex(string folderId, IEnumerable<AppEntry> entries, FolderIndexMapping? source = null)
+    {
+        lock (_lock)
+        {
+            if (HasPendingFolderSerial(folderId)) return false;
+            if (source != null)
+            {
+                using var connection = Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT 1 FROM folder_index_map WHERE folder_id = $folder AND thread_id = $thread
+                      AND names_message_id = $mapping AND serial_message_id = $serial AND serial_sha256 = $hash
+                    """;
+                command.Parameters.AddWithValue("$folder", folderId);
+                command.Parameters.AddWithValue("$thread", source.ThreadId);
+                command.Parameters.AddWithValue("$mapping", source.NamesMessageId);
+                command.Parameters.AddWithValue("$serial", source.SerialMessageId);
+                command.Parameters.AddWithValue("$hash", source.SerialSha256);
+                if (command.ExecuteScalar() == null) return false;
+            }
+            CacheFolderEntries(folderId, entries);
+            return true;
+        }
+    }
+
+    private static void ReplaceCachedFolderEntries(SqliteConnection connection, string folderId, IEnumerable<AppEntry> entries)
+    {
+        using var delete = connection.CreateCommand();
+        delete.CommandText = "DELETE FROM app_entries WHERE COALESCE(NULLIF(parent_folder_id, ''), 'root') = $folderId";
+        delete.Parameters.AddWithValue("$folderId", folderId);
+        delete.ExecuteNonQuery();
+        foreach (var entry in entries)
+        {
+            entry.Normalize();
+            InsertCachedEntry(connection, entry);
+        }
+    }
+
+    internal sealed record PendingFolderSerial(string Revision, string BaseSha256, List<AppEntry> Entries);
+
+    internal string[] PendingFolderSerialIds()
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT folder_id FROM pending_folder_serials ORDER BY rowid";
+            using var reader = command.ExecuteReader();
+            var folders = new List<string>();
+            while (reader.Read()) folders.Add(reader.GetString(0));
+            return folders.ToArray();
+        }
+    }
+
+    internal bool HasPendingFolderSerial(string folderId)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT 1 FROM pending_folder_serials WHERE folder_id = $folder";
+            command.Parameters.AddWithValue("$folder", folderId);
+            return command.ExecuteScalar() != null;
+        }
+    }
+
+    internal PendingFolderSerial? ReadPendingFolderSerial(string folderId)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT revision, base_sha256 FROM pending_folder_serials WHERE folder_id = $folder";
+            command.Parameters.AddWithValue("$folder", folderId);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()) return null;
+            var revision = reader.GetString(0);
+            var hash = reader.GetString(1);
+            reader.Close();
+            return new PendingFolderSerial(revision, hash, LoadCachedEntriesForFolder(folderId));
+        }
+    }
+
+    internal void MarkFolderSerialPending(string folderId)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            MarkFolderSerialPending(connection, folderId);
+        }
+    }
+
+    private static void MarkFolderSerialPending(SqliteConnection connection, string folderId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO pending_folder_serials (folder_id, revision, base_sha256)
+            VALUES ($folder, lower(hex(randomblob(16))),
+                    COALESCE((SELECT serial_sha256 FROM folder_index_map WHERE folder_id = $folder), ''))
+            ON CONFLICT(folder_id) DO UPDATE SET revision = excluded.revision
+            """;
+        command.Parameters.AddWithValue("$folder", string.IsNullOrWhiteSpace(folderId) ? "root" : folderId);
+        command.ExecuteNonQuery();
+    }
+
+    internal bool ReconcilePendingFolderSerial(string folderId, string revision, string baseSha256, List<AppEntry> entries)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var transaction = connection.BeginTransaction();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE pending_folder_serials SET base_sha256 = $hash WHERE folder_id = $folder AND revision = $rev";
+            command.Parameters.AddWithValue("$hash", baseSha256);
+            command.Parameters.AddWithValue("$folder", folderId);
+            command.Parameters.AddWithValue("$rev", revision);
+            if (command.ExecuteNonQuery() != 1) return false;
+            ReplaceCachedFolderEntries(connection, folderId, entries);
+            transaction.Commit();
+            return true;
+        }
+    }
+
+    internal void FinishFolderSerial(string folderId, string revision)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "DELETE FROM pending_folder_serials WHERE folder_id = $folder AND revision = $rev";
+            command.Parameters.AddWithValue("$folder", folderId);
+            command.Parameters.AddWithValue("$rev", revision);
+            command.ExecuteNonQuery();
         }
     }
 
@@ -1049,13 +1204,35 @@ public sealed class SettingsStore : IEncryptionSecretStore
         }
     }
 
+    internal void DeleteCachedFolderFile(string folderId, string metadataMessageId)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var tx = connection.BeginTransaction();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                DELETE FROM app_entries WHERE names_message_id = $messageId AND type = 'file'
+                    AND COALESCE(NULLIF(parent_folder_id, ''), 'root') = $folderId
+                """;
+            command.Parameters.AddWithValue("$messageId", metadataMessageId);
+            command.Parameters.AddWithValue("$folderId", folderId);
+            if (command.ExecuteNonQuery() > 0) MarkFolderSerialPending(connection, folderId);
+            tx.Commit();
+        }
+    }
+
     internal void CacheUploadedEntry(AppEntry entry)
     {
         entry.Normalize();
         lock (_lock)
         {
             using var connection = Open();
-            InsertCachedEntry(connection, entry);
+            using var tx = connection.BeginTransaction();
+            if (InsertCachedEntry(connection, entry, allowExistingMessage: true) == 0)
+                ReplaceCachedFileDetails(connection, entry, matchUpload: true);
+            MarkFolderSerialPending(connection, entry.ParentFolderId ?? "root");
+            tx.Commit();
         }
     }
 
@@ -1065,19 +1242,35 @@ public sealed class SettingsStore : IEncryptionSecretStore
         lock (_lock)
         {
             using var connection = Open();
-            using var transaction = connection.BeginTransaction();
-            using (var delete = connection.CreateCommand())
-            {
-                delete.CommandText = "DELETE FROM app_entries WHERE names_message_id = $messageId";
-                delete.Parameters.AddWithValue("$messageId", entry.MetadataMessageId);
-                delete.ExecuteNonQuery();
-            }
-            InsertCachedEntry(connection, entry);
-            transaction.Commit();
+            using var tx = connection.BeginTransaction();
+            ReplaceCachedFileDetails(connection, entry);
+            tx.Commit();
         }
     }
 
-    private static void InsertCachedEntry(SqliteConnection connection, AppEntry entry)
+    private static void ReplaceCachedFileDetails(SqliteConnection connection, AppEntry entry, bool matchUpload = false)
+    {
+        using var delete = connection.CreateCommand();
+        delete.CommandText = "DELETE FROM app_entries WHERE names_message_id = $messageId";
+        delete.Parameters.AddWithValue("$messageId", entry.MetadataMessageId);
+        if (matchUpload)
+        {
+            delete.CommandText += " " + """
+                AND type = 'file' AND file_id = $fileId AND thread_id = $threadId
+                AND COALESCE(NULLIF(parent_folder_id, ''), 'root') = $parent COLLATE NOCASE
+                AND (COALESCE(version_id, '') = '' OR version_id = $versionId)
+                """;
+            delete.Parameters.AddWithValue("$fileId", entry.FileId);
+            delete.Parameters.AddWithValue("$threadId", entry.ThreadId);
+            delete.Parameters.AddWithValue("$parent", string.IsNullOrEmpty(entry.ParentFolderId) ? "root" : entry.ParentFolderId);
+            delete.Parameters.AddWithValue("$versionId", entry.VersionId);
+        }
+        if (delete.ExecuteNonQuery() != 1 && matchUpload)
+            throw new InvalidDataException("A confirmação do upload veio com uma identidade diferente da mensagem em cache.");
+        InsertCachedEntry(connection, entry);
+    }
+
+    private static int InsertCachedEntry(SqliteConnection connection, AppEntry entry, bool allowExistingMessage = false)
     {
         using var insert = connection.CreateCommand();
         insert.CommandText = """
@@ -1093,6 +1286,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
              $encryptionVersion, $encryptionMode, $encryptionSalt, $favorite, $deviceType, $syncJson, $syncDeviceJson,
              $chunkRefs, $videoChunkRefs, $modifiedAt, $versionId, $versionUploadedAt, $versions, $storage, $thumbnailRef, $checksums)
             """;
+        if (allowExistingMessage) insert.CommandText += " ON CONFLICT(names_message_id) DO NOTHING";
         insert.Parameters.AddWithValue("$name", entry.Name);
         insert.Parameters.AddWithValue("$threadId", entry.ThreadId);
         insert.Parameters.AddWithValue("$uploadedAt", entry.UploadedAt);
@@ -1130,7 +1324,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
         insert.Parameters.AddWithValue("$storage", entry.Storage == null ? DBNull.Value : (object)System.Text.Json.JsonSerializer.Serialize(entry.Storage, JsonOptions.Web));
         insert.Parameters.AddWithValue("$thumbnailRef", entry.ThumbnailRef == null ? DBNull.Value : (object)System.Text.Json.JsonSerializer.Serialize(entry.ThumbnailRef, JsonOptions.Web));
         insert.Parameters.AddWithValue("$checksums", entry.Checksums == null ? DBNull.Value : (object)System.Text.Json.JsonSerializer.Serialize(entry.Checksums, JsonOptions.Web));
-        insert.ExecuteNonQuery();
+        return insert.ExecuteNonQuery();
     }
 
     public IReadOnlyDictionary<string, FolderIndexMapping> LoadFolderIndexMappings()
@@ -1222,7 +1416,10 @@ public sealed class SettingsStore : IEncryptionSecretStore
         {
             using var connection = Open();
             using var command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM folder_index_map WHERE folder_id = $folderId";
+            command.CommandText = """
+                DELETE FROM folder_index_map WHERE folder_id = $folderId;
+                DELETE FROM pending_folder_serials WHERE folder_id = $folderId;
+                """;
             command.Parameters.AddWithValue("$folderId", folderId);
             command.ExecuteNonQuery();
         }
@@ -1296,29 +1493,9 @@ public sealed class SettingsStore : IEncryptionSecretStore
 
         return Directory.CreateDirectory(DefaultDataDirectoryPath());
     }
-    private static string DefaultDataDirectoryPath()
-    {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        if (!string.IsNullOrWhiteSpace(appData))
-        {
-            return Path.Combine(appData, DataFolderName);
-        }
+    private static string DefaultDataDirectoryPath() => Path.Combine(DesktopPaths.DataParent(), DataFolderName);
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, ".config", DataFolderName);
-    }
-
-    private static string DataPointerPath()
-    {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        if (!string.IsNullOrWhiteSpace(appData))
-        {
-            return Path.Combine(appData, DataPointerFileName);
-        }
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, ".config", DataPointerFileName);
-    }
+    private static string DataPointerPath() => Path.Combine(DesktopPaths.DataParent(), DataPointerFileName);
 
     private static string ReadDataDirectoryPointer()
     {
@@ -1631,7 +1808,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
         return string.Equals(
             Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-            StringComparison.OrdinalIgnoreCase);
+            DesktopPaths.Comparison);
     }
 
     private static string EnsureTrailingSeparator(string path)

@@ -19,6 +19,7 @@ public sealed partial class DiscordApiClient : IDisposable
     private readonly AuthenticationHeaderValue _authorization;
     private readonly string _storageAccountKey;
     private readonly DiscordRequestLimiter _rateLimiter;
+    private readonly TimeSpan _responseTimeout;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _routeLocks = new(StringComparer.Ordinal);
 
     public DiscordApiClient(string botToken)
@@ -30,10 +31,11 @@ public sealed partial class DiscordApiClient : IDisposable
     {
     }
 
-    internal DiscordApiClient(string botToken, HttpClient http, HttpClient attachments)
+    internal DiscordApiClient(string botToken, HttpClient http, HttpClient attachments, TimeSpan? responseTimeout = null)
     {
         _http = http;
         _attachments = attachments;
+        _responseTimeout = responseTimeout ?? TimeSpan.FromSeconds(30);
         _storageAccountKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(botToken)));
         _rateLimiter = DiscordRequestLimiter.ForToken(botToken);
         _http.Timeout = Timeout.InfiniteTimeSpan;
@@ -340,7 +342,8 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
             var request = new HttpRequestMessage(HttpMethod.Post, $"channels/{channelId}/messages");
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
             return request;
-        }, cancellationToken, onRateLimitWait, serializeRoute: serializeRoute, replayUnknownResult: replayUnknownResult);
+        }, cancellationToken, onRateLimitWait, serializeRoute: serializeRoute, replayUnknownResult: replayUnknownResult,
+            replayResponseLoss: nonce != null);
         return await ReadJsonAsync<DiscordMessageDto>(response, cancellationToken);
     }
 
@@ -769,7 +772,8 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         Action<bool>? onTransferActivity = null,
         bool waitForTransientNetwork = false,
         AdaptiveUploadGate? uploadBodyGate = null,
-        SemaphoreSlim? uploadBodySharedGate = null)
+        SemaphoreSlim? uploadBodySharedGate = null,
+        string? nonce = null)
     {
         ArgumentNullException.ThrowIfNull(files);
         ValidateAttachmentCount(files.Count);
@@ -783,14 +787,15 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
             files.Select((file, index) => (file.FileName, (Func<UploadBodySlot?, HttpContent>)(slot =>
                 BuildUploadPartContent(file, index == files.Count - 1 && slot != null ? slot.Complete : null)))).ToArray(), cancellationToken,
             onRateLimitWait, serializeRoute, onTransferActivity, waitForTransientNetwork,
-            uploadBodyGate == null && uploadBodySharedGate == null ? null : () => new UploadBodySlot(uploadBodyGate, uploadBodySharedGate, files.Sum(file => file.Length)));
+            uploadBodyGate == null && uploadBodySharedGate == null ? null : () => new UploadBodySlot(uploadBodyGate, uploadBodySharedGate, files.Sum(file => file.Length)),
+            nonce);
     }
 
     private async Task<DiscordMessageDto> SendFilesMessageAsync(
         string channelId, string content, IReadOnlyList<(string FileName, Func<UploadBodySlot?, HttpContent> CreateContent)> files,
         CancellationToken cancellationToken, Func<TimeSpan, Task>? onRateLimitWait,
         bool serializeRoute, Action<bool>? onTransferActivity, bool waitForTransientNetwork,
-        Func<UploadBodySlot>? bodySlotFactory = null)
+        Func<UploadBodySlot>? bodySlotFactory = null, string? nonce = null)
     {
         ValidateAttachmentCount(files.Count);
         using var response = await SendAsync(() =>
@@ -799,9 +804,10 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
             var slot = bodySlotFactory?.Invoke();
             if (slot != null) request.Options.Set(UploadBodySlot.RequestKey, slot);
             request.Content = BuildMessageFilesContent(content, files.Select(file =>
-                (file.FileName, (Func<HttpContent>)(() => file.CreateContent(slot)))).ToArray());
+                (file.FileName, (Func<HttpContent>)(() => file.CreateContent(slot)))).ToArray(), nonce);
             return request;
-        }, cancellationToken, onRateLimitWait, serializeRoute, onTransferActivity, waitForTransientNetwork);
+        }, cancellationToken, onRateLimitWait, serializeRoute, onTransferActivity, waitForTransientNetwork,
+            replayResponseLoss: nonce != null);
         return await ReadJsonAsync<DiscordMessageDto>(response, cancellationToken);
     }
 
@@ -947,16 +953,22 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         => BuildMessageFilesContent(content, [(fileName, () => BuildFileContent(openRead))]);
 
     private static MultipartFormDataContent BuildMessageFilesContent(
-        string content, IReadOnlyList<(string FileName, Func<HttpContent> CreateContent)> files)
+        string content, IReadOnlyList<(string FileName, Func<HttpContent> CreateContent)> files, string? nonce = null)
     {
         ValidateAttachmentCount(files.Count);
         DiscordLimits.ValidateMessage(content);
-        var payload = JsonSerializer.Serialize(new
+        var fields = new Dictionary<string, object>
         {
-            content,
-            attachments = files.Select((file, index) => new
+            ["content"] = content,
+            ["attachments"] = files.Select((file, index) => new
                 { id = index.ToString(CultureInfo.InvariantCulture), filename = file.FileName }).ToArray()
-        }, JsonOptions.Web);
+        };
+        if (nonce != null)
+        {
+            fields["nonce"] = nonce;
+            fields["enforce_nonce"] = true;
+        }
+        var payload = JsonSerializer.Serialize(fields, JsonOptions.Web);
 
         var multipart = new MultipartFormDataContent();
         try
@@ -1011,9 +1023,11 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         bool serializeRoute = true,
         Action<bool>? onTransferActivity = null,
         bool waitForTransientNetwork = false,
-        bool replayUnknownResult = true)
+        bool replayUnknownResult = true,
+        bool replayResponseLoss = false)
     {
         var shouldWaitForTransientNetwork = waitForTransientNetwork || onRateLimitWait != null || NetworkRetryPolicy.WaitingForTransferConnection;
+        var replayingAcknowledgement = false;
         for (var attempt = 0; attempt < 12 || shouldWaitForTransientNetwork; attempt++)
         {
             using var request = await Task.Run(requestFactory, cancellationToken).ConfigureAwait(false);
@@ -1049,13 +1063,13 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                     diagnosticRequest?.HttpStatus((int)response.StatusCode);
                     reservation.Observe(response);
                 }
-                catch (HttpRequestException) when (replayUnknownResult && (shouldWaitForTransientNetwork || attempt < 11))
+                catch (HttpRequestException) when (!replayingAcknowledgement && replayUnknownResult && (shouldWaitForTransientNetwork || attempt < 11))
                 {
                     bodySlot?.Dispose();
                     await WaitTransientRetryAsync(attempt, onRateLimitWait, cancellationToken);
                     continue;
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && replayUnknownResult &&
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !replayingAcknowledgement && replayUnknownResult &&
                                                          (shouldWaitForTransientNetwork || attempt < 11))
                 {
                     bodySlot?.Dispose();
@@ -1066,6 +1080,10 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                 {
                     throw new DiscordApiException(HttpStatusCode.ServiceUnavailable, "Falha de rede ao falar com o Discord: " + ex.Message, ex);
                 }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && replayingAcknowledgement)
+                {
+                    throw new DiscordApiException(HttpStatusCode.ServiceUnavailable, "O Discord ainda não confirmou o envio.", ex);
+                }
                 finally
                 {
                     bodySlot?.Dispose();
@@ -1075,29 +1093,61 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                     }
                 }
 
-                if ((int)response.StatusCode != 429)
+                // ResponseHeadersRead ends when headers arrive. Consume the small REST reply here so
+                // a stalled acknowledgment cannot retain a publication gate without a deadline.
+                Exception? responseError = null;
+                try
                 {
-                    if (response.IsSuccessStatusCode)
-                    {
-                        return response;
-                    }
-
-                    var statusCode = response.StatusCode;
-                    var body = await response.Content.ReadAsStringAsync(cancellationToken);
+                    using var responseDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    responseDeadline.CancelAfter(_responseTimeout);
+                    await response.Content.LoadIntoBufferAsync(DiscordLimits.AttachmentBytes, responseDeadline.Token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (!cancellationToken.IsCancellationRequested && NetworkRetryPolicy.IsTransient(error))
+                {
+                    responseError = error;
+                }
+                catch
+                {
                     response.Dispose();
-                    if (replayUnknownResult && IsTransientStatus(statusCode) && (shouldWaitForTransientNetwork || attempt < 11))
+                    throw;
+                }
+
+                if (response.IsSuccessStatusCode)
+                {
+                    if (responseError == null) return response;
+                    response.Dispose();
+                    var readOnly = request.Method == HttpMethod.Get || request.Method == HttpMethod.Head;
+                    if (replayUnknownResult && (readOnly || replayResponseLoss && !replayingAcknowledgement) &&
+                        (shouldWaitForTransientNetwork || attempt < 11))
+                    {
+                        replayingAcknowledgement = !readOnly;
+                        await WaitTransientRetryAsync(attempt, onRateLimitWait, cancellationToken);
+                        continue;
+                    }
+                    throw new DiscordApiException(HttpStatusCode.ServiceUnavailable, "O Discord ainda não confirmou o envio.", responseError);
+                }
+
+                using (response)
+                {
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    {
+                        var (retry, global) = await ResolveRetryAfterAsync(response, cancellationToken, readBody: responseError == null);
+                        _rateLimiter.Block(reservation, retry, global);
+                        if (replayingAcknowledgement)
+                            throw new DiscordApiException(HttpStatusCode.ServiceUnavailable, "O Discord ainda não confirmou o envio.");
+                        await WaitWithProgressAsync(retry, onRateLimitWait, cancellationToken);
+                        continue;
+                    }
+                    if (replayingAcknowledgement)
+                        throw new DiscordApiException(HttpStatusCode.ServiceUnavailable, "O Discord ainda não confirmou o envio.", responseError);
+                    if (replayUnknownResult && IsTransientStatus(response.StatusCode) && (shouldWaitForTransientNetwork || attempt < 11))
                     {
                         await WaitTransientRetryAsync(attempt, onRateLimitWait, cancellationToken);
                         continue;
                     }
-
-                    throw new DiscordApiException(statusCode, body);
+                    var body = responseError == null ? await response.Content.ReadAsStringAsync(cancellationToken) : "";
+                    throw new DiscordApiException(response.StatusCode, body, responseError);
                 }
-
-                var (retry, global) = await ResolveRetryAfterAsync(response, cancellationToken);
-                _rateLimiter.Block(reservation, retry, global);
-                response.Dispose();
-                await WaitWithProgressAsync(retry, onRateLimitWait, cancellationToken);
             }
             finally
             {
@@ -1165,23 +1215,27 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         return value ?? throw new DiscordApiException(response.StatusCode, "Resposta vazia do Discord.");
     }
 
-    private static async Task<(TimeSpan Delay, bool Global)> ResolveRetryAfterAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static async Task<(TimeSpan Delay, bool Global)> ResolveRetryAfterAsync(
+        HttpResponseMessage response, CancellationToken cancellationToken, bool readBody)
     {
         var seconds = TryReadHeaderDouble(response, "Retry-After", out var headerSeconds) ? headerSeconds : 0;
         var global = response.Headers.Contains("X-RateLimit-Global") ||
             (response.Headers.TryGetValues("X-RateLimit-Scope", out var scopes) && scopes.Contains("global"));
-        try
+        if (readBody)
         {
-            var text = await response.Content.ReadAsStringAsync(cancellationToken);
-            using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.TryGetProperty("retry_after", out var retry) && retry.TryGetDouble(out var bodySeconds))
-                seconds = Math.Max(seconds, bodySeconds);
-            if (doc.RootElement.TryGetProperty("global", out var flag) && flag.ValueKind == JsonValueKind.True)
-                global = true;
-        }
-        catch (JsonException)
-        {
-            // Some proxies return non-JSON 429 responses; retain the HTTP headers.
+            try
+            {
+                var text = await response.Content.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(text);
+                if (doc.RootElement.TryGetProperty("retry_after", out var retry) && retry.TryGetDouble(out var bodySeconds))
+                    seconds = Math.Max(seconds, bodySeconds);
+                if (doc.RootElement.TryGetProperty("global", out var flag) && flag.ValueKind == JsonValueKind.True)
+                    global = true;
+            }
+            catch (JsonException)
+            {
+                // Some proxies return non-JSON 429 responses; retain the HTTP headers.
+            }
         }
         return (double.IsFinite(seconds) && seconds > 0 ? TimeSpan.FromSeconds(seconds)
             : TimeSpan.FromMilliseconds(DiscordLimits.RateLimitFallbackMilliseconds), global);
