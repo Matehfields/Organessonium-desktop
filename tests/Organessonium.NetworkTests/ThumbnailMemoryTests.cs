@@ -78,7 +78,15 @@ internal static partial class Program
                 """).WaitAsync(TimeSpan.FromSeconds(15));
             for (var attempt = 0; attempt < 80 && await view.ExecuteScriptAsync("document.querySelectorAll('[data-thumb] img').length>0").WaitAsync(TimeSpan.FromSeconds(5)) != "true"; attempt++)
                 await Task.Delay(100);
-            async Task Check(string script, string message) => RequireSync(await view.ExecuteScriptAsync(script) == "true", message);
+            async Task Check(string script, string message, int attempts = 1)
+            {
+                for (var attempt = 1; attempt < attempts; attempt++)
+                {
+                    if (await view.ExecuteScriptAsync(script) == "true") return;
+                    await Task.Delay(100);
+                }
+                RequireSync(await view.ExecuteScriptAsync(script) == "true", message);
+            }
             await Check("document.querySelectorAll('.cards-grid .file-card').length===100", "a pasta não começou com apenas cem cards");
             await Check("document.querySelectorAll('[data-thumb] img').length>0", "as miniaturas iniciais não apareceram");
             const string prefetchedRow = "(()=>{const main=document.getElementById('main-area').getBoundingClientRect();const cards=[...document.querySelectorAll('.cards-grid .file-card')];const next=cards.find(card=>card.getBoundingClientRect().top>=main.bottom);if(!next)return false;const y=next.getBoundingClientRect().top;return cards.filter(card=>Math.abs(card.getBoundingClientRect().top-y)<2).every(card=>{const image=card.querySelector('[data-thumb] img');return image?.complete&&image.naturalWidth>0})})()";
@@ -96,7 +104,7 @@ internal static partial class Program
             await Check("window.__firstCard.querySelector('img')===window.__firstImage", "a atualização do metadata substituiu a miniatura já exibida");
             await Task.Delay(150);
             await view.ExecuteScriptAsync("window.__firstCard=document.querySelector('.cards-grid .file-card')");
-            await view.ExecuteScriptAsync("window.__firstImageSource=window.__firstImage.getAttribute('src');window.__firstCard.click()");
+            await view.ExecuteScriptAsync("window.__firstCard.click()");
             for (var shown = 100; shown < fileCount; shown += 100)
             {
                 await view.ExecuteScriptAsync("document.getElementById('main-area').scrollTop=document.getElementById('main-area').scrollHeight");
@@ -108,18 +116,19 @@ internal static partial class Program
             {
                 await view.ExecuteScriptAsync("document.getElementById('main-area').scrollTop=(document.getElementById('main-area').scrollHeight-innerHeight)*" + step + "/24");
                 await Task.Delay(160);
-                await Check("window.__firstImage.isConnected&&window.__firstImage.getAttribute('src')===window.__firstImageSource&&Object.keys(window._thumbs||{}).length<=128",
-                    "a rolagem descarregou a primeira miniatura ou perdeu o limite do cache de URLs");
+                await Check("Object.keys(window._thumbs||{}).length<=128&&document.querySelectorAll('[data-thumb] img').length<=128",
+                    "a rolagem acumulou imagens montadas ou URLs além do limite");
             }
+            await Check("window.__firstCard.isConnected&&!window.__firstCard.querySelector('[data-thumb] img')&&!window.__firstImage.isConnected&&!window.__firstImage.hasAttribute('src')",
+                "sair da área de pré-carregamento não liberou a miniatura do primeiro card", attempts: 50);
             await Check("window.__delivered.size>300&&window.__firstCard.isConnected&&allApps.length===window.__fileCount&&document.querySelectorAll('.cards-grid .file-card').length===window.__fileCount",
                 "o teste não percorreu a biblioteca ou removeu cards ao sair da tela");
             RequireSync(!processFailure.Task.IsCompleted && !deliveryFailure.Task.IsCompleted, "o runtime ou a entrega binária falhou durante a rolagem");
-            await Check("(()=>{const img=document.querySelector('[data-thumb] img');const style=getComputedStyle(img);return img.naturalWidth===200&&img.naturalHeight===400&&style.objectFit==='cover'&&style.objectPosition==='50% 50%'&&Object.values(window._thumbs).every(url=>url.startsWith('https://media.organessonium.local/thumbnail/'))})()",
-                "o card não recebeu uma miniatura proporcional com exibição central");
+            await Check("(()=>{const img=document.querySelector('[data-thumb] img');if(!img)return false;const style=getComputedStyle(img);return img.naturalWidth===200&&img.naturalHeight===400&&style.objectFit==='cover'&&style.objectPosition==='50% 50%'&&Object.values(window._thumbs).every(url=>url.startsWith('https://media.organessonium.local/thumbnail/'))})()",
+                "o card não recebeu uma miniatura proporcional com exibição central", attempts: 50);
             await view.ExecuteScriptAsync("document.getElementById('main-area').scrollTop=0");
-            await Task.Delay(300);
-            await Check("document.querySelector('.cards-grid .file-card')?.dataset.key===itemKey(window.__entries[0])&&document.querySelector('.cards-grid .file-card')?.classList.contains('selected')&&document.querySelector('.cards-grid .file-card img')===window.__firstImage",
-                "voltar ao começo perdeu o primeiro arquivo, sua miniatura ou a seleção");
+            await Check("(()=>{const card=document.querySelector('.cards-grid .file-card');const img=card?.querySelector('[data-thumb] img');return card===window.__firstCard&&card.classList.contains('selected')&&img?.complete&&img.naturalWidth===200&&img.naturalHeight===400})()",
+                "voltar ao começo perdeu o primeiro arquivo, sua miniatura ou a seleção", attempts: 50);
             await view.ExecuteScriptAsync("document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'a',ctrlKey:true,bubbles:true}))");
             await Check("getSelectedApps().length===window.__fileCount&&!document.getElementById('selection-bar').classList.contains('hidden')",
                 "selecionar todos deixou arquivos de fora por não terem cards montados");
