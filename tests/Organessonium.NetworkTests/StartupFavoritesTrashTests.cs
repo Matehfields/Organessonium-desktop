@@ -71,7 +71,8 @@ internal static partial class Program
             {
                 using var json = JsonDocument.Parse(args.WebMessageAsJson);
                 var method = json.RootElement.GetProperty("method").GetString();
-                if (method is "loadApps" or "setCurrentPath" or "emptyTrash") await controller.HandleJsonMessageAsync(args.WebMessageAsJson);
+                if (method is "loadApps" or "setCurrentPath" or "refreshServerIndex" or "emptyTrash")
+                    await controller.HandleJsonMessageAsync(args.WebMessageAsJson);
             };
             var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             view.NavigationCompleted += (_, _) => loaded.TrySetResult();
@@ -92,12 +93,17 @@ internal static partial class Program
             await Wait("document.getElementById('empty-state').classList.contains('folder-loading')", "a primeira abertura mostrou pasta vazia em vez do loading");
             RequireSync(!presenceCancelled.Task.IsCompleted, "a presença não permaneceu independente da interface");
             gate.Release.TrySetResult();
-            await Wait("document.querySelectorAll('#files-grid .file-card').length===3&&document.getElementById('server-item-count').textContent==='6'", "a biblioteca/totais não apareceram com a presença ainda pendente");
-            await Wait("libraryTotalBytes===8492&&libraryFileCount===3&&libraryFolderCount===3", "os totais reais enviados pelo C# não chegaram à interface");
+            await Wait("document.querySelectorAll('#files-grid .file-card').length===3&&document.getElementById('server-read-status').classList.contains('hidden')",
+                "a biblioteca não apareceu com a presença ainda pendente");
             RequireSync(!presenceCancelled.Task.IsCompleted, "a biblioteca esperou a presença terminar");
-            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") > 0 &&
+            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") == 0 &&
                 gate.IndexReads.GetValueOrDefault("archive-thread") == 0 && gate.IndexReads.GetValueOrDefault("other-thread") == 0,
-                "os totais não recuperaram somente o índice sem serial");
+                "a abertura fria varreu subpastas para calcular totais");
+            phase = "explicit index rebuild";
+            await view.ExecuteScriptAsync("refreshServerIndex(true)");
+            await Wait("libraryTotalBytes===8492&&libraryFileCount===3&&libraryFolderCount===3&&document.getElementById('server-read-status').classList.contains('hidden')",
+                "a reconstrução explícita não publicou os totais reais na interface");
+            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") > 0, "a reconstrução não recuperou o índice sem serial");
 
             // Reproduce a mapped Favorites serial that used to reinsert its own stale folder.
             var folder = (await registry.LoadCachedFolderAsync("root", "/")).Single(entry => entry.FolderId == "photos");

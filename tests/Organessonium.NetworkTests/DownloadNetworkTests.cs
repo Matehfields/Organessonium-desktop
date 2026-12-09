@@ -67,12 +67,12 @@ internal static partial class Program
                     "o download sem cache falhou antes de concluir na interface");
                 await Task.Delay(50, timeout.Token);
             }
-            RequireSync(handler.HistoryReads == 0 && handler.ReferenceWrites >= 2 &&
+            RequireSync(handler.HistoryReads == 0 && handler.JournalWrites == 0 &&
                 (await File.ReadAllBytesAsync(Path.Combine(destination.FullName, entry.Name))).SequenceEqual(bytes) &&
                 !Directory.Exists(Path.Combine(store.DataDirectory.FullName, "StorageJournalCache")),
-                "o download dependeu do histórico, perdeu a referência de leitura ou alterou os bytes");
+                "o download leu o histórico, escreveu no journal ou alterou os bytes");
             RequireSync(!window.IsVisible && !IsWindowVisible(host), "o teste exibiu uma janela");
-            Console.WriteLine("COLD_DOWNLOAD historyReads=0 readRegistration=True bytesVerified=True uiDone=True");
+            Console.WriteLine("COLD_DOWNLOAD historyReads=0 journalWrites=0 bytesVerified=True uiDone=True");
             return TestOutcome.Pass();
         }
         finally
@@ -90,7 +90,7 @@ internal static partial class Program
     private sealed class RejectDownloadHistoryHandler(HttpMessageHandler inner, string names, string journal) : HttpMessageHandler
     {
         private readonly HttpMessageInvoker _next = new(inner, false);
-        internal int HistoryReads, ReferenceWrites;
+        internal int HistoryReads, JournalWrites;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -100,8 +100,11 @@ internal static partial class Program
                 Interlocked.Increment(ref HistoryReads);
                 throw new InvalidOperationException("O histórico está indisponível neste teste de download.");
             }
-            if (request.Method == HttpMethod.Post && path.EndsWith("/channels/" + journal + "/messages", StringComparison.Ordinal))
-                Interlocked.Increment(ref ReferenceWrites);
+            if (request.Method != HttpMethod.Get && path.Contains("/channels/" + journal + "/messages", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref JournalWrites);
+                throw new InvalidOperationException("O download não deve escrever no journal.");
+            }
             return _next.SendAsync(request, token);
         }
         protected override void Dispose(bool disposing) { if (disposing) _next.Dispose(); base.Dispose(disposing); }

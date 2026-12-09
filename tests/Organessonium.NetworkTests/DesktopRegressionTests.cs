@@ -244,13 +244,13 @@ internal static partial class Program
             var errorVisible = false;
             for (var attempt = 0; attempt < 100 && !errorVisible; attempt++)
             {
-                errorVisible = await view.ExecuteScriptAsync("!!document.querySelector('.op-item[data-op-type=download][data-op-status=error]')") == "true";
+                errorVisible = await view.ExecuteScriptAsync("!!document.querySelector('.op-item[data-op-type=download][data-op-status=error][data-failed-transfer-id]')") == "true";
                 if (!errorVisible) await Task.Delay(50);
             }
-            RequireSync(errorVisible && (await h.Transfers.RecoverableAsync()).Any(saved =>
-                saved.FileId == unavailable.FileId && saved.Status == TransferStatuses.Paused) &&
-                h.Transfers.Repository.FailedDirectory.GetFiles().Length == 0,
-                "a falha do download não apareceu no painel ou descartou sua retomada");
+            var storedFailure = (await h.Transfers.Repository.LoadFailedAsync()).SingleOrDefault(saved => saved.FileId == unavailable.FileId);
+            RequireSync(errorVisible && storedFailure != null && !string.IsNullOrWhiteSpace(storedFailure.LastError) &&
+                (await h.Transfers.RecoverableAsync()).All(saved => saved.FileId != unavailable.FileId),
+                "a falha não ficou disponível no painel ou voltou à fila de retomada automática");
             RequireSync(!IsWindowVisible(host), "o teste exibiu uma janela");
             return TestOutcome.Pass();
         }
