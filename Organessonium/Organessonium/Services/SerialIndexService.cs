@@ -43,9 +43,9 @@ public sealed class SerialIndexService
         _transport = new SerialMetadataTransport(_metadataCodec);
     }
 
-    public Task<FolderSerial?> LoadCachedFolderAsync(string folderId, CancellationToken cancellationToken = default)
+    public Task<FolderSerial?> LoadCachedFolderAsync(string folderId, CancellationToken cancellationToken = default, bool retainInMemory = true)
     {
-        return ReadCachedFolderAsync(folderId, cancellationToken);
+        return ReadCachedFolderAsync(folderId, cancellationToken, retainInMemory);
     }
 
     public async Task<string?> CachedSerialSha256Async(string serialId, CancellationToken cancellationToken = default)
@@ -58,7 +58,8 @@ public sealed class SerialIndexService
 
     public async Task<FolderSerial?> LoadFolderAsync(
         FolderIndexMapping mapping,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool retainInMemory = true)
     {
         if (!string.IsNullOrWhiteSpace(mapping.SerialSha256) &&
             (!_verifiedLocalHashes.TryGetValue(mapping.FolderId, out var verifiedHash) ||
@@ -74,7 +75,7 @@ public sealed class SerialIndexService
             return loaded;
         }
 
-        var cached = await ReadCachedFolderAsync(mapping.FolderId, cancellationToken);
+        var cached = await ReadCachedFolderAsync(mapping.FolderId, cancellationToken, retainInMemory);
         if (cached != null)
         {
             return cached;
@@ -115,7 +116,7 @@ public sealed class SerialIndexService
             }
 
             await WriteCachedAsync(mapping.FolderId, bytes, cancellationToken);
-            _loadedFolders[mapping.FolderId] = serial;
+            if (retainInMemory) _loadedFolders[mapping.FolderId] = serial;
             _verifiedRemoteSerialIds[mapping.FolderId] = mapping.SerialMessageId;
             return serial;
         }
@@ -665,7 +666,7 @@ public sealed class SerialIndexService
         return result;
     }
 
-    private async Task<FolderSerial?> ReadCachedFolderAsync(string folderId, CancellationToken cancellationToken)
+    private async Task<FolderSerial?> ReadCachedFolderAsync(string folderId, CancellationToken cancellationToken, bool retainInMemory = true)
     {
         if (_loadedFolders.TryGetValue(folderId, out var loaded))
         {
@@ -686,7 +687,7 @@ public sealed class SerialIndexService
                 return null;
             }
 
-            _loadedFolders[folderId] = serial;
+            if (retainInMemory) _loadedFolders[folderId] = serial;
             return serial;
         }
         catch (MetadataCodecException) { throw; }

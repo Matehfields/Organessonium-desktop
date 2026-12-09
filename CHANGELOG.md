@@ -10,7 +10,12 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.0] - 2026-12-09
 
-Build 15 do Organessônium Desktop.
+### Build 16
+
+- O Electron abre com o splash e usa fonte e símbolo consistentes. Os controles nativos acompanham a superfície da janela. O Linux usa o nome `organessonium` com entrada e ícone compatíveis com o dock, e o backend do pacote Windows roda como auxiliar do mesmo executável.
+- A biblioteca calcula os totais em segundo plano quando o cache está frio, sem exibir um zero provisório. O player carrega sob demanda e as miniaturas são liberadas fora da área próxima à visualização.
+
+### Build 15
 
 - Edição Electron para Windows, Linux e macOS com a mesma interface e os mesmos serviços C# da edição WebView2. Os workflows testam e geram instaladores para essas plataformas.
 - Os controles nativos da janela acompanham a cor da barra de prévia no Electron. No Windows, o backend em segundo plano usa o ícone e a identidade do aplicativo.

@@ -1980,8 +1980,8 @@ public sealed partial class AppRegistry
         }
 
         var serial = cachedOnly
-            ? await _serials.LoadCachedFolderAsync(folderId, cancellationToken)
-            : await _serials.LoadFolderAsync(await GetMappingAsync(folderId, cancellationToken), cancellationToken);
+            ? await _serials.LoadCachedFolderAsync(folderId, cancellationToken, retainInMemory: false)
+            : await _serials.LoadFolderAsync(await GetMappingAsync(folderId, cancellationToken), cancellationToken, retainInMemory: false);
         if (serial != null)
         {
             long fileCount = serial.Children.LongCount(child => !child.IsFolder);

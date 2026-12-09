@@ -4,7 +4,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { isAppPage, openAsset, isFrameBlob } = require('../protocol.cjs');
-const { filtersFromWindows, startupCommand } = require('../native.cjs');
+const { filtersFromWindows, startupCommand, registerAppImageLauncher } = require('../native.cjs');
+const { desktopName } = require('../package.json');
 
 test('the local protocol serves shared assets and blocks unrelated paths', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'organessonium-web-'));
@@ -38,5 +39,32 @@ test('native filters preserve allowed extensions and Linux launch paths keep spa
   if (process.platform !== 'win32') {
     assert.equal(startupCommand('/home/user/Organessônium 20%.AppImage'), '"/home/user/Organessônium 20%%.AppImage" --background');
     assert.throws(() => startupCommand('/home/user/new\nentry'));
+  }
+});
+
+test('the AppImage launcher publishes the window identity and icon without overwriting a custom entry', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'organessonium-launcher-'));
+  const savedData = process.env.XDG_DATA_HOME;
+  const savedSystem = process.env.XDG_DATA_DIRS;
+  process.env.XDG_DATA_HOME = root;
+  process.env.XDG_DATA_DIRS = path.join(root, 'system');
+  try {
+    const icon = path.join(root, 'icon.png');
+    const executable = path.join(root, 'Organessonium portable.AppImage');
+    await fs.writeFile(icon, 'icon');
+    await registerAppImageLauncher(desktopName, icon, executable, root);
+    const launcher = path.join(root, 'applications', desktopName);
+    const text = await fs.readFile(launcher, 'utf8');
+    assert.ok(text.includes(`StartupWMClass=${desktopName.replace(/\.desktop$/, '')}\n`));
+    assert.match(text, /Name=Organessônium\nExec="[^\n]+Organessonium portable\.AppImage" %U\n/);
+    const copied = /^Icon=(.*)$/m.exec(text)?.[1].replace(/\\\\/g, '\\');
+    assert.equal(await fs.readFile(copied, 'utf8'), 'icon');
+    await fs.writeFile(launcher, '[Desktop Entry]\nName=Meu atalho\n');
+    await registerAppImageLauncher(desktopName, icon, executable, root);
+    assert.match(await fs.readFile(launcher, 'utf8'), /Meu atalho/);
+  } finally {
+    if (savedData === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = savedData;
+    if (savedSystem === undefined) delete process.env.XDG_DATA_DIRS; else process.env.XDG_DATA_DIRS = savedSystem;
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

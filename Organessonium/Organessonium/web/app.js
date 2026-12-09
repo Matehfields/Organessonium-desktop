@@ -909,11 +909,11 @@ function refreshSidebarSummary() {
     const hasFiles = Number.isFinite(libraryFileCount);
     const hasFolders = Number.isFinite(libraryFolderCount);
     const hasBytes = Number.isFinite(libraryTotalBytes);
-    if (storageDisp) storageDisp.textContent = hasBytes ? fmtSize(libraryTotalBytes) : fmtSize(0);
+    if (storageDisp) storageDisp.textContent = hasBytes ? fmtSize(libraryTotalBytes) : '…';
     if (serverItemCount) {
         serverItemCount.textContent = hasFiles && hasFolders
             ? formatServerCount(libraryFileCount + libraryFolderCount)
-            : '0';
+            : '…';
     }
 }
 
@@ -1414,6 +1414,7 @@ function ensureThumbnailObserver() {
                 else if (!el.querySelector('img')) scheduleVisibleThumbnails();
             } else {
                 visibleThumbnailIds.delete(tid);
+                if (el.querySelector('img')) resetThumbnailElement(el);
             }
         });
         trimThumbnailCache();

@@ -11,6 +11,8 @@
         '<button type="button" class="vp-button" data-action="' + action + '" ' + old +
         ' title="' + title + '" aria-label="' + title + '">' + icon(glyph, 20) + '</button>';
 
+    let components;
+
     function bufferedRanges(video) {
         const ranges = [];
         for (let i = 0; i < video.buffered.length; i++) ranges.push([video.buffered.start(i), video.buffered.end(i)]);
@@ -35,6 +37,10 @@
     }
 
     function mount(video, details, actions) {
+        components ??= Promise.all([
+            import('./vendor/videojs/video-player.js'), import('./vendor/videojs/ui/container.js'),
+            import('./vendor/videojs/ui/play-button.js'), import('./vendor/videojs/ui/mute-button.js')
+        ]).catch(error => { components = null; console.error('Falha ao carregar os componentes de vídeo.', error); });
         const lifetime = new AbortController();
         const listen = (target, name, handler, options = {}) =>
             target?.addEventListener(name, handler, { ...options, signal: lifetime.signal });

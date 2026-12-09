@@ -685,12 +685,10 @@ public sealed partial class AppController : IAsyncDisposable
             var registry = Registry();
             await _bridge.CallAsync("_onFolderLoadState", "/", true);
             var previousStatistics = _store.LoadLibraryStatistics();
-            if (previousStatistics != null) await SendLibraryStatisticsAsync(previousStatistics);
-            else
-            {
-                var localStatistics = await registry.GetCachedLibraryStatisticsAsync();
-                if (localStatistics != null) await SendLibraryStatisticsAsync(localStatistics);
-            }
+            if (previousStatistics is null or { FileCount: 0, FolderCount: 0, TotalBytes: 0 })
+                previousStatistics = await registry.GetCachedLibraryStatisticsAsync();
+            var needsStatistics = previousStatistics is null or { FileCount: 0, FolderCount: 0, TotalBytes: 0 };
+            if (!needsStatistics) await SendLibraryStatisticsAsync(previousStatistics!);
             await ResumeLibraryMutationsAsync();
             var cached = await registry.LoadCachedFolderAsync(AppRegistry.RootFolderId, "/");
             _loadedApps = cached;
@@ -709,6 +707,7 @@ public sealed partial class AppController : IAsyncDisposable
                     var refreshed = await registry.LoadFolderSerialAsync(AppRegistry.RootFolderId, "/");
                     ReplaceLoadedFolder(AppRegistry.RootFolderId, refreshed);
                     await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
+                    if (needsStatistics) _ = RunAsync(() => PublishStartupStatisticsAsync(registry));
                     _ = RunAsync(() => registry.ResumePendingFolderSerialsAsync());
                 }
                 catch (OperationCanceledException)
@@ -1119,7 +1118,24 @@ public sealed partial class AppController : IAsyncDisposable
         if (refreshStatistics) _ = RunAsync(() => PublishLibraryFileCountAsync(registry));
     }
 
-    private async Task PublishLibraryFileCountAsync(AppRegistry registry, bool cachedOnly = false)
+    private int _startupStatisticsPending;
+
+    private async Task PublishStartupStatisticsAsync(AppRegistry registry)
+    {
+        if (Interlocked.CompareExchange(ref _startupStatisticsPending, 1, 0) != 0) return;
+        try
+        {
+            await _bridge.CallAsync("_onServerReadState", true);
+            await PublishLibraryFileCountAsync(registry, cancellationToken: _session?.Api?.PayloadLifetime ?? default);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _startupStatisticsPending, 0);
+            await _bridge.CallAsync("_onServerReadState", false);
+        }
+    }
+
+    private async Task PublishLibraryFileCountAsync(AppRegistry registry, bool cachedOnly = false, CancellationToken cancellationToken = default)
     {
         if (_loggingOut)
         {
@@ -1129,14 +1145,14 @@ public sealed partial class AppController : IAsyncDisposable
         try
         {
             var revision = Interlocked.Read(ref _localStatisticsRevision);
-            var statistics = cachedOnly ? await registry.GetCachedLibraryStatisticsAsync() :
-                await registry.GetLibraryStatisticsAsync(AppRegistry.RootFolderId);
+            var statistics = cachedOnly ? await registry.GetCachedLibraryStatisticsAsync(cancellationToken) :
+                await registry.GetLibraryStatisticsAsync(AppRegistry.RootFolderId, cancellationToken);
             Task? publication = null;
             if (statistics != null)
             {
                 lock (_localStatisticsSync)
                 {
-                    if (!_loggingOut && revision == _localStatisticsRevision)
+                    if (!_loggingOut && ReferenceEquals(registry, _registry) && revision == _localStatisticsRevision)
                     {
                         _store.SaveLibraryStatistics(statistics);
                         publication = SendLibraryStatisticsAsync(statistics);

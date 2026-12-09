@@ -25,7 +25,7 @@ O código compila em um clone limpo. O runtime do FFmpeg e as fontes corresponde
 
 ## Electron no Windows, Linux e macOS
 
-`Organessonium/Organessonium.ElectronBackend` compila os mesmos `Models`, `Services` e `Bridge/AppController*` da edição WebView2. `desktop-electron` fornece a janela, a bandeja, os diálogos de arquivos, o acesso ao chaveiro e o empacotamento. A interface carrega a pasta `Organessonium/Organessonium/web`. O Electron encaminha os comandos da página local ao processo C# por pipes. No Windows, o backend roda em segundo plano com o mesmo identificador de aplicativo da janela. Prévias e vídeo passam pela mesma fonte de mídia C#, com requisições de intervalo encaminhadas por um servidor local autenticado em porta dinâmica.
+`Organessonium/Organessonium.ElectronBackend` compila os mesmos `Models`, `Services` e `Bridge/AppController*` da edição WebView2. `desktop-electron` fornece a janela, a bandeja, os diálogos de arquivos, o acesso ao chaveiro e o empacotamento. A interface carrega a pasta `Organessonium/Organessonium/web`, com o símbolo do ícone e a fonte Selawik embarcados. A abertura mostra o splash enquanto o backend inicia e a conta configurada se conecta. O Electron encaminha os comandos da página local ao C# por pipes. O pacote Windows inicia o backend como auxiliar do executável do Electron, com o runtime .NET hospedado pelo componente nativo de `windows-backend`. Prévias e vídeo passam pela mesma fonte de mídia C#, com requisições de intervalo encaminhadas por um servidor local autenticado em porta dinâmica.
 
 Com o SDK do `global.json` e Node.js 24, execute na raiz:
 
@@ -35,7 +35,7 @@ npm --prefix desktop-electron ci
 npm --prefix desktop-electron start
 ```
 
-`npm --prefix desktop-electron run build` publica o backend autocontido e gera o instalador da plataforma em `artifacts/electron/<rid>/<versao>-build.<n>/dist`. O pipeline usa NSIS no Windows x64, AppImage e DEB no Linux x64 e DMG no macOS Intel e Apple Silicon. Os DMGs de teste têm assinatura local sem notarização. Para testar a instalação com FFmpeg no Windows, prepare os ativos de mídia verificados. No Linux e macOS, FFmpeg do sistema gera miniaturas e prévias em 480p. A prévia de arquivos `.7z` usa `7z` ou `7zz`, quando disponível. O DEB declara as dependências para esses recursos. AppImage e DMG usam as ferramentas instaladas no sistema.
+`npm --prefix desktop-electron run build` publica o backend autocontido e gera o instalador da plataforma em `artifacts/electron/<rid>/<versao>-build.<n>/dist`. A compilação do auxiliar Windows usa Python e as ferramentas de C++ do Visual Studio. O pipeline usa NSIS no Windows x64, AppImage e DEB no Linux x64 e DMG no macOS Intel e Apple Silicon. Os DMGs de teste têm assinatura local sem notarização. Para testar a instalação com FFmpeg no Windows, prepare os ativos de mídia verificados. No Linux e macOS, FFmpeg do sistema gera miniaturas e prévias em 480p. A prévia de arquivos `.7z` usa `7z` ou `7zz`, quando disponível. O DEB declara as dependências para esses recursos. AppImage e DMG usam as ferramentas instaladas no sistema. O DEB instala a entrada do menu compatível com o dock. Quando executado diretamente, o AppImage pode registrar a entrada e o ícone no perfil do usuário.
 
 ### Dados locais e sincronização
 
@@ -59,7 +59,7 @@ pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia
 
 Acrescente `-IncludeUi` para os testes que abrem janelas WebView2. Os testes de mídia exigem `runtime-package.zip` e, em alguns casos, `ffprobe.exe` de uma distribuição completa do FFmpeg. Consulte [git.md](git.md) para os detalhes e limitações.
 
-O workflow reutilizável `electron.yml` compila e valida o backend e a janela Electron em cada plataforma, usando dados isolados e sem acessar o Discord. O `ci.yml` executa os testes. O `build.yml` também gera instaladores, disponíveis nos artefatos da execução por 14 dias.
+O workflow reutilizável `electron.yml` compila e valida o backend e a janela Electron em cada plataforma, usando dados isolados e sem acessar o Discord. O `ci.yml` executa os testes. O `build.yml` gera instaladores, disponíveis nos artefatos da execução por 14 dias. Um commit `build(release): ...` enviado à `main` aciona a compilação do SHA aprovado assim que o CI passa.
 
 ## Versionamento
 
@@ -83,7 +83,7 @@ pwsh ./release/Get-MediaAssets.ps1 -Repository Matehfields/Organessonium-desktop
 pwsh ./release/Build-Releases.ps1 -SkipStorePackages
 ```
 
-Os artefatos são gerados em `artifacts/releases/<versao>-build.<n>`, com MSIs, executáveis portáteis, ZIP de código-fonte, fontes FFmpeg, `build-info.json` e `SHA256SUMS.txt`. Com `-SkipStorePackages`, os MSIX e o MSIXBundle não são gerados; sem o switch, a distribuição completa também inclui os pacotes da Store. Os workflows `build.yml` e `release.yml` são acionados manualmente; o `build.yml` compila portáteis e MSIs por padrão e inclui os pacotes da Store somente quando `include_store_packages` é marcado. O release usa rascunho, tag anotada e o ambiente protegido `release`.
+Os artefatos são gerados em `artifacts/releases/<versao>-build.<n>`, com MSIs, executáveis portáteis, ZIP de código-fonte, fontes FFmpeg, `build-info.json` e `SHA256SUMS.txt`. Com `-SkipStorePackages`, os MSIX e o MSIXBundle não são gerados; sem o switch, a distribuição completa também inclui os pacotes da Store. O `build.yml` compila portáteis e MSIs por padrão e inclui os pacotes da Store somente quando `include_store_packages` é marcado no formulário manual. O `release.yml` é manual e usa rascunho, tag anotada e o ambiente protegido `release`.
 
 Documentação relacionada:
 
@@ -151,7 +151,7 @@ O serial é o fast-path persistente. Ele é mantido em `OrganessoniumData\Serial
 
 Um serial novo só passa a ser o atual depois que o mapping correspondente em `names` é confirmado. Se essa confirmação falhar, o anexo provisório é removido e o cache local é invalidado para que a próxima reconciliação não trate conteúdo não confirmado como publicado. O serial não contém a lista de chunks. A hidratação reutiliza detalhes completos já lidos quando `fileId`, mensagem de metadata, thread, salt e referência de miniatura correspondem ao card atual. Quando necessário, procura o metadata completo primeiro no índice do pai e somente depois em `names` para compatibilidade; um 404 nessa procura não é tratado como corrupção. Uma leitura forçada não usa esse atalho.
 
-A quantidade de arquivos locais não equivale apenas às pastas visíveis da raiz: inclui pastas descendentes, árvores de dispositivos e seriais técnicos/especiais como Favoritos e Dispositivos. O cache não é apagado por exceder uma contagem arbitrária. Os agregados diretos de cada pasta incluem os arquivos atuais, as versões retidas e as prévias de vídeo em 480p de cada conteúdo. Cada arquivo continua contando uma vez. O total do servidor inclui a Lixeira e suas subpastas, com os mesmos arquivos e bytes retidos até a exclusão definitiva; a árvore é visitada uma vez para evitar contagem duplicada. Na leitura remota dos totais, uma pasta sem serial é reconciliada pelo seu índice antes da soma, sem reler os índices das pastas com serial válido. A leitura inicial dos totais em cache continua exclusivamente local.
+A quantidade de arquivos locais não equivale apenas às pastas visíveis da raiz: inclui pastas descendentes, árvores de dispositivos e seriais técnicos/especiais como Favoritos e Dispositivos. O cache não é apagado por exceder uma contagem arbitrária. Os agregados diretos de cada pasta incluem os arquivos atuais, as versões retidas e as prévias de vídeo em 480p de cada conteúdo. Cada arquivo continua contando uma vez. O total do servidor inclui a Lixeira e suas subpastas, com os mesmos arquivos e bytes retidos até a exclusão definitiva; a árvore é visitada uma vez para evitar contagem duplicada. Na abertura sem totais confiáveis em cache, a interface mostra o valor pendente e calcula a soma após exibir os arquivos da raiz. A consulta usa os seriais e só lê o índice das pastas que precisam de fallback. Os totais completos ficam no SQLite e reaparecem antes da leitura dos seriais remotos na próxima abertura. Os seriais abertos somente para a soma não permanecem no cache de RAM.
 
 Quando a mensagem do serial já existe, atualizar seus filhos substitui o anexo `.bin` nessa mesma mensagem e atualiza seu SHA-256 no mapping, preservando o `serialMessageId`. Uma mensagem nova só é criada se não houver referência ou se a mensagem tiver sido removida. A comparação usa os campos efetivamente publicados na versão OSER, incluindo os agregados; valores de tamanho individuais omitidos em v3 não provocam reenvios sem mudança. O cache em memória conserva o mesmo conteúdo codificado do cache em disco.
 

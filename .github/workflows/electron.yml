@@ -95,6 +95,8 @@ jobs:
       - name: Testar a interface no Linux com Secret Service
         if: runner.os == 'Linux'
         working-directory: desktop-electron
+        env:
+          ORGANESSONIUM_REPORT_MEMORY: '1'
         run: |
           node -e 'require("electron")'
           electron_path="$(node -p 'require("electron")')"
@@ -117,6 +119,19 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run build
+
+      - name: Testar o auxiliar Windows empacotado
+        if: inputs.package_installers && runner.os == 'Windows'
+        working-directory: desktop-electron
+        shell: pwsh
+        run: |
+          $backend = Get-ChildItem '../artifacts/electron/win-x64/*/dist/win-unpacked/resources/backend' -Directory |
+            Select-Object -First 1
+          if (!$backend) { throw 'Backend ausente no instalador.' }
+          $env:ORGANESSONIUM_TEST_BACKEND_HOST = Join-Path $backend.FullName 'backend_host.node'
+          $env:ORGANESSONIUM_ELECTRON_BACKEND = Join-Path $backend.FullName 'Organessonium.ElectronBackend.exe'
+          npm run test:ui
+          exit $LASTEXITCODE
 
       - name: Disponibilizar instaladores do Electron
         if: inputs.package_installers

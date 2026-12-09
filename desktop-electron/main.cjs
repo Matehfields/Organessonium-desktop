@@ -6,9 +6,11 @@ const readline = require('node:readline');
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, session,
   shell, systemPreferences, Tray } = require('electron');
 const { origin, mediaOrigin, isAppPage, openAsset, proxyMedia } = require('./protocol.cjs');
-const { dataKey, nativeActions } = require('./native.cjs');
+const { dataKey, nativeActions, registerAppImageLauncher } = require('./native.cjs');
+const { desktopName } = require('./package.json');
 
 const product = 'Organessônium';
+const splashUrl = `${origin}/splash.html`;
 const backendName = 'Organessonium.ElectronBackend' + (process.platform === 'win32' ? '.exe' : '');
 const source = path.resolve(__dirname, '../Organessonium/Organessonium');
 const defaultBackend = path.resolve(__dirname, '../Organessonium/Organessonium.ElectronBackend/bin/Release/net10.0', backendName);
@@ -17,6 +19,7 @@ const maximumMessageBytes = 32 * 1024 * 1024;
 async function start({ isolatedData, background = process.argv.includes('--background') } = {}) {
   app.setName(product);
   app.setAppUserModelId('com.matehfields.organessonium.electron');
+  if (process.platform === 'linux') app.setDesktopName(desktopName);
   const profile = app.getPath('userData');
   const preferencesPath = path.join(profile, 'window-preferences.json');
   try {
@@ -28,10 +31,22 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   const key = await dataKey(profile);
   const root = await fs.realpath(app.isPackaged ? path.join(process.resourcesPath, 'web') : path.join(source, 'web'));
   const icon = app.isPackaged ? path.join(process.resourcesPath, 'icon.png') : path.join(__dirname, 'icon.png');
+  if (process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE)
+    await registerAppImageLauncher(desktopName, icon, process.env.APPIMAGE, app.getPath('home')).catch(() => {});
   const binary = app.isPackaged ? path.join(process.resourcesPath, 'backend', backendName) :
     process.env.ORGANESSONIUM_ELECTRON_BACKEND || defaultBackend;
-  const backend = spawn(binary, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  backend.stderr.resume(); // Details are stored by the backend's diagnostics; never print payloads or credential data.
+  const windowsHost = process.platform === 'win32' && (app.isPackaged
+    ? { script: path.join(process.resourcesPath, 'backend', 'run.cjs'), addon: path.join(process.resourcesPath, 'backend', 'backend_host.node') }
+    : process.env.ORGANESSONIUM_TEST_BACKEND_HOST && { script: path.join(__dirname, 'windows-backend', 'run.cjs'),
+      addon: process.env.ORGANESSONIUM_TEST_BACKEND_HOST });
+  const pipes = { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] };
+  const backend = windowsHost
+    ? spawn(process.execPath, [windowsHost.script, binary, windowsHost.addon], {
+        ...pipes, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+      })
+    : spawn(binary, [], pipes);
+  if (isolatedData) backend.stderr.pipe(process.stderr);
+  else backend.stderr.resume(); // Production diagnostics are written by the backend without pipe payloads.
   backend.stdin.on('error', () => { /* An exited backend may close the pipe before the exit callback. */ });
   const send = message => {
     if (backend.stdin.writable) backend.stdin.write(JSON.stringify(message) + '\n');
@@ -75,7 +90,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   }
 
   function navigate(page) {
-    if (!['index.html', 'setup.html'].includes(page) || !browser || browser.isDestroyed()) return;
+    if (!['index.html', 'setup.html', 'splash.html'].includes(page) || !browser || browser.isDestroyed()) return;
     readyPage = false;
     void browser.loadURL(`${origin}/${page}`).catch(error => {
       if (error.code !== 'ERR_ABORTED' && !exiting) dialog.showErrorBox(product, 'Não foi possível carregar a interface.');
@@ -91,7 +106,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
     if (process.platform === 'darwin') app.dock?.show().catch(() => {});
     tray?.destroy();
     tray = null;
-    if (readyPage) send({ kind: 'activate' });
+    if (endpoint && (readyPage || browser.webContents.getURL() === splashUrl)) send({ kind: 'activate' });
   }
 
   function requestClose(exit) {
@@ -183,17 +198,11 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   app.on('window-all-closed', () => {});
   send({ kind: 'init', key, downloads: app.getPath('downloads'), background, isolatedData,
     executable: app.isPackaged ? process.execPath : null });
-  const timer = setTimeout(() => rejectBoot(new Error('O Organessônium demorou para abrir os dados locais.')), 45000);
-  try { endpoint = await boot; }
-  catch (error) { backend.stdin.end(); throw error; }
-  finally { clearTimeout(timer); }
-  if (!endpoint) return null;
-  updateSettings(endpoint.settings);
 
   browserSession.protocol.handle('https', request => {
     const { origin: target } = new URL(request.url);
     if (target === origin) return openAsset(root, request.url, request.method);
-    if (target === mediaOrigin) return proxyMedia(request, endpoint);
+    if (target === mediaOrigin) return endpoint ? proxyMedia(request, endpoint) : new Response(null, { status: 503 });
     return net.fetch(request, { bypassCustomProtocolHandlers: true });
   });
   const permit = (contents, permission, url, mainFrame) => contents === browser?.webContents && mainFrame === true &&
@@ -205,7 +214,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
     !!permit(contents, permission, details.requestingUrl || details.embeddingOrigin, details.isMainFrame));
 
   const mac = process.platform === 'darwin';
-  const overlay = () => ({ color: previewVisible ? '#050505' : nativeTheme.shouldUseDarkColors ? '#101010' : '#f6f6f6',
+  const overlay = () => ({ color: '#00000000',
     symbolColor: previewVisible || nativeTheme.shouldUseDarkColors ? '#e9e9e9' : '#191919', height: 48 });
   function updateOverlay() {
     if (!mac && browser && !browser.isDestroyed()) browser.setTitleBarOverlay(overlay());
@@ -216,7 +225,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
     updateOverlay();
   }
   browser = new BrowserWindow({ title: product, width: 1360, height: 900, minWidth: 760, minHeight: 540, show: false,
-    icon, backgroundColor: overlay().color, titleBarStyle: 'hidden',
+    icon, backgroundColor: nativeTheme.shouldUseDarkColors ? '#101010' : '#f8f8f8', titleBarStyle: 'hidden',
     ...(mac ? { trafficLightPosition: { x: 14, y: 18 } } : { titleBarOverlay: overlay() }), webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), session: browserSession, sandbox: true,
       contextIsolation: true, nodeIntegration: false, webviewTag: false, devTools: !app.isPackaged
@@ -227,7 +236,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   browser.on('session-end', () => backend.stdin.end());
   contents.on('will-attach-webview', event => event.preventDefault());
   contents.on('will-frame-navigate', event => {
-    if (event.isMainFrame && isAppPage(event.url)) return;
+    if (event.isMainFrame && (isAppPage(event.url) || event.url === splashUrl)) return;
     event.preventDefault();
     if (event.isMainFrame && /^https?:\/\//i.test(event.url) && !event.isSameDocument)
       void shell.openExternal(event.url).catch(() => {});
@@ -271,9 +280,17 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   Menu.setApplicationMenu(mac ? Menu.buildFromTemplate([
     { role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }
   ]) : null);
-  navigate('setup.html');
   if (opening) browser.once('ready-to-show', show);
   else hide();
+  navigate('splash.html');
+  const timer = setTimeout(() => rejectBoot(new Error('O Organessônium demorou para abrir os dados locais.')), 45000);
+  try { endpoint = await boot; }
+  catch (error) { backend.stdin.end(); throw error; }
+  finally { clearTimeout(timer); }
+  if (!endpoint) return null;
+  updateSettings(endpoint.settings);
+  if (!endpoint.configured) navigate('setup.html');
+  else if (opening) send({ kind: 'activate' });
   return { browser, backend };
 }
 

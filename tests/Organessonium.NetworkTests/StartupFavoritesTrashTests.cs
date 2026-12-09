@@ -93,17 +93,18 @@ internal static partial class Program
             await Wait("document.getElementById('empty-state').classList.contains('folder-loading')", "a primeira abertura mostrou pasta vazia em vez do loading");
             RequireSync(!presenceCancelled.Task.IsCompleted, "a presença não permaneceu independente da interface");
             gate.Release.TrySetResult();
-            await Wait("document.querySelectorAll('#files-grid .file-card').length===3&&document.getElementById('server-read-status').classList.contains('hidden')",
+            await Wait("document.querySelectorAll('#files-grid .file-card').length===3",
                 "a biblioteca não apareceu com a presença ainda pendente");
             RequireSync(!presenceCancelled.Task.IsCompleted, "a biblioteca esperou a presença terminar");
-            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") == 0 &&
-                gate.IndexReads.GetValueOrDefault("archive-thread") == 0 && gate.IndexReads.GetValueOrDefault("other-thread") == 0,
-                "a abertura fria varreu subpastas para calcular totais");
-            phase = "explicit index rebuild";
-            await view.ExecuteScriptAsync("refreshServerIndex(true)");
+            await gate.StatisticsStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            RequireSync(await view.ExecuteScriptAsync("storageDisp.textContent==='…'&&serverItemCount.textContent==='…'") == "true",
+                "a interface mostrou uma biblioteca vazia antes de conhecer os totais");
+            gate.ReleaseStatistics.TrySetResult();
             await Wait("libraryTotalBytes===8492&&libraryFileCount===3&&libraryFolderCount===3&&document.getElementById('server-read-status').classList.contains('hidden')",
-                "a reconstrução explícita não publicou os totais reais na interface");
-            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") > 0, "a reconstrução não recuperou o índice sem serial");
+                "a abertura sem cache não publicou os totais na interface");
+            RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") > 0 &&
+                gate.IndexReads.GetValueOrDefault("archive-thread") == 0 && gate.IndexReads.GetValueOrDefault("other-thread") == 0,
+                "a soma dos totais consultou índices que ainda tinham serial válido");
 
             // Reproduce a mapped Favorites serial that used to reinsert its own stale folder.
             var folder = (await registry.LoadCachedFolderAsync("root", "/")).Single(entry => entry.FolderId == "photos");
@@ -154,6 +155,7 @@ internal static partial class Program
         finally
         {
             gate.Release.TrySetResult();
+            gate.ReleaseStatistics.TrySetResult();
             if (controller != null) await controller.DisposeAsync();
             browser?.Close(); DestroyWindow(host); SqliteConnection.ClearAllPools();
             try { root.Delete(true); } catch (IOException) { }
@@ -163,6 +165,8 @@ internal static partial class Program
     private sealed class StartupNamesGate(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource StatisticsStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseStatistics { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ConcurrentDictionary<string, int> IndexReads { get; } = new(StringComparer.Ordinal);
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -170,6 +174,11 @@ internal static partial class Program
                 IndexReads.AddOrUpdate(request.RequestUri.AbsolutePath.Split('/')[^2], 1, (_, count) => count + 1);
             if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/channels/names/messages", StringComparison.Ordinal))
                 await Release.Task.WaitAsync(cancellationToken);
+            if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/channels/photos-thread/messages", StringComparison.Ordinal))
+            {
+                StatisticsStarted.TrySetResult();
+                await ReleaseStatistics.Task.WaitAsync(cancellationToken);
+            }
             return await base.SendAsync(request, cancellationToken);
         }
     }

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { build, Platform, Arch } from 'electron-builder';
 
@@ -25,9 +25,19 @@ const publish = spawnSync(dotnet, ['publish', 'Organessonium/Organessonium.Elect
   '--self-contained', 'true', '-o', backend], { cwd: root, stdio: 'inherit' });
 if (publish.status !== 0) throw publish.error ?? new Error(`dotnet publish falhou (${publish.status}).`);
 
+if (process.platform === 'win32') {
+  const host = path.join(project, 'windows-backend');
+  const gyp = path.join(project, 'node_modules', 'node-gyp', 'bin', 'node-gyp.js');
+  const native = spawnSync(process.execPath, [gyp, 'rebuild'], { cwd: host, stdio: 'inherit' });
+  if (native.status !== 0) throw native.error ?? new Error(`Compilação do host .NET falhou (${native.status}).`);
+  const addon = path.join(backend, 'backend_host.node');
+  copyFileSync(path.join(host, 'build', 'Release', 'backend_host.node'), addon);
+  copyFileSync(path.join(host, 'run.cjs'), path.join(backend, 'run.cjs'));
+}
+
 const directoryOnly = process.argv.includes('--dir');
 const config = {
-  appId: 'com.matehfields.organessonium.electron', productName: 'Organessônium', executableName: 'Organessonium-Electron',
+  appId: 'com.matehfields.organessonium.electron', productName: 'Organessônium', executableName: 'organessonium',
   buildVersion: `${version}.${buildNumber}`, extraMetadata: { version },
   artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}.\${ext}`,
   directories: { output: path.join(output, 'dist') },
@@ -39,10 +49,11 @@ const config = {
     { from: 'icon.png', to: 'icon.png' }
   ],
   win: { icon: 'icon.png' },
-  nsis: { shortcutName: 'Organessônium Electron', artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}-setup.\${ext}` },
-  linux: { icon: 'icon.png', category: 'Utility', synopsis: 'Biblioteca de arquivos do Organessônium',
+  nsis: { shortcutName: 'Organessônium', artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}-setup.\${ext}` },
+  linux: { icon: 'icon.png', syncDesktopName: true, category: 'Utility', synopsis: 'Biblioteca de arquivos do Organessônium',
     maintainer: 'Organessônium Desktop <noreply@github.com>' },
-  deb: { depends: ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0',
+  deb: { fpm: ['--conflicts', 'organessonium-electron', '--replaces', 'organessonium-electron'],
+    depends: ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0',
     'libuuid1', 'libsecret-1-0', 'ffmpeg', 'p7zip-full'] },
   mac: { icon: 'icon.png', category: 'public.app-category.productivity', identity: '-', hardenedRuntime: false, notarize: false }
 };

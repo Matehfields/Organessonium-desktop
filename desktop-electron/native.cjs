@@ -34,11 +34,46 @@ function filtersFromWindows(filter) {
   return result;
 }
 
-function startupCommand(executable) {
+function desktopExecutable(executable) {
   // Desktop Entry string escaping is applied before Exec argument parsing.
   if (!path.isAbsolute(executable) || /[\r\n\0]/.test(executable)) throw new Error('Caminho de instalação inválido.');
   const argument = executable.replace(/[%]/g, '%%').replace(/["`$\\]/g, '\\$&').replace(/\\/g, '\\\\');
-  return `"${argument}" --background`;
+  return `"${argument}"`;
+}
+
+function startupCommand(executable) { return `${desktopExecutable(executable)} --background`; }
+
+async function registerAppImageLauncher(desktopName, icon, executable, home) {
+  const command = desktopExecutable(executable);
+  const xdg = process.env.XDG_DATA_HOME;
+  const data = xdg && path.isAbsolute(xdg) ? xdg : path.join(home, '.local', 'share');
+  if (/[\r\n\0]/.test(data)) return;
+  const applications = path.join(data, 'applications');
+  const launcher = path.join(applications, desktopName);
+  const marker = 'X-Organessonium-AppImage=true';
+  let existing;
+  try { existing = await fs.readFile(launcher, 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (existing && !existing.split('\n').includes(marker)) return;
+
+  const systemPaths = (process.env.XDG_DATA_DIRS || '/usr/local/share:/usr/share').split(':');
+  for (const folder of systemPaths.filter(value => path.isAbsolute(value))) {
+    try { await fs.access(path.join(folder, 'applications', desktopName)); return; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const iconPath = path.join(applications, `${desktopName.slice(0, -8)}-appimage.png`);
+  const wmClass = desktopName.slice(0, -8);
+  const entry = `[Desktop Entry]\nType=Application\nName=Organessônium\nExec=${command} %U\n` +
+    `Icon=${iconPath.replace(/\\/g, '\\\\')}\nStartupWMClass=${wmClass}\nTerminal=false\nCategories=Utility;\n${marker}\n`;
+  if (existing === entry) {
+    try { await fs.access(iconPath); return; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  await fs.mkdir(applications, { recursive: true });
+  await fs.copyFile(icon, iconPath + '.tmp');
+  await fs.rename(iconPath + '.tmp', iconPath);
+  await fs.writeFile(launcher + '.tmp', entry, { mode: 0o644 });
+  await fs.rename(launcher + '.tmp', launcher);
 }
 
 async function configureStartup(enabled) {
@@ -128,4 +163,4 @@ function nativeActions(window, browserSession) {
   };
 }
 
-module.exports = { dataKey, filtersFromWindows, startupCommand, nativeActions };
+module.exports = { dataKey, filtersFromWindows, startupCommand, nativeActions, registerAppImageLauncher };

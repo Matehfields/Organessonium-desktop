@@ -343,7 +343,7 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 
 ### 7.2 `build.yml`
 
-- Somente manual (`workflow_dispatch`).
+- Manual (`workflow_dispatch`) ou após um CI bem-sucedido de um push na `main` com commit `build(release): ...`. O modo automático compila o SHA aprovado pelo CI.
 - Permissão: `contents: read`.
 - Permite escolher branch, tag ou commit.
 - Baixa os ativos de mídia da release `media-assets-v1`.
@@ -373,7 +373,7 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 - Chamado pelo CI e pela compilação manual. O build manual repassa o ref escolhido no formulário.
 - A matriz usa Windows x64, Linux x64, macOS Intel e macOS Apple Silicon.
 - Em cada sistema, valida SQLite, caminhos de sincronização, proteção local, mídia, protocolo e abertura da interface com dados de teste isolados.
-- O build manual usa `Version.props` para os instaladores NSIS, AppImage, DEB e DMG, disponíveis em **Actions > Artifacts** por 14 dias. Para uma distribuição condicionada a testes, verifique a conclusão da matriz de CI no mesmo commit antes de acionar o build manual. A publicação estável continua no workflow da edição WebView2.
+- O build de distribuição usa `Version.props` para os instaladores NSIS, AppImage, DEB e DMG, disponíveis em **Actions > Artifacts** por 14 dias. A publicação estável continua no workflow da edição WebView2.
 
 ## 8. Publicação de uma versão estável
 

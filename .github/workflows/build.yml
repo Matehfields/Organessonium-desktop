@@ -1,6 +1,10 @@
-name: Full Build (manual)
+name: Full Build
 
 on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       ref:
@@ -28,25 +32,35 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-build-${{ inputs.ref }}
+  group: full-build-${{ inputs.ref || github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   electron:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_commit.message, 'build(release): '))
     uses: ./.github/workflows/electron.yml
     with:
-      target_ref: ${{ inputs.ref }}
+      target_ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
       package_installers: true
 
   build:
-    name: Compilação manual sem publicação
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_commit.message, 'build(release): '))
+    name: Compilação Windows WebView2
     runs-on: windows-latest
     timeout-minutes: 300
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha }}
           fetch-depth: 0
           fetch-tags: true
 

@@ -1,0 +1,6 @@
+@font-face{font-family:Selawik;src:url('fonts/selawk.woff2') format('woff2');font-weight:400;font-display:swap;}
+@font-face{font-family:Selawik;src:url('fonts/selawksb.woff2') format('woff2');font-weight:600;font-display:swap;}
+@font-face{font-family:Selawik;src:url('fonts/selawkb.woff2') format('woff2');font-weight:700 900;font-display:swap;}
+
+:root{--app-font:'Segoe UI',Selawik,sans-serif;}
+.brand-symbol{display:inline-block;background:currentColor;mask:url('brand-symbol.png') center/contain no-repeat;}

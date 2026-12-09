@@ -1,5 +1,5 @@
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;
-    font-family:'Segoe UI',system-ui,sans-serif;-webkit-font-smoothing:antialiased;}
+    font-family:var(--app-font);-webkit-font-smoothing:antialiased;}
 :root{
     --setup-bg:#101010;
     --setup-card:#1a1a1a;
@@ -40,8 +40,7 @@ body{background:var(--setup-bg);height:100%;padding-top:var(--native-titlebar-he
     display:flex;flex-direction:column;align-items:center;
     box-shadow:var(--setup-shadow);}
 
-.omega{font-size:52px;font-weight:900;color:var(--setup-secondary);
-    font-family:Georgia,serif;line-height:1;margin-bottom:10px;}
+.omega{width:48px;height:42px;color:var(--setup-secondary);margin-bottom:10px;}
 h1{font-size:22px;font-weight:700;color:var(--setup-text);margin-bottom:6px;}
 .subtitle{font-size:13px;color:var(--setup-muted);margin-bottom:28px;text-align:center;}
 .setup-steps{display:flex;justify-content:space-between;gap:10px;width:100%;padding:0 0 23px;margin-bottom:23px;border-bottom:1px solid var(--setup-border);}

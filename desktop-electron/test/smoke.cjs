@@ -1,10 +1,15 @@
 const assert = require('node:assert/strict');
-const { mkdtempSync, mkdirSync, existsSync, rmSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, existsSync, rmSync, readFileSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { app, nativeTheme } = require('electron');
 const { start } = require('../main.cjs');
+
+const pages = [];
+app.on('web-contents-created', (_event, contents) => contents.on('did-start-navigation', navigation => {
+  if (navigation.isMainFrame) pages.push(navigation.url);
+}));
 
 const base = mkdtempSync(path.join(os.tmpdir(), 'organessonium-electron-'));
 const profile = path.join(base, 'browser');
@@ -34,6 +39,9 @@ async function smoke() {
     doc: document.querySelector('#setup-token-step').classList.contains('hidden') === false
   })`);
   assert.deepEqual(setup, { platform: process.platform, isolation: true, hasSettings: true, doc: true });
+  assert.match(pages[0], /\/splash\.html$/);
+  assert.match(pages[1], /\/setup\.html$/);
+  if (process.env.ORGANESSONIUM_TEST_BACKEND_HOST) assert.equal(backend.spawnfile, process.execPath);
   assert.ok(existsSync(path.join(isolatedData, 'organessonium.db')));
   await contents.executeJavaScript(`document.querySelector('#inp-token').value = 'test'; document.querySelector('#setup-next').click();`);
   await waitFor(contents, `!document.querySelector('#setup-security-step').classList.contains('hidden')`);
@@ -41,6 +49,10 @@ async function smoke() {
   // Load the shared library layout without supplying credentials or reaching Discord.
   await browser.loadURL('https://organessonium.local/index.html');
   await waitFor(contents, `window.__organessoniumSettings?.dataPath && document.querySelector('#sidebar-settings')`);
+  assert.equal(await contents.executeJavaScript(`!customElements.get('video-player') &&
+    getComputedStyle(document.querySelector('.logo-omega')).maskImage.includes('brand-symbol.png') &&
+    getComputedStyle(document.body).fontFamily.includes('Selawik')`), true);
+  assert.equal(await contents.executeJavaScript(`document.fonts.load('14px Selawik').then(fonts => fonts.some(font => font.status === 'loaded'))`), true);
   await contents.executeJavaScript(`document.querySelector('#sidebar-settings').click()`);
   await waitFor(contents, `!document.querySelector('#settings-panel').classList.contains('hidden')`);
   if (process.platform !== 'darwin') {
@@ -55,12 +67,24 @@ async function smoke() {
     let changed = nextOverlay();
     await contents.executeJavaScript('window.bridge.setPreviewVisible(true);');
     const preview = await changed;
-    const cssBackground = await contents.executeJavaScript('getComputedStyle(document.querySelector(".preview-topbar")).backgroundColor');
-    const rgb = preview.color.slice(1).match(/../g).map(value => Number.parseInt(value, 16));
-    assert.equal(cssBackground, `rgb(${rgb.join(', ')})`);
+    assert.equal(preview.color, '#00000000');
+    assert.equal(preview.symbolColor, '#e9e9e9');
     changed = nextOverlay();
     await contents.executeJavaScript('window.bridge.setPreviewVisible(false);');
-    assert.equal((await changed).color, nativeTheme.shouldUseDarkColors ? '#101010' : '#f6f6f6');
+    assert.equal((await changed).symbolColor, nativeTheme.shouldUseDarkColors ? '#e9e9e9' : '#191919');
+  }
+  if (process.platform === 'linux' && process.env.ORGANESSONIUM_REPORT_MEMORY === '1') {
+    const metrics = app.getAppMetrics().map(({pid, type}) => ({ pid, type }));
+    metrics.push({ pid: backend.pid, type: 'Backend' });
+    const totals = {};
+    for (const { pid, type } of metrics) {
+      try {
+        const smaps = readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
+        const pss = Number(/^Pss:\s+(\d+)\s+kB/m.exec(smaps)?.[1]);
+        if (Number.isFinite(pss)) totals[type] = (totals[type] || 0) + pss;
+      } catch { /* Sandboxed subprocesses can restrict access to smaps. */ }
+    }
+    console.log('MEMORIA_PSS_KIB', JSON.stringify(totals));
   }
   const childClosed = once(backend, 'close');
   browser.close();

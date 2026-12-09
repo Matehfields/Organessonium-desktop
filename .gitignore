@@ -77,3 +77,4 @@ desktop.ini
 
 # Desktop Electron tooling
 /desktop-electron/node_modules/
+/desktop-electron/windows-backend/build/

@@ -1,5 +1,6 @@
 {
-  "name": "organessonium-electron",
+  "name": "organessonium",
+  "desktopName": "com.matehfields.organessonium.desktop",
   "version": "0.0.0",
   "private": true,
   "description": "Organessônium para Windows, Linux e macOS",
@@ -14,6 +15,7 @@
   },
   "devDependencies": {
     "electron": "45.6.2",
-    "electron-builder": "26.18.0"
+    "electron-builder": "26.18.0",
+    "node-gyp": "12.4.0"
   }
 }
