@@ -1046,9 +1046,16 @@ public sealed partial class AppRegistry
     {
         var cached = _store.LoadCachedEntriesForFolder(parentFolderId);
         var cachedExisting = cached.FirstOrDefault(candidate => IsSameFolderIdentity(candidate, folder));
-        if (cachedExisting != null || _deferredFolderSerials.ContainsKey(parentFolderId))
+        if (cachedExisting != null) return cachedExisting;
+        if (_deferredFolderSerials.ContainsKey(parentFolderId))
         {
-            return cachedExisting;
+            // A pending write can coexist with a partially populated local folder.
+            var serial = await _serials.LoadCachedFolderAsync(parentFolderId, cancellationToken);
+            var child = serial?.Children.FirstOrDefault(item => item.IsFolder &&
+                item.Name.Equals(folder.Name, StringComparison.OrdinalIgnoreCase));
+            if (child == null || cached.Any(item => item.FolderId == child.Id)) return null;
+            return _serials.MaterializeEntries(serial!, cached, folder.Path, MappingSnapshot())
+                .FirstOrDefault(item => item.FolderId == child.Id);
         }
 
         var siblings = await RefreshFolderAsync(parentFolderId, folder.Path, cancellationToken);

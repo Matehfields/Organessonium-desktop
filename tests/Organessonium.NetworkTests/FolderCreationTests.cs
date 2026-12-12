@@ -111,6 +111,9 @@ internal static partial class Program
             await responseGate.Created.Task.WaitAsync(timeout.Token);
             var warmPages = h.Server.MessagePages.GetValueOrDefault("root-thread") - coldPages;
             await WaitForAsync("allApps.some(entry=>entry.name==='Pasta em teste'&&entry.pendingCreation)&&[...document.querySelectorAll('.folder-card')].some(card=>card.textContent.includes('Pasta em teste'))");
+            await view.ExecuteScriptAsync("[...document.querySelectorAll('.folder-card')].find(card=>card.textContent.includes('Pasta em teste')).querySelector('.btn-more').click()");
+            await WaitForAsync("$('ctx-pending').getBoundingClientRect().height>0&&!!document.querySelector('.op-item[data-op-type=createFolder][aria-busy=true]')");
+            await view.ExecuteScriptAsync("hideCtx()");
             RequireSync(warmPages == 1, $"a criação consultou {warmPages} páginas de metadados com serial válido");
             await view.ExecuteScriptAsync("[...document.querySelectorAll('.folder-card')].find(card=>card.textContent.includes('Pasta em teste')).click()");
             await WaitForAsync("currentPath==='/Pasta em teste'&&folderLoadingPath===''");
@@ -145,6 +148,17 @@ internal static partial class Program
                 h.Server.PublishedTitles.Count(title => title == pending[0].FolderCreation!.PostTitle) == 1 &&
                 statistics is { FileCount: files, FolderCount: 2, TotalBytes: files * 1024 },
                 "a retomada duplicou o índice, perdeu o vínculo ou publicou totais incorretos");
+            await view.ExecuteScriptAsync("document.querySelector('[data-type-filter=images]').click()");
+            await WaitForAsync("$('reset-empty-filters').getBoundingClientRect().height>0&&$('empty-title').textContent===t('noMatches')");
+            await view.ExecuteScriptAsync("$('reset-empty-filters').click()");
+            await WaitForAsync("document.querySelectorAll('#files-grid .folder-card').length===1");
+            var directory = h.Directory.CreateSubdirectory("Subpasta em teste");
+            var titlesBefore = h.Server.PublishedTitles.Count();
+            await ((Task)typeof(AppController).GetMethod("UploadPathsAsync", flags)!
+                .Invoke(controller, [new[] { directory.FullName }])!).WaitAsync(timeout.Token);
+            RequireSync(h.Server.PublishedTitles.Count() == titlesBefore &&
+                reopenedStore.LoadCachedEntriesForFolder(parentId).Single(entry => entry.Name == directory.Name).FolderId == childId,
+                "o upload recriou uma subpasta existente");
             Console.WriteLine($"FOLDER_CREATION_RESULT warmIndexPages={warmPages} coldIndexPages={coldPages} visibleBeforeAck=True recoveredPost=True childRetained=True");
             return TestOutcome.Pass();
         }

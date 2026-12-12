@@ -76,6 +76,8 @@ internal static partial class Program
             await bridge.CallAsync("_onLocalAppsChanged", entries);
             RequireSync(await view.ExecuteScriptAsync("document.querySelectorAll('#files-grid .file-card').length===10") == "true",
                 "a biblioteca inicial não apareceu");
+            await ((Task)typeof(AppController).GetMethod("PublishLibraryFileCountAsync", flags)!
+                .Invoke(controller, [registry, true, CancellationToken.None])!);
             var delete = typeof(AppController).GetMethod("DeleteItemsAsync", flags)!;
             var journalThread = (await registry.GetStorageJournalIndexAsync(default)).ThreadId;
             var journalReadsBefore = h.Server.MessagePages.GetValueOrDefault(journalThread);
@@ -85,8 +87,15 @@ internal static partial class Program
             await transport.FourDeletes.Task.WaitAsync(TimeSpan.FromSeconds(15));
             RequireSync(transport.MaximumDeletes == 4 && !task.IsCompleted, "não houve quatro exclusões de metadados simultâneas");
             RequireSync(transport.MetadataReads == 0 && transport.MetadataPages == 1, "a preparação não validou os oito arquivos em uma única página");
-            RequireSync(await view.ExecuteScriptAsync("document.querySelectorAll('#files-grid .file-card').length===2&&pendingLibraryChanges.length===8&&serverItemCount.textContent==='2'&&document.querySelector('[data-op-type=delete][data-library-stage=delete][data-library-done=\"0\"][data-library-total=\"8\"]')!==null") == "true",
+            RequireSync(await view.ExecuteScriptAsync("document.querySelectorAll('#files-grid .file-card').length===2&&pendingLibraryChanges.length===8&&serverItemCount.textContent==='10'&&storageDisp.textContent==='80 B'&&document.querySelector('[data-op-type=delete][data-library-stage=delete][data-library-done=\"0\"][data-library-total=\"8\"]')!==null") == "true",
                 "a interface não separou a remoção local do progresso confirmado pelo servidor");
+            transport.ReleaseFirst.TrySetResult();
+            const string intermediate = "serverItemCount.textContent==='9'&&storageDisp.textContent==='72 B'";
+            for (var attempt = 0; attempt < 100 && await view.ExecuteScriptAsync(intermediate) != "true"; attempt++)
+                await Task.Delay(50);
+            RequireSync(await view.ExecuteScriptAsync(intermediate) == "true" &&
+                h.Store.LoadLibraryStatistics() is { FileCount: 10, TotalBytes: 80 },
+                "a primeira confirmação não atualizou o rodapé ou persistiu um total parcial");
             var browsing = Enumerable.Range(0, 2305).Select(index => new AppEntry { Type = "file", Name = $"photo-{index:D4}.jpg",
                 FileId = "browse-" + index, ThreadId = "browse-thread-" + index, MetadataMessageId = "browse-meta-" + index,
                 ParentFolderId = "browse", Path = "/Browse", SizeBytes = 1024 }).ToArray();
@@ -103,6 +112,9 @@ internal static partial class Program
             phase = "fresh reference proof";
             await transport.ProofStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await task.WaitAsync(TimeSpan.FromSeconds(5));
+            RequireSync(await view.ExecuteScriptAsync("serverItemCount.textContent==='2'&&storageDisp.textContent==='16 B'") == "true" &&
+                h.Store.LoadLibraryStatistics() is { FileCount: 2, TotalBytes: 16 },
+                "o total final divergiu dos dois arquivos restantes");
             RequireSync(await view.ExecuteScriptAsync("pendingLibraryChanges.length===0&&document.querySelector('[data-op-type=releaseStorage][data-library-done=\"0\"][data-library-total=\"8\"]')!==null&&!document.querySelector('.op-item[data-op-type=cleanup]')") == "true",
                 "a exclusão solicitada não mostrou a liberação separada dos anexos");
             RequireSync(h.Server.Messages(entries[0].ThreadId).Sum(message => message.Attachments.Count) == 10,
@@ -223,6 +235,8 @@ internal static partial class Program
         private readonly HttpMessageInvoker _forward = new(inner, false);
         private readonly HashSet<string> _metadataIds = metadataIds.ToHashSet(StringComparer.Ordinal);
         private int _deletes;
+        private int _firstClaimed;
+        internal TaskCompletionSource ReleaseFirst { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int MaximumDeletes;
         internal int MetadataReads;
         internal int MetadataPages;
@@ -248,7 +262,13 @@ internal static partial class Program
                 do { maximum = MaximumDeletes; }
                 while (active > maximum && Interlocked.CompareExchange(ref MaximumDeletes, active, maximum) != maximum);
                 if (active == 4) FourDeletes.TrySetResult();
-                try { await ReleaseDeletes.Task.WaitAsync(token); return await _forward.SendAsync(request, token); }
+                try
+                {
+                    if (Interlocked.Exchange(ref _firstClaimed, 1) == 0)
+                        await Task.WhenAny(ReleaseFirst.Task, ReleaseDeletes.Task).WaitAsync(token);
+                    else await ReleaseDeletes.Task.WaitAsync(token);
+                    return await _forward.SendAsync(request, token);
+                }
                 finally { Interlocked.Decrement(ref _deletes); }
             }
             if (Enabled && request.Method == HttpMethod.Get && path.EndsWith("/channels/root-thread/messages", StringComparison.Ordinal))

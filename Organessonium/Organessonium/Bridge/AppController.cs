@@ -3752,7 +3752,7 @@ public sealed partial class AppController : IAsyncDisposable
         await _bridge.CallAsync("_onAppsRemoved", deleted);
     }
 
-    private async Task<int> DeleteLibraryEntriesAsync(AppRegistry registry, LibraryMutation job, CancellationToken token)
+    private async Task<int> DeleteLibraryEntriesAsync(AppRegistry registry, LibraryMutation job, LibraryStatistics? baseline, CancellationToken token)
     {
         await using var serialBatch = registry.BeginSerialBatch();
         var selected = job.Changes.Select(change => change.Source).ToList();
@@ -3780,11 +3780,22 @@ public sealed partial class AppController : IAsyncDisposable
         var failed = 0;
         var deleted = new ConcurrentBag<AppEntry>();
         var cleanups = new ConcurrentBag<StorageCleanupRecord>();
+        long removedBytes = 0;
+        var confirmed = 0;
+        async Task ReportDeletionAsync(string stage, int done, int total, int folders = 0)
+        {
+            await ReportLibraryOperationAsync(job.OperationId, stage, done, total);
+            if (baseline == null || _loggingOut || !ReferenceEquals(registry, _registry)) return;
+            // Intermediate values are display-only. The serial already excludes the whole selection.
+            await SendLibraryStatisticsAsync(new LibraryStatistics(
+                Math.Max(0, baseline.FileCount - Volatile.Read(ref confirmed)),
+                Math.Max(0, baseline.FolderCount - folders),
+                Math.Max(0, baseline.TotalBytes - Interlocked.Read(ref removedBytes))));
+        }
         if (plan.Files.Count > 0)
         {
             var remaining = plan.Files.Where(file => !verified.ContainsKey(file.MetadataMessageId)).ToList();
             foreach (var source in await registry.FindLibraryDeletionSourcesAsync(remaining, token)) verified[source.Key] = source.Value;
-            var confirmed = 0;
             long lastProgress = 0;
             await ReportLibraryOperationAsync(job.OperationId, "delete", 0, plan.Files.Count);
             var mappings = _store.LoadFolderIndexMappings();
@@ -3809,11 +3820,12 @@ public sealed partial class AppController : IAsyncDisposable
                     }
                     else await registry.RemoveCachedDeletedLibraryFileAsync(file, cancellation);
                     deleted.Add(file);
+                    Interlocked.Add(ref removedBytes, FileVersioning.StorageBytes(live?.Entry ?? file));
                     var count = Interlocked.Increment(ref confirmed);
                     var now = Environment.TickCount64;
                     var last = Interlocked.Read(ref lastProgress);
                     if (count == plan.Files.Count || (now - last >= 250 && Interlocked.CompareExchange(ref lastProgress, now, last) == last))
-                        await ReportLibraryOperationAsync(job.OperationId, "delete", Volatile.Read(ref confirmed), plan.Files.Count);
+                        await ReportDeletionAsync("delete", Volatile.Read(ref confirmed), plan.Files.Count);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
                 catch (Microsoft.Data.Sqlite.SqliteException error) when (error.SqliteErrorCode is 5 or 6) { throw; }
@@ -3835,7 +3847,7 @@ public sealed partial class AppController : IAsyncDisposable
                 {
                     await registry.DeleteEntryAsync(folder, token, synchronizeSerials: false, allowMissing: true);
                     deleted.Add(folder);
-                    await ReportLibraryOperationAsync(job.OperationId, "folders", ++confirmedFolders, plan.Folders.Count);
+                    await ReportDeletionAsync("folders", ++confirmedFolders, plan.Folders.Count, confirmedFolders);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception error)
@@ -5063,7 +5075,21 @@ public sealed partial class AppController : IAsyncDisposable
         CancellationToken token)
     {
         var folder = AppEntry.Folder(PathRules.CleanFileName(name), parentPath);
-        folder.ParentFolderId = FolderIdForPath(all, parentPath);
+        var childPath = PathRules.ChildPath(folder);
+        await AwaitFolderCreationAsync(childPath);
+        var parentId = FolderIdForPath(all, parentPath) ?? (PathRules.Normalize(parentPath) == "/"
+            ? AppRegistry.RootFolderId : throw new InvalidOperationException("Pasta de destino indisponível."));
+        folder.ParentFolderId = parentId;
+        var existing = all.Concat(CurrentLocalEntries()).FirstOrDefault(entry =>
+            entry.Type == "folder" && !string.IsNullOrEmpty(entry.FolderId) &&
+            !string.IsNullOrEmpty(entry.MetadataMessageId) &&
+            string.Equals(entry.ParentFolderId ?? AppRegistry.RootFolderId, parentId, StringComparison.OrdinalIgnoreCase) &&
+            entry.Name.Equals(folder.Name, StringComparison.OrdinalIgnoreCase));
+        if (existing != null)
+        {
+            ReplaceLocalEntry(all, existing);
+            return existing;
+        }
         await registry.AddEntryAsync(folder, token, synchronizeSerials: false);
         ReplaceLocalEntry(all, folder);
         var visibleEntries = CurrentLocalEntries();

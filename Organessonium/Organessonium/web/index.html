@@ -174,8 +174,10 @@
             <div id="files-list" class="files-list hidden" role="table"></div>
             <div id="empty-state" class="empty-state hidden">
                 <span data-icon="upload" data-size="64"></span>
+                <span id="empty-filter-icon" class="hidden" data-icon="search" data-size="52"></span>
                 <p id="empty-title">Nenhum arquivo aqui</p>
                 <small id="empty-help">Arraste arquivos ou clique em "Enviar"</small>
+                <button id="reset-empty-filters" class="hidden" type="button"></button>
             </div>
         </main>
 
@@ -524,6 +526,7 @@
         <button data-folder-color="#FFB74D" style="--swatch:#FFB74D" title="Laranja"></button>
         <button id="ctx-folder-color-custom" class="ctx-color-custom" title="Cor personalizada"><span data-icon="add" data-size="15"></span></button>
     </div>
+    <div id="ctx-pending" class="ctx-item hidden" role="status"></div>
     <div id="ctx-item-sep" class="ctx-sep"></div>
     <button id="ctx-new-folder"    class="ctx-item"><span data-icon="create_new_folder" data-size="17"></span> <span id="ctx-new-folder-text">Nova pasta</span></button>
     <button id="ctx-upload"        class="ctx-item"><span data-icon="upload"            data-size="17"></span> <span id="ctx-upload-text">Enviar</span></button>

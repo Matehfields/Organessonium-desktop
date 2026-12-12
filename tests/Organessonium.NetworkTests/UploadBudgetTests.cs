@@ -133,7 +133,10 @@ internal static partial class Program
             await view.ExecuteScriptAsync("window._opsUploadFileProgress('finished',1,'done',100,'Concluído');window._opsTransferMetrics('finished','upload',1,2,49000000,50000000,2,49000000);");
             await Check("$('ops-title').textContent==='Uploads concluídos 2/2'&&$('op-percent-finished').textContent==='100%'&&$('op-file-percent-finished-1').textContent==='100%'", "o lote concluído ficou abaixo de 100% com métricas atrasadas");
             await view.ExecuteScriptAsync("window._opsUploadBatch('eta-wall',Array(100).fill('image.jpg'));window._opsTransferMetrics('eta-wall','upload',0,100,0,100000000,0,0)");
+            await view.ExecuteScriptAsync("window._opsUploadBatch('large-eta',Array(8373).fill('photo.jpg'));window._opsTransferMetrics('large-eta','upload',0,8373,0,73*1024**3,0,0)");
             await Task.Delay(1100);
+            await view.ExecuteScriptAsync("window._opsTransferMetrics('large-eta','upload',19,8373,6*1024**3,73*1024**3,1,22600000)");
+            await Check("$('op-eta-large-eta').classList.contains('hidden')", "a rajada inicial gerou uma previsão para o lote inteiro");
             await view.ExecuteScriptAsync("window._opsTransferMetrics('eta-wall','upload',10,100,90000000,100000000,2,400000000)");
             await Check("parseInt(document.getElementById('op-eta-eta-wall').textContent.match(/(\\d+) s/)[1],10)>=8", "a ETA usou somente a transmissão e ignorou os arquivos ainda não concluídos");
             await view.ExecuteScriptAsync("window._opsUpdate('eta-wall','paused','Pausado')");

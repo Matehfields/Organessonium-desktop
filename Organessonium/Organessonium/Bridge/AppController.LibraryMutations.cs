@@ -201,6 +201,7 @@ public sealed partial class AppController
 
     private static string? LibraryOperationType(LibraryMutationKind kind) => kind switch
     {
+        LibraryMutationKind.CreateFolder => "createFolder",
         LibraryMutationKind.Move => "move",
         LibraryMutationKind.Rename => "rename",
         LibraryMutationKind.Trash => "trash",
@@ -252,6 +253,7 @@ public sealed partial class AppController
                     }
                     if (job.Kind == LibraryMutationKind.CreateFolder)
                     {
+                        await ReportLibraryOperationAsync(job.OperationId, "creating");
                         var folder = await registry.CreateQueuedFolderAsync(job, () => SaveLibraryMutations(session), token);
                         completed.Add(folder);
                         var latest = CurrentLocalEntries();
@@ -261,10 +263,16 @@ public sealed partial class AppController
                     else if (job.Kind == LibraryMutationKind.Delete)
                     {
                         await ReportLibraryOperationAsync(job.OperationId, "index");
+                        var baseline = job.SerialPublished ? null : _store.LoadLibraryStatistics();
                         await registry.PublishPendingDeletionSerialsAsync(job, () => SaveLibraryMutations(session), token);
                         lock (_localStatisticsSync) _localStatisticsRevision++;
-                        await Task.Run(() => PublishLibraryFileCountAsync(registry, cachedOnly: true), token);
-                        var failed = await DeleteLibraryEntriesAsync(registry, job, token);
+                        int failed;
+                        try { failed = await DeleteLibraryEntriesAsync(registry, job, baseline, token); }
+                        finally
+                        {
+                            if (!token.IsCancellationRequested)
+                                await Task.Run(() => PublishLibraryFileCountAsync(registry, cachedOnly: true), token);
+                        }
                         if (failed > 0)
                         {
                             foreach (var change in job.Changes.DistinctBy(change => change.Source.ParentFolderId))

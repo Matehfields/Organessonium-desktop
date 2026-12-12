@@ -225,6 +225,8 @@ const I18N = {
         customFolderColor:'Cor personalizada', colorHex:'Hexadecimal', colorRgb:'RGB', colorApply:'Aplicar',
         moveTo:'Mover para...', moveHere:'Mover aqui',
         renameTitle:'Renomear', renameName:'Nome',
+        noMatches:'Nenhum resultado encontrado', filterHint:'Ajuste os filtros para ver outros itens.', resetFilters:'Limpar filtros',
+        creatingFolder:'Criando pasta', folderPending:'Aguardando confirmação do servidor', folderReady:'Pasta sincronizada',
         emptyTitle:'Nenhum arquivo aqui', emptyHelp:'Arraste arquivos ou clique em "Enviar"',
         loaded:v => 'OK ' + v.count + ' arquivo(s).', storageUsed:v => v.size + ' utilizados',
         zoomOut:'Diminuir zoom', zoomIn:'Aumentar zoom', fitToScreen:'Ajustar a tela', close:'Fechar',
@@ -404,6 +406,8 @@ const I18N = {
         customFolderColor:'Custom color', colorHex:'Hexadecimal', colorRgb:'RGB', colorApply:'Apply',
         moveTo:'Move to...', moveHere:'Move here',
         renameTitle:'Rename', renameName:'Name',
+        noMatches:'No results found', filterHint:'Adjust the filters to see other items.', resetFilters:'Clear filters',
+        creatingFolder:'Creating folder', folderPending:'Waiting for server confirmation', folderReady:'Folder synchronized',
         emptyTitle:'No files here', emptyHelp:'Drop files or click "Upload"',
         loaded:v => 'OK ' + v.count + ' file(s).', storageUsed:v => v.size + ' used',
         zoomOut:'Zoom out', zoomIn:'Zoom in', fitToScreen:'Fit to screen', close:'Close',
@@ -614,6 +618,12 @@ const TYPE_FILTER_LABEL_KEYS = {
     documents:'filterDocuments', archives:'filterArchives', other:'filterOther'
 };
 const DATE_FILTER_LABEL_KEYS = { all:'filterAnyDate', today:'filterToday', '7':'filterLast7Days', '30':'filterLast30Days' };
+
+$('reset-empty-filters').addEventListener('click', () => {
+    typeFilter = dateFilter = 'all';
+    updateFilterLabels();
+    render();
+});
 
 function updateFilterLabels() {
     const typeLabel = $('type-filter-label');
@@ -2551,7 +2561,7 @@ window._opsClearTransferFailure = transferId => {
 
 function operationIcon(type) {
     return {upload:'upload','folder-preparation':'create_new_folder',delete:'delete',cleanup:'delete',move:'drive_file_move',
-        rename:'edit',trash:'delete',restore:'restore_from_trash',releaseStorage:'delete_sweep'}[type] || 'download';
+        createFolder:'create_new_folder',rename:'edit',trash:'delete',restore:'restore_from_trash',releaseStorage:'delete_sweep'}[type] || 'download';
 }
 
 window._opsAdd = (id, type, name) => {
@@ -2852,10 +2862,10 @@ window._opsLibraryProgress = (id, stage, done, total) => {
     if (!item || uploadTerminalStates.has(item.dataset.opStatus)) return;
     if (stage === 'done') {
         item.setAttribute('aria-busy', 'false');
-        window._opsUpdate(id, 'done', done > 0 ? `${t('libraryReleased')} · ${done}/${total}` : t('libraryDone'));
+        window._opsUpdate(id, 'done', done > 0 ? `${t('libraryReleased')} · ${done}/${total}` : t(item.dataset.opType === 'createFolder' ? 'folderReady' : 'libraryDone'));
         return;
     }
-    const label = {queued:'libraryQueued',prepare:'libraryPreparing',index:'libraryIndex',metadata:'libraryMetadata',
+    const label = {creating:'folderPending',queued:'libraryQueued',prepare:'libraryPreparing',index:'libraryIndex',metadata:'libraryMetadata',
         move:'libraryMoved',delete:'libraryDeleted',folders:'libraryFoldersDeleted',cleanup:'libraryReleased',
         cleanupWaiting:'libraryCleanupWaiting',retry:'libraryRetry',network:'libraryNetwork'}[stage];
     const waiting = ['queued','cleanupWaiting','retry','network'].includes(stage);
@@ -2954,7 +2964,9 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
     const completed = Math.max(Number(item.dataset.batchCompleted) || 0, Number(item.dataset.metricCompleted) || 0, Number(completedItems) || 0);
     state.etaSamples ||= [];
     state.etaSamples.push([now,bytes,completed]);
-    while (state.etaSamples.length > 1 && state.etaSamples[1][0] <= now - 60000) state.etaSamples.shift();
+    const largeBatch = direction === 'upload' && totalItems >= 256;
+    const etaWindow = largeBatch ? 300000 : 60000;
+    while (state.etaSamples.length > 1 && state.etaSamples[1][0] <= now - etaWindow) state.etaSamples.shift();
     const etaBaseline = state.etaSamples[0];
     const wallSeconds = (now - etaBaseline[0]) / 1000;
     const logicalRate = wallSeconds >= 1 ? Math.max(0,bytes - etaBaseline[1]) / wallSeconds : 0;
@@ -2980,7 +2992,8 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
         const payloadEta = payloadRate > 0 && remaining > 0 ? remaining / payloadRate : 0;
         const publicationEta = direction === 'upload' && Number(totalItems) > 1 && completedRate > 0
             ? Math.max(0,Number(totalItems) - completed) / completedRate : 0;
-        const etaSeconds = Math.max(payloadEta,publicationEta);
+        const sampling = largeBatch && (wallSeconds < 20 || completedRate === 0 || (remaining > 0 && !logicalRate));
+        const etaSeconds = sampling ? 0 : Math.max(payloadEta,publicationEta);
         etaEl.textContent = item.dataset.opStatus === 'active' && !item.dataset.batchPhase && etaSeconds > 0
             ? t('transferEta', { eta:formatTransferEta(etaSeconds) })
             : '';
@@ -3082,7 +3095,7 @@ function formatTransferEta(seconds) {
 function opTypeTitle(type) {
     if (type === 'cleanup') return t('cleanupProgress');
     if (type === 'folder-preparation') return t('creatingUploadFolders');
-    const libraryTitle = {delete:'deleteProgress',move:'moveProgress',rename:'renameProgress',trash:'trashProgress',
+    const libraryTitle = {createFolder:'creatingFolder',delete:'deleteProgress',move:'moveProgress',rename:'renameProgress',trash:'trashProgress',
         restore:'restoreProgress',releaseStorage:'releaseStorageProgress'}[type];
     if (libraryTitle) return t(libraryTitle);
     return type === 'upload'
@@ -6865,7 +6878,10 @@ function configureContextMenu(mode, app = null) {
     showCtxPart('ctx-folder-colors', isItem && !inTrash && isFolder && !!app.metadataMessageId);
     showCtxPart('ctx-restore', inTrash && !!app.metadataMessageId);
     showCtxPart('ctx-delete', isItem && !!app.metadataMessageId);
-    showCtxPart('ctx-item-sep', isItem);
+    const pending = isFolder && (app.pendingCreation || (!app.metadataMessageId && !app.threadId));
+    showCtxPart('ctx-item-sep', isItem && !pending);
+    showCtxPart('ctx-pending', pending);
+    if (pending) $('ctx-pending').textContent = t('folderPending');
 
     showCtxPart('ctx-new-folder', activeLibraryView !== 'trash' && (mode === 'background' || isFilesTab));
     showCtxPart('ctx-upload', activeLibraryView !== 'trash' && (mode === 'background' || isFilesTab));
@@ -6903,7 +6919,8 @@ function positionContextMenu(x, y, animate = false) {
     const py = Math.max(4, Math.min(window.innerHeight - h - 4, y));
     ctxMenu.style.left = px + 'px';
     ctxMenu.style.top = py + 'px';
-    ctxMenu.style.transformOrigin = (px < x ? 'right' : 'left') + ' ' + (py < y ? 'bottom' : 'top');
+    ctxMenu.style.transformOrigin = `${x-px}px ${y-py}px`;
+    ctxMenu.style.setProperty('--menu-inset', py < y ? '52% 0 0 0' : '0 0 52% 0');
     if (animate) {
         ctxMenu.classList.remove('ctx-menu-enter');
         void ctxMenu.offsetWidth;
@@ -7093,8 +7110,13 @@ function render() {
         filesGrid.replaceChildren(); filesList.replaceChildren();
         emptyState.classList.remove('hidden');
         emptyState.classList.toggle('folder-loading', loadingFolder);
-        $('empty-title').textContent = loadingFolder ? t('loading') : t('emptyTitle');
-        $('empty-help').textContent = loadingFolder ? '' : t(activeLibraryView === 'trash' ? 'trashEmptyHelp' : 'emptyHelp');
+        const filtered = !loadingFolder && (typeFilter !== 'all' || dateFilter !== 'all');
+        emptyState.firstElementChild.classList.toggle('hidden', filtered);
+        $('empty-filter-icon').classList.toggle('hidden', !filtered);
+        $('reset-empty-filters').classList.toggle('hidden', !filtered);
+        $('reset-empty-filters').textContent = t('resetFilters');
+        $('empty-title').textContent = loadingFolder ? t('loading') : t(filtered ? 'noMatches' : 'emptyTitle');
+        $('empty-help').textContent = loadingFolder ? '' : t(filtered ? 'filterHint' : activeLibraryView === 'trash' ? 'trashEmptyHelp' : 'emptyHelp');
         return;
     }
     emptyState.classList.add('hidden');

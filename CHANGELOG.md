@@ -8,6 +8,9 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+- Menus com abertura animada, filtros sem resultado com opção de limpeza e progresso de criação de pastas.
+- Reutilização de pastas no upload, estimativa mais estável em lotes grandes e atualização gradual dos totais durante a exclusão.
+
 ## [1.1.0] - 2026-12-09
 
 ### Build 16
