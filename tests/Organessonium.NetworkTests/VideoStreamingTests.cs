@@ -130,8 +130,7 @@ internal static partial class Program
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
-        var pressureBytes = AppMemoryBudget.AdmissionBytes - AppMemoryBudget.CommittedBytes() -
-            2L * DiscordLimits.AttachmentBytes - 8L * 1024 * 1024;
+        var pressureBytes = AppMemoryBudget.AdmissionBytes - AppMemoryBudget.CommittedBytes() - 8L * 1024 * 1024;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var pressure = await RamUploadBudget.ReserveExternalBytesAsync(pressureBytes, 0, timeout.Token);
         using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))

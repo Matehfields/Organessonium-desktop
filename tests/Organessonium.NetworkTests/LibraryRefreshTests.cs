@@ -135,8 +135,8 @@ internal static partial class Program
                     await view.CoreWebView2.ExecuteScriptAsync("""
                         (async()=>{
                             const main=document.getElementById('main-area'),r=main.getBoundingClientRect(),h=main.querySelector('.content-header').getBoundingClientRect();
-                            main.dispatchEvent(new MouseEvent('mousedown',{button:0,clientX:r.left+10,clientY:h.bottom+25,bubbles:true}));
-                            document.dispatchEvent(new MouseEvent('mousemove',{clientX:r.right+150,clientY:r.bottom+150,bubbles:true}));
+                            main.dispatchEvent(new PointerEvent('pointerdown',{pointerId:1,isPrimary:true,buttons:1,button:0,clientX:r.left+10,clientY:h.bottom+25,bubbles:true}));
+                            document.dispatchEvent(new PointerEvent('pointermove',{pointerId:1,isPrimary:true,buttons:1,clientX:r.right+150,clientY:r.bottom+150,bubbles:true}));
                             window.__clipError='';
                             const checkClip=()=>{
                                 const s=marqueeSurfaceBounds(),q=document.querySelector('.selection-rect').getBoundingClientRect();
@@ -144,9 +144,9 @@ internal static partial class Program
                             };
                             for(let i=0;i<35;i++){await new Promise(requestAnimationFrame);checkClip();}
                             window.__selectionVisible=selectedKeys.size>0&&!document.getElementById('selection-bar').classList.contains('hidden');
-                            document.dispatchEvent(new MouseEvent('mousemove',{clientX:r.left-100,clientY:r.top-100,bubbles:true}));
+                            document.dispatchEvent(new PointerEvent('pointermove',{pointerId:1,isPrimary:true,buttons:1,clientX:r.left-100,clientY:r.top-100,bubbles:true}));
                             for(let i=0;i<35;i++){await new Promise(requestAnimationFrame);checkClip();}
-                            document.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+                            document.dispatchEvent(new PointerEvent('pointerup',{pointerId:1,isPrimary:true,bubbles:true}));
                             main.scrollTop=0;
                             window.__dragged=true;
                         })()

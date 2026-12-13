@@ -13,6 +13,9 @@ public sealed partial class ForumDownloader
     private const long DownloadCheckpointBytes = 384L * 1024 * 1024;
     private static readonly TimeSpan DownloadCheckpointInterval = TimeSpan.FromSeconds(8);
 
+    private static Task<IDisposable> ReserveDownloadMemoryAsync(long bytes, bool preview, CancellationToken token) =>
+        preview ? RamUploadBudget.ReserveExternalBytesAsync(bytes, bytes, token) : RamUploadBudget.ReserveBytesAsync(bytes, token);
+
     private static async Task<FileInfo?> RecoverFinalizedDownloadAsync(TransferState state, AppEntry entry,
         Action<string> status, Action<DownloadProgress>? progress, CancellationToken token)
     {
@@ -40,8 +43,9 @@ public sealed partial class ForumDownloader
         Action<string> status, CancellationToken token, Action<DownloadProgress>? progress,
         EncryptedPayloadContext? encryption = null, long expectedLength = -1, PayloadChecksums? checksums = null,
         TransferState? checkpoint = null, TransferManager? manager = null, string? identity = null,
-        PartDiscovery? discovery = null)
+        PartDiscovery? discovery = null, bool preview = false)
     {
+        preview |= _previewDownload;
         var knownParts = new ConcurrentDictionary<int, Part>(parts.ToDictionary(part => part.Index));
         var references = discovery?.References ?? parts;
         var layout = new DownloadFileLayout(parts.Select(part => (part.Index, part.Size)), encryption != null,
@@ -159,7 +163,7 @@ public sealed partial class ForumDownloader
                                 await SaveCheckpointAsync(token);
                         }
                         finally { checkpointGate.Release(); }
-                    }, completed, encryption, checksums, totalLength);
+                    }, completed, encryption, checksums, totalLength, preview);
                 }
                 finally
                 {
@@ -172,6 +176,7 @@ public sealed partial class ForumDownloader
                 layout.Validate(checksums);
 
                 var reportVerification = BeginDownloadVerification(layout.Length, status, progress);
+                using var verificationMemory = await ReserveDownloadMemoryAsync(DownloadBufferSize, preview, token);
                 var verified = await file.VerifyAsync(state.Chunks, checksums, reportVerification, token);
                 if (verified.Invalid.Count != 0)
                 {
@@ -239,13 +244,19 @@ public sealed partial class ForumDownloader
                     throw new InvalidDataException("Os intervalos do checkpoint foram alterados.");
                 var digest = checksums?.Chunks[part.Index] ?? old?.Sha256;
                 var checkExisting = existed && old?.Downloaded == true;
-                var reusedPartial = checkExisting && await file.MatchesAsync(region, digest, token, OnResumeBytesRead);
-                if (checkExisting && --remainingToCheck == 0) ReportResumeProgress(complete: true);
+                var reusedPartial = false;
+                if (checkExisting)
+                {
+                    using var verificationMemory = await ReserveDownloadMemoryAsync(DownloadBufferSize, preview, token);
+                    reusedPartial = await file.MatchesAsync(region, digest, token, OnResumeBytesRead);
+                    if (--remainingToCheck == 0) ReportResumeProgress(complete: true);
+                }
                 var valid = reusedPartial;
                 if (!valid && !string.IsNullOrWhiteSpace(old?.TempChunkPath) &&
                     PartialDownloadFile.IsDigest(digest) && File.Exists(old.TempChunkPath) &&
                     new FileInfo(old.TempChunkPath).Length == region.Length)
                 {
+                    using var verificationMemory = await ReserveDownloadMemoryAsync(2L * DownloadBufferSize, preview, token);
                     using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     var buffer = new byte[DownloadBufferSize];
                     try

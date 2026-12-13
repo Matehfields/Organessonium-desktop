@@ -176,6 +176,12 @@ internal sealed class Program(HostContext context)
                     if (_ready && _controller.HasSession && !_preview)
                         await _controller.UploadDroppedPathsAsync(message.GetProperty("paths").Deserialize<string[]>() ?? []);
                     break;
+                case "clipboardPaths":
+                    if (_ready && _controller.HasSession && !_preview)
+                        await _controller.PasteClipboardPathsAsync(message.GetProperty("requestId").GetString() ?? "",
+                            message.GetProperty("destination").GetString() ?? "",
+                            message.GetProperty("paths").Deserialize<string[]>() ?? []);
+                    break;
                 case "close": await CloseAsync(message.GetProperty("exit").GetBoolean()); break;
                 case "sync": _sync.RequestAll(true); break;
                 case "pauseSync": _sync.Pause(message.GetProperty("paused").GetBoolean()); break;
@@ -219,6 +225,7 @@ internal sealed class Program(HostContext context)
 
     private void Navigate(string page)
     {
+        _controller.DisableWorkspaceFileInput();
         SetPreviewVisible(false);
         _ready = false;
         Send(new { kind = "navigate", page });

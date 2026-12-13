@@ -44,6 +44,8 @@ public sealed class AppSettings
 
     [JsonPropertyName("downloadThreads")]
     public int DownloadThreads { get; set; } = 4;
+    public bool ForceDownloadParallelism { get; set; }
+    public int EffectiveDownloadThreads => ForceDownloadParallelism ? 16 : Math.Clamp(DownloadThreads, 1, 16);
 
     [JsonPropertyName("uploadThreads")]
     public int UploadThreads { get; set; } = 4;
@@ -134,6 +136,7 @@ public sealed class AppSettings
             CardSize = CardSize,
             Language = Language,
             DownloadThreads = DownloadThreads,
+            ForceDownloadParallelism = ForceDownloadParallelism,
             UploadThreads = UploadThreads,
             ForceUploadParallelism = ForceUploadParallelism,
             PreviewThreads = PreviewThreads,

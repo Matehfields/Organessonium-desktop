@@ -54,9 +54,10 @@ public sealed partial class ForumDownloader
     private readonly Func<HttpClient> _downloadClientFactory;
     private readonly MetadataService _metadata;
     private readonly StorageReadContext? _storageReads;
+    private readonly bool _previewDownload;
 
     public ForumDownloader(DiscordApiClient discord, AppSettings settings, EncryptionService encryption, Func<HttpClient>? downloadClientFactory = null,
-        StorageReadContext? storageReads = null)
+        StorageReadContext? storageReads = null, bool previewDownload = false)
     {
         _discord = discord;
         _settings = settings;
@@ -64,6 +65,7 @@ public sealed partial class ForumDownloader
         _metadata = new MetadataService(MetadataCodec.ForEncryption(encryption));
         _downloadClientFactory = downloadClientFactory ?? (() => NetworkConfig.Current.CreateAttachmentClient());
         _storageReads = storageReads;
+        _previewDownload = previewDownload;
     }
 
     private DiscordMessageDto DecodeReference(DiscordMessageDto message)
@@ -253,7 +255,7 @@ public sealed partial class ForumDownloader
             onProgress,
             EncryptionContext(entry, EncryptedPayloadRoles.Video480p),
             entry.VideoPreviewSizeBytes,
-            entry.VideoPreviewChunkReferences);
+            entry.VideoPreviewChunkReferences, preview: true);
     }
 
     public async Task<FileInfo?> DownloadPreviewAndAssembleAsync(
@@ -272,7 +274,7 @@ public sealed partial class ForumDownloader
         if (parts.Count == 0) return null;
         var firstName = parts[0].Name;
         var name = Regex.IsMatch(firstName, @".*\.\d{3}$") ? Regex.Replace(firstName, @"\.\d{3}$", "") : firstName;
-        return await DownloadDirectAsync(parts, destDir, name, _ => { }, cancellationToken, onProgress);
+        return await DownloadDirectAsync(parts, destDir, name, _ => { }, cancellationToken, onProgress, preview: true);
     }
     public async Task<byte[]?> DownloadPreviewBytesAsync(
         string threadId,
@@ -886,7 +888,8 @@ public sealed partial class ForumDownloader
     private async Task<FileInfo> DownloadMessagePartsAsync(string threadId, IReadOnlyList<string> messageIds,
         string outputName, DirectoryInfo destDir, Action<string> onProgress, CancellationToken cancellationToken,
         Action<DownloadProgress>? onDetailedProgress = null, EncryptedPayloadContext? encryption = null,
-        long expectedPlaintextLength = -1, IReadOnlyList<ChunkReference>? chunkReferences = null, PayloadChecksums? checksums = null)
+        long expectedPlaintextLength = -1, IReadOnlyList<ChunkReference>? chunkReferences = null, PayloadChecksums? checksums = null,
+        bool preview = false)
     {
         await using var discovery = expectedPlaintextLength < 0 ? null : new PartDiscovery(this, threadId,
             messageIds, "", chunkReferences, cancellationToken);
@@ -896,7 +899,7 @@ public sealed partial class ForumDownloader
         if (parts.Count == 0) throw new InvalidDataException("O arquivo não contém chunks para baixar.");
         return await DownloadDirectAsync(parts, destDir, string.IsNullOrWhiteSpace(outputName) ? parts[0].Name : outputName,
             onProgress, cancellationToken, onDetailedProgress, encryption?.WithChunkCount(discovery?.References.Count ?? parts.Count),
-            expectedPlaintextLength, checksums, discovery: discovery);
+            expectedPlaintextLength, checksums, discovery: discovery, preview: preview);
     }
     private static bool IsPreviewMessage(string? content)
     {
@@ -966,7 +969,8 @@ public sealed partial class ForumDownloader
         long initialDownloadedBytes = 0,
         EncryptedPayloadContext? encryption = null,
         PayloadChecksums? checksums = null,
-        long totalLength = -1)
+        long totalLength = -1,
+        bool preview = false)
     {
         if (partCount == 0)
         {
@@ -979,8 +983,9 @@ public sealed partial class ForumDownloader
         var totalBytes = totalLength >= 0 ? totalLength : destination.Layout.Length;
         var lastDetailedPercent = -1;
         long lastDetailedReport = 0;
-        var parallelism = Math.Min(Math.Clamp(_settings.DownloadThreads, 1, 16), partCount);
-        using var semaphore = new SemaphoreSlim(parallelism);
+        var parallelism = Math.Min(preview ? Math.Clamp(_settings.DownloadThreads, 1, 16) : _settings.EffectiveDownloadThreads, partCount);
+        using var workers = new AdaptiveUploadGate(parallelism, adaptive: false);
+        using var liveWorkers = preview ? null : DownloadConcurrencyRegistry.Register(workers);
         var tasks = new HashSet<Task>();
         try
         {
@@ -996,13 +1001,13 @@ public sealed partial class ForumDownloader
                         tasks.Remove(completed);
                     }
                 }
-                await semaphore.WaitAsync(cancellationToken);
-                tasks.Add(Task.Run(() => DownloadPartAsync(part)));
+                var worker = await workers.EnterAsync(cancellationToken);
+                tasks.Add(Task.Run(() => DownloadPartAsync(part, worker)));
             }
         }
         finally { await Task.WhenAll(tasks); }
 
-        async Task DownloadPartAsync(Part part)
+        async Task DownloadPartAsync(Part part, AdaptiveUploadGate.Lease worker)
         {
             string digest;
             try
@@ -1016,7 +1021,7 @@ public sealed partial class ForumDownloader
             }
             finally
             {
-                semaphore.Release();
+                worker.Dispose();
             }
 
             // The payload buffers are released. A durability checkpoint must not hold a network slot.
@@ -1046,8 +1051,8 @@ public sealed partial class ForumDownloader
                 {
                     if (encryption != null && (part.Size <= 0 || part.Size > 64L * 1024 * 1024))
                         throw new InvalidDataException("O chunk criptografado excede o limite seguro de memória ou possui tamanho inválido.");
-                    using var reservation = encryption == null ? null : await RamUploadBudget.ReserveBytesAsync(
-                        checked(part.Size * 2 + DownloadBufferSize), cancellationToken);
+                    using var reservation = await ReserveDownloadMemoryAsync(
+                        encryption == null ? DownloadBufferSize : checked(part.Size + logicalLength + DownloadBufferSize), preview, cancellationToken);
                     using var buffers = encryption == null ? null : RamUploadBudget.Pool.Rent(
                         checked((int)logicalLength), checked((int)part.Size), static () => { }, exactSize: true);
                     using var encryptedMemory = buffers?.OpenCiphertextWriteStream();

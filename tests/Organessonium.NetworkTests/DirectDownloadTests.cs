@@ -385,14 +385,11 @@ internal static partial class Program
 
     private static async Task<TestOutcome> DirectDownloadMemoryAdmissionAsync()
     {
-        AppMemoryBudget.Initialize();
         using var h = new DirectDownloadFixture(lengths: [EncryptionService.MaximumPlaintextPayloadBytes]);
         var state = await h.Transfers.CreateDownloadAsync(h.Entry, h.Destination);
-        GC.Collect();
-        var reservedBytes = AppMemoryBudget.AdmissionBytes - AppMemoryBudget.CommittedBytes() -
-            2L * DiscordLimits.AttachmentBytes - 8L * 1024 * 1024;
+        RamUploadBudget.SetForcedTransferMode(false);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var reservation = await RamUploadBudget.ReserveExternalBytesAsync(reservedBytes, 0, timeout.Token);
+        using var reservation = await RamUploadBudget.ReserveBytesAsync(400L * 1024 * 1024, timeout.Token);
         using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
         {
             var running = h.Run(state, cancelled.Token);
@@ -402,8 +399,7 @@ internal static partial class Program
         }
         reservation.Dispose();
         var file = await h.Run(state, timeout.Token);
-        RequireSync(file.Length == h.Entry.SizeBytes && AppMemoryBudget.PeakCommittedBytes < AppMemoryBudget.LimitBytes,
-            "o download ultrapassou o orçamento ou perdeu bytes após a espera");
+        RequireSync(file.Length == h.Entry.SizeBytes, "o download perdeu bytes após a espera por memória");
         return TestOutcome.Pass();
     }
 

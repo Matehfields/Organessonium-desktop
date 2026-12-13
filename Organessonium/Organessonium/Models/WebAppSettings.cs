@@ -50,6 +50,8 @@ public sealed class WebAppSettings
 
     [JsonPropertyName("downloadThreads")]
     public int DownloadThreads { get; set; } = 4;
+    [JsonPropertyName("forceDownloadParallelism")]
+    public bool ForceDownloadParallelism { get; set; }
 
     [JsonPropertyName("uploadThreads")]
     public int UploadThreads { get; set; } = 4;
@@ -114,6 +116,7 @@ public sealed class WebAppSettings
             CardSize = settings.CardSize,
             Language = settings.Language,
             DownloadThreads = settings.DownloadThreads,
+            ForceDownloadParallelism = settings.ForceDownloadParallelism,
             UploadThreads = settings.UploadThreads,
             ForceUploadParallelism = settings.ForceUploadParallelism,
             PreviewThreads = settings.PreviewThreads,

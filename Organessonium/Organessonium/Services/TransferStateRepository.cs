@@ -21,6 +21,7 @@ public sealed class TransferStateRepository
     public DirectoryInfo ActiveDirectory { get; }
     public DirectoryInfo CompletedDirectory { get; }
     public DirectoryInfo FailedDirectory { get; }
+    internal DirectoryInfo ClipboardUploadDirectory => new(Path.Combine(RootDirectory.FullName, "clipboard"));
 
     public async Task SaveActiveAsync(TransferState state, CancellationToken cancellationToken = default)
     {
@@ -108,6 +109,31 @@ public sealed class TransferStateRepository
         }
 
         await DeleteActiveAsync(state.TransferId);
+        if (state.TransferType == TransferTypes.Upload) DeleteClipboardUploadSource(state.SourcePath);
+    }
+
+    internal void DeleteClipboardUploadSource(string sourcePath)
+    {
+        if (string.IsNullOrEmpty(sourcePath)) return;
+        try
+        {
+            var file = new FileInfo(sourcePath);
+            var root = ClipboardUploadDirectory;
+            var stage = file.Directory;
+            if (stage == null || !root.Exists || (root.Attributes & FileAttributes.ReparsePoint) != 0) return;
+            if (string.Equals(stage.FullName, root.FullName, DesktopPaths.Comparison))
+            {
+                if (file.Name.StartsWith("Clipboard-", StringComparison.Ordinal)) TryDelete(file);
+                return;
+            }
+            if (!string.Equals(stage.Parent?.FullName, root.FullName, DesktopPaths.Comparison) ||
+                !Guid.TryParseExact(stage.Name, "N", out _) || !stage.Exists ||
+                (stage.Attributes & FileAttributes.ReparsePoint) != 0) return;
+            TryDelete(file);
+            if (!stage.EnumerateFileSystemInfos().Any()) stage.Delete();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { AppLogger.Error("Transfer.ClipboardCleanup", error); }
     }
 
     private async Task SaveAsync(FileInfo file, TransferState state, CancellationToken cancellationToken)

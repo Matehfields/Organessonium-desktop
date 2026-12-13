@@ -8,6 +8,13 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+- Colagem e arraste de arquivos do sistema na aba Arquivos. Arquivos da biblioteca também podem ser copiados e colados em outra pasta.
+- Conflitos de upload de arquivo único oferecem Cancelar. Prévia em tela cheia exibe a confirmação de download.
+- A configuração inicial avança com Enter e usa os canais padrão para campos personalizados vazios.
+- Uploads e downloads compartilham um orçamento de 512 MiB, ampliado para 1 GiB em modo forçado. Mudar de modo ajusta as próximas partes sem interromper as que já estão em execução.
+- Progresso circular preservado ao pausar e retomar uploads e mensagem dedicada para a Lixeira vazia.
+- Seleção por arraste encerrada ao perder foco ou soltar o ponteiro, com o painel de transferências à frente.
+- Menos trabalho na interface ao receber muitas confirmações de upload.
 - Menus com abertura animada, filtros sem resultado com opção de limpeza e progresso de criação de pastas.
 - Reutilização de pastas no upload, estimativa mais estável em lotes grandes e atualização gradual dos totais durante a exclusão.
 

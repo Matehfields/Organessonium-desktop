@@ -146,12 +146,12 @@ internal static partial class Program
                 (async()=>{
                     const main=document.getElementById('main-area'),bounds=main.getBoundingClientRect();
                     const header=main.querySelector('.content-header').getBoundingClientRect();
-                    main.dispatchEvent(new MouseEvent('mousedown',{button:0,clientX:bounds.left+10,clientY:header.bottom+8,bubbles:true}));
-                    document.dispatchEvent(new MouseEvent('mousemove',{clientX:bounds.right+20,clientY:bounds.bottom+20,bubbles:true}));
+                    main.dispatchEvent(new PointerEvent('pointerdown',{pointerId:1,isPrimary:true,buttons:1,button:0,clientX:bounds.left+10,clientY:header.bottom+8,bubbles:true}));
+                    document.dispatchEvent(new PointerEvent('pointermove',{pointerId:1,isPrimary:true,buttons:1,clientX:bounds.right+20,clientY:bounds.bottom+20,bubbles:true}));
                     main.scrollTop=main.scrollHeight*.6;
                     await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);
-                    document.dispatchEvent(new MouseEvent('mousemove',{clientX:bounds.right+20,clientY:bounds.bottom+20,bubbles:true}));
-                    document.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+                    document.dispatchEvent(new PointerEvent('pointermove',{pointerId:1,isPrimary:true,buttons:1,clientX:bounds.right+20,clientY:bounds.bottom+20,bubbles:true}));
+                    document.dispatchEvent(new PointerEvent('pointerup',{pointerId:1,isPrimary:true,bubbles:true}));
                     window.__marqueeDone=true;
                 })()
                 """);

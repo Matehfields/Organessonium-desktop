@@ -794,6 +794,7 @@ public partial class MainWindow : Window
     {
         if (WebMessagePolicy.IsLocalDocument(e.Uri))
         {
+            _controller?.DisableWorkspaceFileInput();
             return;
         }
 
@@ -1108,8 +1109,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        e.Effects = DragDropEffects.Copy;
         e.Handled = true;
+        if (_controller?.CanAcceptWorkspaceFiles != true)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+        e.Effects = DragDropEffects.Copy;
         if (!_draggingFiles)
         {
             _draggingFiles = true;
@@ -1130,15 +1136,20 @@ public partial class MainWindow : Window
 
     private void OnHostPreviewDrop(object sender, DragEventArgs e)
     {
-        if (_controller == null || !HasDropPaths(e.Data))
+        if (!HasDropPaths(e.Data))
         {
             return;
         }
 
-        e.Effects = DragDropEffects.Copy;
         e.Handled = true;
         _draggingFiles = false;
         _ = _bridge?.CallAsync("_onDragLeave");
+        if (_controller?.CanAcceptWorkspaceFiles != true)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+        e.Effects = DragDropEffects.Copy;
 
         var files = ExtractDropPaths(e.Data);
         if (files.Count > 0)
@@ -1217,7 +1228,7 @@ public partial class MainWindow : Window
 
     private void StartDroppedUpload(IReadOnlyList<string> paths)
     {
-        if (_controller == null || paths.Count == 0)
+        if (_controller?.CanAcceptWorkspaceFiles != true || paths.Count == 0)
         {
             return;
         }
@@ -1244,6 +1255,7 @@ public partial class MainWindow : Window
         try
         {
             var target = new NativeFileDropTarget(
+                () => _controller?.CanAcceptWorkspaceFiles == true,
                 paths => Dispatcher.BeginInvoke(new Action(() => StartDroppedUpload(paths))),
                 active => Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -1428,12 +1440,14 @@ public partial class MainWindow : Window
     [ComVisible(true)]
     private sealed class NativeFileDropTarget : IDropTarget
     {
+        private readonly Func<bool> _canAccept;
         private readonly Action<IReadOnlyList<string>> _onDrop;
         private readonly Action<bool> _onDragState;
         private bool _acceptsFiles;
 
-        public NativeFileDropTarget(Action<IReadOnlyList<string>> onDrop, Action<bool> onDragState)
+        public NativeFileDropTarget(Func<bool> canAccept, Action<IReadOnlyList<string>> onDrop, Action<bool> onDragState)
         {
+            _canAccept = canAccept;
             _onDrop = onDrop;
             _onDragState = onDragState;
         }
@@ -1443,14 +1457,15 @@ public partial class MainWindow : Window
             var format = new ComTypes.FORMATETC { cfFormat = CfHdrop, dwAspect = ComTypes.DVASPECT.DVASPECT_CONTENT,
                 lindex = -1, tymed = ComTypes.TYMED.TYMED_HGLOBAL };
             _acceptsFiles = dataObject.QueryGetData(ref format) == SOk;
-            effect = _acceptsFiles ? DropEffectCopy : 0;
-            _onDragState(_acceptsFiles);
+            var accepted = _acceptsFiles && _canAccept();
+            effect = accepted ? DropEffectCopy : 0;
+            _onDragState(accepted);
             return SOk;
         }
 
         public int DragOver(int keyState, NativePoint point, ref int effect)
         {
-            effect = _acceptsFiles ? DropEffectCopy : 0;
+            effect = _acceptsFiles && _canAccept() ? DropEffectCopy : 0;
             return SOk;
         }
 
@@ -1464,7 +1479,7 @@ public partial class MainWindow : Window
         public int Drop(ComTypes.IDataObject dataObject, int keyState, NativePoint point, ref int effect)
         {
             _onDragState(false);
-            var paths = ExtractOleDropPaths(dataObject);
+            var paths = _acceptsFiles && _canAccept() ? ExtractOleDropPaths(dataObject) : [];
             _acceptsFiles = false;
             effect = paths.Count > 0 ? DropEffectCopy : 0;
             if (paths.Count > 0)

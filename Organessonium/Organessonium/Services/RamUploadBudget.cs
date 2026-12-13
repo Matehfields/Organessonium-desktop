@@ -11,23 +11,43 @@ internal static class RamUploadBudget
     internal static readonly SemaphoreSlim Chunks = new(16 * DiscordLimits.AttachmentsPerMessage, 16 * DiscordLimits.AttachmentsPerMessage);
     internal static readonly SemaphoreSlim Preparation = new(2, 2);
     private const long ManagedAdmissionBytes = 448L * 1024 * 1024;
+    internal const long NormalTransferBytes = 512L * 1024 * 1024;
+    internal const long ForcedTransferBytes = 1024L * 1024 * 1024;
+    private const long ScratchAndPoolBytes = 2L * DiscordLimits.AttachmentBytes + UploadChunkBufferPool.FreeBufferLimit + 16L * 1024 * 1024;
     private static readonly object Sync = new();
     private static long _reserved;
+    private static long _transferLimit = NormalTransferBytes;
+    private static TaskCompletionSource _transferCapacityChanged = NewCapacitySignal();
     private static long _externalNativeReserved, _externalManagedReserved;
     private static int _priorityWaiters;
     private static long _lastCollection;
     private const long DrainAdmissionBytes = AppMemoryBudget.LimitBytes - AppMemoryBudget.NativeHeadroomBytes;
 
+    private static TaskCompletionSource NewCapacitySignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal static void SetForcedTransferMode(bool forced)
+    {
+        lock (Sync)
+        {
+            var limit = forced ? ForcedTransferBytes : NormalTransferBytes;
+            if (limit == _transferLimit) return;
+            _transferLimit = limit;
+            NotifyTransferCapacityChanged();
+        }
+    }
+
+    private static void NotifyTransferCapacityChanged()
+    {
+        var waiting = _transferCapacityChanged;
+        _transferCapacityChanged = NewCapacitySignal();
+        waiting.TrySetResult();
+    }
+
     internal static int PipelineBatchChunks(int partBytes)
     {
         lock (Sync)
         {
-            var pool = Pool.AllocatedBytes;
-            var nativeHeadroom = AppMemoryBudget.AdmissionBytes - Math.Max(0, AppMemoryBudget.CommittedBytes() - pool);
-            var managedHeadroom = ManagedAdmissionBytes - Math.Max(0, GC.GetTotalMemory(false) - pool);
-            // Leave room for a sending batch, its successor and the two plaintext scratch buffers.
-            var chunks = (Math.Min(nativeHeadroom, managedHeadroom) - 2L * DiscordLimits.AttachmentBytes) /
-                (2L * Math.Max(1, partBytes));
+            var chunks = (_transferLimit - ScratchAndPoolBytes) / (2L * Math.Max(1, partBytes));
             return (int)Math.Clamp(chunks, 1, Math.Min(MaxResidentChunks / 2, DiscordLimits.AttachmentsPerMessage));
         }
     }
@@ -35,22 +55,41 @@ internal static class RamUploadBudget
     internal static Task<IDisposable> ReserveAsync(int chunks, CancellationToken token) =>
         ReserveBytesAsync(checked((long)chunks * DiscordLimits.AttachmentBytes), token);
 
-    internal static Task<IDisposable> ReserveBytesAsync(long bytes, CancellationToken token) =>
-        ReserveCoreAsync(bytes, bytes, false, false, token);
+    internal static async Task<IDisposable> ReserveBytesAsync(long bytes, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            Task changed;
+            lock (Sync)
+            {
+                var available = _transferLimit - ScratchAndPoolBytes;
+                if (bytes > available) throw new TransferMemoryPressureException();
+                if (bytes <= available - _reserved)
+                {
+                    _reserved += bytes;
+                    return new Reservation(bytes, bytes, external: false);
+                }
+                changed = _transferCapacityChanged.Task;
+            }
+            await changed.WaitAsync(token).ConfigureAwait(false);
+        }
+    }
 
     internal static Task<IDisposable> ReserveExternalBytesAsync(long nativeBytes, long managedBytes, CancellationToken token,
-        bool priority = false) => ReserveCoreAsync(nativeBytes, managedBytes, true, priority, token);
+        bool priority = false) => ReserveExternalCoreAsync(nativeBytes, managedBytes, priority, token);
 
-    private static async Task<IDisposable> ReserveCoreAsync(long bytes, long managedBytes, bool external, bool priority, CancellationToken token)
+    private static async Task<IDisposable> ReserveExternalCoreAsync(long bytes, long managedBytes, bool priority, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         if (managedBytes < 0 || managedBytes > bytes) throw new ArgumentOutOfRangeException(nameof(managedBytes));
         if (priority) Interlocked.Increment(ref _priorityWaiters);
-        try { return await WaitForReservationAsync(bytes, managedBytes, external, priority, token).ConfigureAwait(false); }
+        try { return await WaitForExternalReservationAsync(bytes, managedBytes, priority, token).ConfigureAwait(false); }
         finally { if (priority) Interlocked.Decrement(ref _priorityWaiters); }
     }
 
-    private static async Task<IDisposable> WaitForReservationAsync(long bytes, long managedBytes, bool external,
+    private static async Task<IDisposable> WaitForExternalReservationAsync(long bytes, long managedBytes,
         bool priority, CancellationToken token)
     {
         var waiting = Stopwatch.StartNew();
@@ -61,30 +100,23 @@ internal static class RamUploadBudget
             lock (Sync)
             {
                 var pool = Pool.AllocatedBytes;
-                var buffers = Math.Max(pool, _reserved + (external ? 0 : bytes) + 2L * DiscordLimits.AttachmentBytes);
-                var nativeExternal = _externalNativeReserved + (external ? bytes : 0);
-                var managedExternal = _externalManagedReserved + (external ? managedBytes : 0);
+                var nativeExternal = _externalNativeReserved + bytes;
+                var managedExternal = _externalManagedReserved + managedBytes;
                 var nativeBaseline = Math.Max(0, AppMemoryBudget.CommittedBytes() - pool);
                 var managedBaseline = Math.Max(0, GC.GetTotalMemory(false) - pool);
-                // Let existing sends drain before new chunks can displace a waiting thumbnail.
-                // The soft target cannot be reclaimed by collecting Chromium/native memory.
-                // Let admitted work drain using the existing hard-limit headroom, while
-                // retaining all reservations and a safety margin for the entire job.
+                // Preview admission retains its own headroom. Transfer buffers have a separate limit.
                 var admission = waiting.Elapsed >= TimeSpan.FromSeconds(2) ? DrainAdmissionBytes : AppMemoryBudget.AdmissionBytes;
                 if ((priority || Volatile.Read(ref _priorityWaiters) == 0) &&
-                    nativeBaseline + buffers + nativeExternal <= admission &&
-                    managedBaseline + buffers + managedExternal <= ManagedAdmissionBytes)
+                    nativeBaseline + nativeExternal <= admission &&
+                    managedBaseline + managedExternal <= ManagedAdmissionBytes)
                 {
-                    if (external) { _externalNativeReserved += bytes; _externalManagedReserved += managedBytes; }
-                    else _reserved += bytes;
-                    return new Reservation(bytes, managedBytes, external);
+                    _externalNativeReserved += bytes;
+                    _externalManagedReserved += managedBytes;
+                    return new Reservation(bytes, managedBytes, external: true);
                 }
-                // A completed payload returns its buffers just before releasing the reservation.
-                // Keep them reusable while payloads drain instead of turning the pool into GC debt.
-                if (_reserved == 0 && _externalNativeReserved == 0 && _externalManagedReserved == 0)
-                    Pool.TrimFreeBuffers();
                 if (_reserved == 0 && _externalNativeReserved == 0 && _externalManagedReserved == 0)
                 {
+                    Pool.TrimFreeBuffers();
                     if (emptySince == 0) emptySince = Environment.TickCount64;
                     if (Environment.TickCount64 - emptySince >= 30_000)
                         throw new TransferMemoryPressureException();
@@ -105,21 +137,26 @@ internal static class RamUploadBudget
         public void Dispose()
         {
             var release = Interlocked.Exchange(ref _bytes, 0);
+            if (release == 0) return;
             lock (Sync)
             {
                 if (external)
                 {
                     _externalNativeReserved -= release;
-                    if (release != 0) _externalManagedReserved -= managedBytes;
+                    _externalManagedReserved -= managedBytes;
                 }
-                else _reserved -= release;
+                else
+                {
+                    _reserved -= release;
+                    NotifyTransferCapacityChanged();
+                }
             }
         }
     }
 }
 
 internal sealed class TransferMemoryPressureException() : System.IO.IOException(
-    "Memória indisponível dentro do limite de 1 GB. Libere memória e retome a transferência.")
+    "Esta etapa excede a memória disponível no limite configurado. Ajuste o modo de transferência e retome.")
 {
     internal static TransferMemoryPressureException? Find(Exception error)
     {

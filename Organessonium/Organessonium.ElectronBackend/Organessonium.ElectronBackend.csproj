@@ -12,7 +12,6 @@
     <AssemblyTitle>Organessônium (backend)</AssemblyTitle>
   </PropertyGroup>
   <ItemGroup>
-    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="536870912" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Discord.Net" Version="3.19.1" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />

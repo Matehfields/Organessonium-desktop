@@ -137,6 +137,7 @@ public sealed partial class AppController : IAsyncDisposable
     private DiscordSession? _session;
     private AppRegistry? _registry;
     private string _currentPath = "/";
+    private bool _workspaceFileInputAllowed;
     private volatile bool _loggingOut;
     private volatile bool _closing;
     private int _unindexedPayloadScanStarted;
@@ -158,6 +159,7 @@ public sealed partial class AppController : IAsyncDisposable
         _onSplashChanged = onSplashChanged ?? (_ => { });
         _downloadClientFactory = downloadClientFactory;
         _transferManager = new TransferManager(new TransferStateRepository(store.TransfersDirectory));
+        ApplyTransferSettings(store.Load());
         _encryption = new EncryptionService(new DefaultEncryptionKeyProvider(), new CustomEncryptionKeyProvider(store));
         var playbackStore = new VideoPlaybackProgressStore(store.DatabasePath);
         playbackStore.Prune();
@@ -174,6 +176,14 @@ public sealed partial class AppController : IAsyncDisposable
     }
 
     public bool HasSession => _session != null;
+
+    internal bool CanAcceptWorkspaceFiles => _workspaceFileInputAllowed && HasSession && !_closing && !_loggingOut &&
+        !IsAtOrUnder(_currentPath, AppRegistry.TrashPath) && !IsAtOrUnder(_currentPath, AppRegistry.SynchronizedRootPath);
+
+    private static bool IsAtOrUnder(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);
+
+    internal void DisableWorkspaceFileInput() => _workspaceFileInputAllowed = false;
 
     public void AttachBridge(WebMessageBridge bridge)
     {
@@ -212,6 +222,7 @@ public sealed partial class AppController : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _closing = true;
+        await DiscardUnfinishedClipboardFileAsync();
         _closeConfirmationResponse?.TrySetResult(false);
         foreach (var request in _recoveryPasswordRequests.Values) request.TrySetResult(null);
         _recoveryPasswordRequests.Clear();
@@ -275,6 +286,17 @@ public sealed partial class AppController : IAsyncDisposable
                 var requestedFolderId = ArgString(args, 1);
                 _currentPath = requestedPath;
                 if (!ArgBool(args, 2, false)) _ = RunAsync(() => LoadFolderAtPathAsync(requestedPath, requestedFolderId));
+                return Task.CompletedTask;
+            case "setWorkspaceFileInput":
+                _workspaceFileInputAllowed = ArgBool(args, 0, false);
+                return Task.CompletedTask;
+            case "pasteLocalFiles": return ReadWindowsClipboardPathsAsync(ArgString(args, 0), ArgString(args, 1));
+            case "beginClipboardFile": case "appendClipboardFile": case "finishClipboardFile": case "cancelClipboardFile":
+                return HandleClipboardFileAsync(method, args);
+            case "pasteLibraryFiles":
+                var pasteDestination = ArgString(args, 1);
+                if (CanAcceptWorkspaceFiles && _currentPath == pasteDestination)
+                    _ = RunAsync(() => PasteLibraryFilesAsync(ArgString(args, 0), pasteDestination));
                 return Task.CompletedTask;
             case "loadApps": _ = RunAsync(async () => { await LoadAppsAsync(); await NotifyInterruptedTransfersAsync(); }); return Task.CompletedTask;
             case "searchLibrary": _ = RunAsync(() => SearchLibraryAsync(ArgInt(args, 0, 0), ArgString(args, 1))); return Task.CompletedTask;
@@ -343,7 +365,8 @@ public sealed partial class AppController : IAsyncDisposable
 
     public Task UploadDroppedPathsAsync(IEnumerable<string> paths)
     {
-        _ = RunAsync(() => UploadPathsAsync(paths));
+        var destination = _currentPath;
+        if (CanAcceptWorkspaceFiles) _ = RunAsync(() => UploadPathsInFolderAsync(paths, destination));
         return Task.CompletedTask;
     }
 
@@ -357,6 +380,7 @@ public sealed partial class AppController : IAsyncDisposable
         var forum = ArgString(args, 3, "files").Trim();
         var serial = ArgString(args, 4, "serial").Trim();
         var allowCreate = ArgBool(args, 5, false);
+        var useChannelIds = ArgBool(args, 8, false);
         var proxyJson = ArgString(args, 6);
 
         var settings = _store.Load();
@@ -410,7 +434,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             try
             {
-                var resolved = await ResolveDiscordChannelsAsync(token, names, folders, forum, serial, allowCreate);
+                var resolved = await ResolveDiscordChannelsAsync(token, names, folders, forum, serial, allowCreate, useChannelIds);
                 settings.NamesChannelId = resolved.NamesChannelId;
                 settings.FoldersForumId = resolved.FoldersForumId;
                 settings.AppsForumId = resolved.AppsForumId;
@@ -473,6 +497,8 @@ public sealed partial class AppController : IAsyncDisposable
     private async Task LogoutAsync()
     {
         _loggingOut = true;
+        DisableWorkspaceFileInput();
+        await DiscardUnfinishedClipboardFileAsync();
         ResetCleanupMonitoring();
         if (_syncHost != null) await _syncHost.SuspendAccountAsync();
         if (_store.Load().StartWithWindows) await _host.SetStartupAsync(false);
@@ -510,10 +536,12 @@ public sealed partial class AppController : IAsyncDisposable
             await _bridge.CallAsync("_onLogoutFailed", "Não foi possível limpar todos os dados locais. Tente sair novamente.");
             return;
         }
-        await _bridge.SetSettingsAsync(new AppSettings
+        var defaultSettings = new AppSettings
         {
             DataPath = _store.DataDirectory.FullName
-        });
+        };
+        ApplyTransferSettings(defaultSettings);
+        await _bridge.SetSettingsAsync(defaultSettings);
         await _bridge.CallAsync("_onLoggedOut");
     }
 
@@ -525,13 +553,16 @@ public sealed partial class AppController : IAsyncDisposable
         string foldersInput,
         string filesInput,
         string serialInput,
-        bool allowCreate)
+        bool allowCreate,
+        bool useChannelIds)
     {
         var namesName = NormalizeDiscordChannelName(namesInput, "names");
         var foldersName = NormalizeDiscordChannelName(foldersInput, "folders");
         var filesName = NormalizeDiscordChannelName(filesInput, "files");
         var serialName = NormalizeDiscordChannelName(serialInput, "serial");
         var channelNames = new[] { namesName, foldersName, filesName, serialName };
+        bool MatchesChannel(DiscordChannelDto channel, string value) => useChannelIds && LooksLikeDiscordId(value)
+            ? channel.Id == value : SameDiscordChannelName(channel.Name, value);
         if (channelNames.Distinct(StringComparer.OrdinalIgnoreCase).Count() != channelNames.Length)
         {
             throw new SetupChannelsMissingException("Os canais names, folders, files e serial precisam ter nomes diferentes.");
@@ -550,16 +581,16 @@ public sealed partial class AppController : IAsyncDisposable
         {
             var channels = await api.GetGuildChannelsAsync(guild.Id);
             var namesChannels = channels
-                .Where(c => SameDiscordChannelName(c.Name, namesName) && IsTextChannel(c.Type))
+                .Where(c => MatchesChannel(c, namesName) && IsTextChannel(c.Type))
                 .ToList();
             var foldersForums = channels
-                .Where(c => SameDiscordChannelName(c.Name, foldersName) && IsForumChannel(c.Type))
+                .Where(c => MatchesChannel(c, foldersName) && IsForumChannel(c.Type))
                 .ToList();
             var filesForums = channels
-                .Where(c => SameDiscordChannelName(c.Name, filesName) && IsForumChannel(c.Type))
+                .Where(c => MatchesChannel(c, filesName) && IsForumChannel(c.Type))
                 .ToList();
             var serialChannels = channels
-                .Where(c => SameDiscordChannelName(c.Name, serialName) && IsSerialChannel(c.Type))
+                .Where(c => MatchesChannel(c, serialName) && IsSerialChannel(c.Type))
                 .ToList();
 
             if (namesChannels.Count > 1 || foldersForums.Count > 1 || filesForums.Count > 1 || serialChannels.Count > 1)
@@ -569,28 +600,29 @@ public sealed partial class AppController : IAsyncDisposable
                     "\". Informe nomes diferentes para evitar usar o canal errado.");
             }
 
-            if (channels.Any(c => SameDiscordChannelName(c.Name, namesName) && !IsTextChannel(c.Type)))
+            if (channels.Any(c => MatchesChannel(c, namesName) && !IsTextChannel(c.Type)))
             {
                 wrongTypes.Add("\"" + namesName + "\" no servidor \"" + guild.Name + "\" não é canal de texto.");
             }
 
-            if (channels.Any(c => SameDiscordChannelName(c.Name, foldersName) && !IsForumChannel(c.Type)))
+            if (channels.Any(c => MatchesChannel(c, foldersName) && !IsForumChannel(c.Type)))
             {
                 wrongTypes.Add("\"" + foldersName + "\" no servidor \"" + guild.Name + "\" não é fórum.");
             }
 
-            if (channels.Any(c => SameDiscordChannelName(c.Name, filesName) && !IsForumChannel(c.Type)))
+            if (channels.Any(c => MatchesChannel(c, filesName) && !IsForumChannel(c.Type)))
             {
                 wrongTypes.Add("\"" + filesName + "\" no servidor \"" + guild.Name + "\" não é fórum.");
             }
 
-            if (channels.Any(c => SameDiscordChannelName(c.Name, serialName) && !IsSerialChannel(c.Type)))
+            if (channels.Any(c => MatchesChannel(c, serialName) && !IsSerialChannel(c.Type)))
             {
                 wrongTypes.Add("\"" + serialName + "\" no servidor \"" + guild.Name + "\" não é canal de texto.");
             }
 
             if (namesChannels.Count == 1 && foldersForums.Count == 1 && filesForums.Count == 1 && serialChannels.Count == 1)
             {
+                EnsureDistinctSetupChannels([namesChannels[0], foldersForums[0], filesForums[0], serialChannels[0]]);
                 completeMatches.Add((guild, namesChannels[0], foldersForums[0], filesForums[0], serialChannels[0]));
             }
         }
@@ -632,11 +664,13 @@ public sealed partial class AppController : IAsyncDisposable
 
         var targetGuild = guilds[0];
         var targetChannels = await api.GetGuildChannelsAsync(targetGuild.Id);
+        if (useChannelIds && channelNames.Any(value => LooksLikeDiscordId(value) && !targetChannels.Any(channel => channel.Id == value)))
+            throw new SetupChannelsMissingException("Um dos IDs informados não pertence ao servidor configurado.");
         var existingWrongType = targetChannels.FirstOrDefault(c =>
-            (SameDiscordChannelName(c.Name, namesName) && !IsTextChannel(c.Type)) ||
-            (SameDiscordChannelName(c.Name, foldersName) && !IsForumChannel(c.Type)) ||
-            (SameDiscordChannelName(c.Name, filesName) && !IsForumChannel(c.Type)) ||
-            (SameDiscordChannelName(c.Name, serialName) && !IsSerialChannel(c.Type)));
+            (MatchesChannel(c, namesName) && !IsTextChannel(c.Type)) ||
+            (MatchesChannel(c, foldersName) && !IsForumChannel(c.Type)) ||
+            (MatchesChannel(c, filesName) && !IsForumChannel(c.Type)) ||
+            (MatchesChannel(c, serialName) && !IsSerialChannel(c.Type)));
         if (existingWrongType != null)
         {
             throw new SetupChannelsMissingException(
@@ -644,16 +678,17 @@ public sealed partial class AppController : IAsyncDisposable
                 "\" com tipo diferente do necessário. Informe outro nome para evitar configurar o canal errado.");
         }
 
-        var namesExisting = targetChannels.Where(c => SameDiscordChannelName(c.Name, namesName) && IsTextChannel(c.Type)).ToList();
-        var foldersExisting = targetChannels.Where(c => SameDiscordChannelName(c.Name, foldersName) && IsForumChannel(c.Type)).ToList();
-        var filesExisting = targetChannels.Where(c => SameDiscordChannelName(c.Name, filesName) && IsForumChannel(c.Type)).ToList();
-        var serialExisting = targetChannels.Where(c => SameDiscordChannelName(c.Name, serialName) && IsSerialChannel(c.Type)).ToList();
+        var namesExisting = targetChannels.Where(c => MatchesChannel(c, namesName) && IsTextChannel(c.Type)).ToList();
+        var foldersExisting = targetChannels.Where(c => MatchesChannel(c, foldersName) && IsForumChannel(c.Type)).ToList();
+        var filesExisting = targetChannels.Where(c => MatchesChannel(c, filesName) && IsForumChannel(c.Type)).ToList();
+        var serialExisting = targetChannels.Where(c => MatchesChannel(c, serialName) && IsSerialChannel(c.Type)).ToList();
         if (namesExisting.Count > 1 || foldersExisting.Count > 1 || filesExisting.Count > 1 || serialExisting.Count > 1)
         {
             throw new SetupChannelsMissingException(
                 "Encontrei canais duplicados no servidor. Informe nomes diferentes para evitar usar o canal errado.");
         }
 
+        EnsureDistinctSetupChannels(namesExisting.Concat(foldersExisting).Concat(filesExisting).Concat(serialExisting));
         var namesChannel = namesExisting.Count == 1
             ? namesExisting[0]
             : await api.CreateGuildChannelAsync(targetGuild.Id, namesName, 0);
@@ -667,6 +702,13 @@ public sealed partial class AppController : IAsyncDisposable
             ? serialExisting[0]
             : await api.CreateGuildChannelAsync(targetGuild.Id, serialName, 0);
         return new ResolvedDiscordChannels(namesChannel.Id, foldersChannel.Id, filesChannel.Id, serialChannel.Id);
+    }
+
+    private static void EnsureDistinctSetupChannels(IEnumerable<DiscordChannelDto> channels)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (channels.Any(channel => !ids.Add(channel.Id)))
+            throw new SetupChannelsMissingException("Cada função precisa usar um canal diferente. Confira os IDs e os nomes padrão.");
     }
 
     private async Task SearchLibraryAsync(int request, string query)
@@ -1088,9 +1130,13 @@ public sealed partial class AppController : IAsyncDisposable
 
     private async Task PublishLocalRegistryAsync(AppRegistry registry, List<AppEntry> entries, bool refreshStatistics = true, bool incremental = false, AppEntry? changedEntry = null)
     {
-        foreach (var entry in entries)
+        if (changedEntry != null)
         {
-            entry.Normalize();
+            changedEntry.Normalize();
+        }
+        else
+        {
+            foreach (var entry in entries) entry.Normalize();
         }
 
         LibraryStatistics? completedStatistics = null;
@@ -1615,13 +1661,13 @@ public sealed partial class AppController : IAsyncDisposable
 
             var file = type == "markdown"
                 ? entry != null
-                    ? await Downloader().DownloadAndAssembleAsync(
+                    ? await Downloader(preview: true).DownloadAndAssembleAsync(
                         entry,
                         tempDir,
                         _ => { },
                         cancellationToken: cancellation,
                         onDetailedProgress: progress => ReportPreviewProgress(progress, "generic"))
-                    : await Downloader().DownloadAndAssembleAsync(
+                    : await Downloader(preview: true).DownloadAndAssembleAsync(
                         threadId,
                         tempDir,
                         _ => { },
@@ -1916,13 +1962,13 @@ public sealed partial class AppController : IAsyncDisposable
 
         var entry = await FindLoadedFileDetailsAsync(threadId, cancellationToken);
         var downloaded = entry != null
-            ? await Downloader().DownloadAndAssembleAsync(
+            ? await Downloader(preview: true).DownloadAndAssembleAsync(
                 entry,
                 tempDir,
                 _ => { },
                 cancellationToken,
                 onDetailedProgress: progress => ReportPreviewProgress(progress, phase))
-            : await Downloader().DownloadAndAssembleAsync(
+            : await Downloader(preview: true).DownloadAndAssembleAsync(
                 threadId,
                 tempDir,
                 _ => { },
@@ -2090,10 +2136,11 @@ public sealed partial class AppController : IAsyncDisposable
         if (paths.Length > 0) _ = RunAsync(() => UploadPathsAsync(paths));
     }
 
-    private async Task UploadPathsAsync(IEnumerable<string> paths)
+    private Task UploadPathsAsync(IEnumerable<string> paths) => UploadPathsInFolderAsync(paths, _currentPath);
+
+    private async Task UploadPathsInFolderAsync(IEnumerable<string> paths, string basePath)
     {
         using var networkWait = NetworkRetryPolicy.TransferScope();
-        var basePath = _currentPath;
         await AwaitFolderCreationAsync(basePath);
         var tasks = new List<UploadTask>();
         var folderCount = 0;
@@ -2314,7 +2361,8 @@ public sealed partial class AppController : IAsyncDisposable
                     existing.Count,
                     batchConflicts.Count,
                     conflictIndex,
-                    conflictTotal);
+                    conflictTotal,
+                    input.Count == 1);
                 action = response.Action;
                 if (response.ApplyToAll)
                 {
@@ -2353,7 +2401,8 @@ public sealed partial class AppController : IAsyncDisposable
         int existingCount,
         int batchConflictCount,
         int conflictIndex,
-        int conflictTotal)
+        int conflictTotal,
+        bool singleFile)
     {
         var requestId = NewId();
         var response = new TaskCompletionSource<UploadConflictResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2367,7 +2416,8 @@ public sealed partial class AppController : IAsyncDisposable
             batchConflictCount,
             conflictIndex,
             conflictTotal,
-            multipleConflicts = conflictTotal > 1
+            multipleConflicts = conflictTotal > 1,
+            singleFile
         };
 
         await _bridge.CallAsync("_onUploadConflict", requestId, payload);
@@ -2559,7 +2609,6 @@ public sealed partial class AppController : IAsyncDisposable
                 Task publication;
                 lock (allEntries)
                 {
-                    ReplaceLocalEntry(allEntries, uploaded);
                     var visibleEntries = CurrentLocalEntries();
                     ReplaceLocalEntry(visibleEntries, uploaded);
                     publication = PublishLocalRegistryAsync(registry, visibleEntries, refreshStatistics: false, incremental: true, changedEntry: uploaded);
@@ -2664,9 +2713,11 @@ public sealed partial class AppController : IAsyncDisposable
                     _uploadFileOperations.TryRemove(opId + ":" + index, out _);
                     fileCancellations[index].Dispose();
                 }
+                var replacements = uploadedEntries.Values.Select(EntryCacheKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (replacements.Count > 0) allEntries.RemoveAll(entry => replacements.Contains(EntryCacheKey(entry)));
                 foreach (var pair in uploadedEntries.OrderBy(pair => pair.Key))
                 {
-                    ReplaceLocalEntry(allEntries, pair.Value);
+                    allEntries.Add(pair.Value);
                     TrackFolderSerial(serialFolderIds, pair.Value.ParentFolderId);
                 }
             }
@@ -4237,7 +4288,7 @@ public sealed partial class AppController : IAsyncDisposable
             var directory = _previewDirs.GetOrAdd(tabId, CreatePreviewTempDir).CreateSubdirectory(NewId());
             try
             {
-                var file = await Downloader().DownloadAndAssembleAsync(image, directory, _ => { });
+                var file = await Downloader(preview: true).DownloadAndAssembleAsync(image, directory, _ => { });
                 return _previewResources.Register(file, string.IsNullOrWhiteSpace(image.MimeType) ? GuessFileMime(image.Name) : image.MimeType);
             }
             catch
@@ -4435,18 +4486,26 @@ public sealed partial class AppController : IAsyncDisposable
         settings.AccentColorMode = WindowsAccentService.NormalizeMode(ArgString(args, 23, settings.AccentColorMode));
         settings.AccentColor = WindowsAccentService.NormalizeColor(ArgString(args, 24, settings.AccentColor));
         settings.GenerateVideoPreviews = ArgBool(args, 25, settings.GenerateVideoPreviews);
+        settings.ForceDownloadParallelism = ArgBool(args, 26, settings.ForceDownloadParallelism);
         if (settings.Proxy.Mode == ProxyMode.Manual && !settings.Proxy.IsValidManual(out var _))
         {
             settings.Proxy.Mode = ProxyMode.Automatic;
         }
 
         NetworkConfig.Current.Apply(settings.Proxy);
-        UploadConcurrencyRegistry.Apply(settings.ForceUploadParallelism, settings.UploadThreads);
+        ApplyTransferSettings(settings);
         _store.Save(settings);
         settings.DataPath = _store.PrepareDataDirectoryForNextStartup(settings.DataPath);
         _store.Save(settings);
         _ = _bridge.SetSettingsAsync(settings);
         _onThemeChanged(settings.Theme);
+    }
+
+    private static void ApplyTransferSettings(AppSettings settings)
+    {
+        RamUploadBudget.SetForcedTransferMode(settings.ForceDownloadParallelism || settings.ForceUploadParallelism);
+        UploadConcurrencyRegistry.Apply(settings.ForceUploadParallelism, settings.UploadThreads);
+        DownloadConcurrencyRegistry.Apply(settings.EffectiveDownloadThreads);
     }
 
     private async Task TestProxyAsync(JsonElement[] args)
@@ -4521,9 +4580,10 @@ public sealed partial class AppController : IAsyncDisposable
         return registry;
     }
 
-    private ForumDownloader Downloader()
+    private ForumDownloader Downloader(bool preview = false)
     {
-        return new ForumDownloader(RequireApi(), _store.Load(), _encryption, _downloadClientFactory, new StorageReadContext(Registry().SharedStorage));
+        return new ForumDownloader(RequireApi(), _store.Load(), _encryption, _downloadClientFactory,
+            new StorageReadContext(Registry().SharedStorage), previewDownload: preview);
     }
 
     private DiscordApiClient RequireApi()

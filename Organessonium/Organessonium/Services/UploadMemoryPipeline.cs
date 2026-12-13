@@ -282,12 +282,18 @@ internal sealed class UploadMemoryCoordinator : IDisposable
     {
         var offset = checked((long)index * chunkBytes);
         var length = checked((int)Math.Min(chunkBytes, Math.Max(0, expectedLength - offset)));
-        using var reservation = await RamUploadBudget.ReserveBytesAsync(length, token).ConfigureAwait(false);
-        await RamUploadBudget.Chunks.WaitAsync(token).ConfigureAwait(false);
+        var reservation = await RamUploadBudget.ReserveBytesAsync(length, token).ConfigureAwait(false);
         UploadChunkBufferLease? lease = null;
+        var slot = false;
         try
         {
-            lease = RamUploadBudget.Pool.Rent(0, length, () => RamUploadBudget.Chunks.Release());
+            await RamUploadBudget.Chunks.WaitAsync(token).ConfigureAwait(false);
+            slot = true;
+            lease = RamUploadBudget.Pool.Rent(0, length, () =>
+            {
+                RamUploadBudget.Chunks.Release();
+                reservation.Dispose();
+            });
             await using var input = openSource?.Invoke() ?? PreparedVideoUpload.OpenFile(source);
             if (input.Length != expectedLength) throw new IOException("A origem mudou durante o upload.");
             input.Position = offset;
@@ -296,7 +302,16 @@ internal sealed class UploadMemoryCoordinator : IDisposable
             var uploadName = expectedLength <= chunkBytes ? source.Name : $"{source.Name}.{index + 1:D3}";
             return new PreparedUploadPart(uploadName, length, length, lease);
         }
-        catch { if (lease != null) lease.Dispose(); else RamUploadBudget.Chunks.Release(); throw; }
+        catch
+        {
+            if (lease != null) lease.Dispose();
+            else
+            {
+                if (slot) RamUploadBudget.Chunks.Release();
+                reservation.Dispose();
+            }
+            throw;
+        }
     }, token);
 }
 
@@ -368,15 +383,17 @@ internal sealed class UploadChunkBufferLease : IDisposable
 
 internal sealed class UploadChunkBufferPool : IDisposable
 {
+    internal const long FreeBufferLimit = 48L * 1024 * 1024;
     private readonly ConcurrentBag<byte[]> _plaintext = new();
     private readonly ConcurrentBag<byte[]> _ciphertext = new();
     private int _disposed;
 
     private long _allocatedBytes;
+    private long _freeBytes;
     internal long AllocatedBytes => Interlocked.Read(ref _allocatedBytes);
 
     public UploadChunkBufferLease Rent(int plaintextLength, int ciphertextLength, Action releaseWorker)
-        => Rent(plaintextLength, ciphertextLength, releaseWorker, exactSize: false);
+        => Rent(plaintextLength, ciphertextLength, releaseWorker, exactSize: true);
 
     internal UploadChunkBufferLease Rent(int plaintextLength, int ciphertextLength, Action releaseWorker, bool exactSize)
     {
@@ -412,6 +429,7 @@ internal sealed class UploadChunkBufferPool : IDisposable
     {
         while (buffers.TryTake(out var buffer))
         {
+            Interlocked.Add(ref _freeBytes, -buffer.Length);
             if (buffer.Length >= minimumLength && (!exactSize || buffer.Length == minimumLength))
             {
                 return buffer;
@@ -429,10 +447,13 @@ internal sealed class UploadChunkBufferPool : IDisposable
     private void Return(ConcurrentBag<byte[]> buffers, byte[] buffer)
     {
         CryptographicOperations.ZeroMemory(buffer);
-        if (Volatile.Read(ref _disposed) == 0)
+        if (Interlocked.Add(ref _freeBytes, buffer.Length) <= FreeBufferLimit && Volatile.Read(ref _disposed) == 0)
         {
             buffers.Add(buffer);
+            return;
         }
+        Interlocked.Add(ref _freeBytes, -buffer.Length);
+        Interlocked.Add(ref _allocatedBytes, -buffer.Length);
     }
 
     public void Dispose()
@@ -457,6 +478,7 @@ internal sealed class UploadChunkBufferPool : IDisposable
         while (buffers.TryTake(out var buffer))
         {
             CryptographicOperations.ZeroMemory(buffer);
+            Interlocked.Add(ref _freeBytes, -buffer.Length);
             Interlocked.Add(ref _allocatedBytes, -buffer.Length);
         }
     }

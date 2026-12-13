@@ -1002,7 +1002,7 @@ button:focus-visible{outline:2px solid var(--selection-border);outline-offset:2p
 
 .selection-rect{
     position:fixed;
-    z-index:250;
+    z-index:149;
     border:1px solid var(--selection-border);
     background:var(--selection-fill);
     pointer-events:none;
@@ -1198,14 +1198,16 @@ button:focus-visible{outline:2px solid var(--selection-border);outline-offset:2p
 
 /* ─── Drag overlay ───────────────────────────────────────────────────────── */
 .drag-overlay{
-    position:absolute;inset:0;z-index:100;
+    position:fixed;z-index:160;
     background:rgba(13,13,13,.88);
+    border-radius:8px;
     display:flex;align-items:center;justify-content:center;
     pointer-events:none;
     opacity:0;visibility:hidden;
     transition:opacity .18s ease,visibility .18s;
 }
 .drag-overlay.drag-active{opacity:1;visibility:visible;}
+#main-area.file-drop-active{overflow:hidden;overscroll-behavior:none;}
 .drag-content{display:flex;flex-direction:column;align-items:center;gap:14px;transform:translateY(12px) scale(.97);transition:transform .22s ease;}
 .drag-active .drag-content{transform:translateY(0) scale(1);}
 .drag-icon-wrap{color:var(--accent);opacity:.8;}
@@ -1338,6 +1340,12 @@ button:focus-visible{outline:2px solid var(--selection-border);outline-offset:2p
     position:fixed;inset:0;z-index:300;
     background:#000;
     display:flex;flex-direction:column;
+}
+.preview-download-notice{
+    position:absolute;top:calc(var(--native-titlebar-height) + 14px);right:16px;z-index:20;
+    max-width:min(360px,calc(100vw - 32px));padding:10px 14px;border-radius:8px;
+    background:var(--surface);border:1px solid var(--border);color:var(--text-primary);
+    overflow-wrap:anywhere;pointer-events:none;
 }
 .preview-topbar{
     display:flex;align-items:center;gap:10px;
@@ -2299,7 +2307,7 @@ button:focus-visible{outline:2px solid var(--selection-border);outline-offset:2p
 .op-file-icon:hover .transfer-pause-toggle:not(:disabled),.op-icon:hover .transfer-pause-toggle:not(:disabled),
 .transfer-pause-toggle:focus-visible,.transfer-paused .transfer-pause-toggle{opacity:1;pointer-events:auto;}
 .op-file-icon.transfer-controllable:hover .transfer-default-icon,.op-icon.transfer-controllable:hover .transfer-default-icon,.transfer-paused .transfer-default-icon{opacity:0;}
-.op-file-progress.paused{border:0;color:var(--text-secondary);animation:none;}
+.op-file-progress.paused{color:var(--text-secondary);}
 .op-file-copy{min-width:0;display:flex;flex-direction:column;gap:2px;}
 .op-file-name{
     font-size:12px;font-weight:500;color:var(--text-primary);
@@ -2315,10 +2323,11 @@ button:focus-visible{outline:2px solid var(--selection-border);outline-offset:2p
     display:flex;align-items:center;justify-content:center;
     position:relative;color:var(--text-muted);border:2px solid var(--surface3);
 }
-.op-file-progress.active,.op-file-progress.processing,.op-file-progress.finalizing{
+.op-file-progress.has-progress{
     border:0;background:conic-gradient(var(--text-secondary) calc(var(--progress) * 1%),var(--surface3) 0);animation:none;
 }
-.op-file-progress.active::after,.op-file-progress.processing::after,.op-file-progress.finalizing::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--surface);}
+.op-file-progress.has-progress::before{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--surface);}
+.op-file-progress.has-progress > .svg-icon{position:relative;width:11px;height:11px;font-size:11px;}
 .op-file-action{position:relative;width:24px;height:24px;display:flex;align-items:center;justify-content:center;}
 .op-file-cancel{position:absolute;inset:0;border:0;border-radius:50%;background:var(--surface3);color:var(--text-primary);cursor:pointer;display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;}
 .op-file-row:not([data-file-status="done"]):not([data-file-status="error"]):not([data-file-status="cancelled"]) .op-file-action:hover .op-file-cancel,

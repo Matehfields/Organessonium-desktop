@@ -19,6 +19,7 @@ internal static partial class Program
         ("encryptedLocalPreviewsAndLogout", EncryptedLocalPreviewsAndLogoutAsync),
         ("cachedSerialStatisticsAtStartup", CachedSerialStatisticsAtStartupAsync),
         ("browserMemoryIsSeparate", BrowserMemoryIsSeparateAsync),
+        ("transferBudgetChangesDuringActiveParts", TransferBudgetChangesDuringActivePartsAsync),
         ("setupAndEncryptedPreviewHidden", SetupAndEncryptedPreviewHiddenAsync),
         ("embeddedMediaRuntime", EmbeddedMediaRuntimeAsync),
         ("directDownloadOutOfOrder", DirectDownloadOutOfOrderAsync),

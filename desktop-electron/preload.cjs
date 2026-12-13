@@ -14,7 +14,7 @@ if (process.isMainFrame) {
   window.addEventListener('drop', event => {
     if (!event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || !document.body?.hasAttribute('data-workspace-file-input')) return;
     const files = Array.from(event.dataTransfer.files, file => webUtils.getPathForFile(file)).filter(Boolean);
     if (files.length) ipcRenderer.send('organessonium:drop', files);
   });

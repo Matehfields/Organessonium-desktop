@@ -124,12 +124,8 @@ const SETUP_I18N = {
         findingChannels:'Procurando canais no servidor...',
         connectingDiscord:'Conectando ao Discord...',
         tokenRequired:'Insira o token do bot.',
-        namesRequired:'Informe um nome para o canal de índice.',
-        foldersRequired:'Informe um nome para o fórum de índices.',
-        forumRequired:'Informe um nome para o fórum de arquivos.',
-        serialRequired:'Informe um nome para o canal de seriais.',
-        idsRequired:'Informe os quatro IDs dos canais.'
-        ,invalidIds:'Os IDs devem conter apenas números e ter entre 16 e 22 dígitos.'
+        channelDefaultHint:'Deixe em branco para usar',
+        invalidIds:'Os IDs devem conter apenas números e ter entre 16 e 22 dígitos.'
         ,proxyTitle:'Rede e proxy'
         ,proxyMode:'Modo de conexão'
         ,proxyModeAuto:'Automático (usar configuração do sistema)'
@@ -190,12 +186,8 @@ const SETUP_I18N = {
         findingChannels:'Looking for channels on the server...',
         connectingDiscord:'Connecting to Discord...',
         tokenRequired:'Enter the bot token.',
-        namesRequired:'Enter a name for the index channel.',
-        foldersRequired:'Enter a name for the folders index forum.',
-        forumRequired:'Enter a name for the files forum.',
-        serialRequired:'Enter a name for the serial channel.'
-        ,idsRequired:'Enter all four channel IDs.'
-        ,invalidIds:'IDs must contain only numbers and be between 16 and 22 digits long.'
+        channelDefaultHint:'Leave blank to use',
+        invalidIds:'IDs must contain only numbers and be between 16 and 22 digits long.'
         ,proxyTitle:'Network and proxy'
         ,proxyMode:'Connection mode'
         ,proxyModeAuto:'Automatic (use system settings)'
@@ -309,7 +301,7 @@ function showSetupStep(step) {
     formArea.classList.remove('hidden'); loadArea.classList.add('hidden');
     document.querySelectorAll('.setup-screen').forEach(screen => screen.classList.toggle('hidden',screen.id !== 'setup-' + step + '-step'));
     syncSetupStage();
-    const target = step === 'token' ? inpToken : step === 'security' ? document.getElementById('setup-encryption-' + setupEncryptionMode) : document.getElementById('setup-error-title');
+    const target = step === 'token' ? inpToken : step === 'security' ? btnConnect : document.getElementById('setup-retry');
     target?.focus({preventScroll:true});
 }
 
@@ -604,9 +596,12 @@ document.getElementById('setup-back').addEventListener('click',() => showSetupSt
 document.getElementById('setup-retry').addEventListener('click',() => tryConnect(false));
 document.getElementById('setup-edit-token').addEventListener('click',() => showSetupStep('token'));
 document.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.defaultPrevented || setupConnectionBusy || setupEncryptionBusy || e.target.closest('button,summary,select,.setup-select,#setup-encryption-custom-fields')) return;
+    if (e.key !== 'Enter' || e.isComposing || e.repeat || e.defaultPrevented || setupConnectionBusy || setupEncryptionBusy) return;
+    if (e.target.closest?.('summary,select,.setup-select,#setup-recovery-overlay,#setup-encryption-custom-fields')) return;
+    const button = e.target.closest?.('button');
+    if (button && !button.matches('.encryption-modes [aria-pressed="true"]')) return;
     e.preventDefault();
-    if (setupStep === 'token') advanceSetup(); else tryConnect(false);
+    if (setupStep === 'token') advanceSetup(); else if (setupStep === 'security' || setupStep === 'error') tryConnect(false);
 });
 
 selProxyMode.addEventListener('change', applyProxyFieldsVisibility);
@@ -646,24 +641,17 @@ function tryConnect(allowCreate) {
     if (setupConnectionBusy || setupEncryptionBusy) return;
     errorBox.classList.add('hidden');
     channelActions.classList.add('hidden');
-    btnConnect.disabled = true;
-    const token  = inpToken.value.trim();
-    const names  = channelInputMode === 'auto' ? 'names' : inpNames.value.trim();
-    const folders = channelInputMode === 'auto' ? 'folders' : inpFolders.value.trim();
-    const forum  = channelInputMode === 'auto' ? 'files' : inpForum.value.trim();
-    const serial = channelInputMode === 'auto' ? 'serial' : inpSerial.value.trim();
-if (!token && !setupTokenConfigured) { showErr(setupText('tokenRequired')); return; }
-    if (channelInputMode === 'ids') {
-        if (!names || !folders || !forum || !serial) { showErr(setupText('idsRequired')); return; }
-        if (!/^\d{16,22}$/.test(names) || !/^\d{16,22}$/.test(folders) || !/^\d{16,22}$/.test(forum) || !/^\d{16,22}$/.test(serial)) { showErr(setupText('invalidIds')); return; }
+    const token = inpToken.value.trim();
+    const entered = channelInputMode === 'auto' ? [] : [inpNames, inpFolders, inpForum, inpSerial].map(input => input.value.trim());
+    if (!token && !setupTokenConfigured) { showErr(setupText('tokenRequired')); return; }
+    if (channelInputMode === 'ids' && entered.some(value => value && !/^\d{16,22}$/.test(value))) {
+        showErr(setupText('invalidIds'));
+        return;
     }
-    if (!names)  { showErr(setupText('namesRequired')); return; }
-    if (!folders)  { showErr(setupText('foldersRequired')); return; }
-    if (!forum)  { showErr(setupText('forumRequired')); return; }
-    if (!serial)  { showErr(setupText('serialRequired')); return; }
+    const [names, folders, forum, serial] = ['names','folders','files','serial'].map((fallback, index) => entered[index] || fallback);
     if (setupEncryptionMode === 'custom' && !setupCustomKeyAvailable) { showErr(setupText('encryptionRequired')); return; }
     window._onSetupConnecting(setupText('connectingDiscord'));
-    window.bridge.connect(token, names, folders, forum, serial, !!allowCreate, JSON.stringify(collectProxySettings()), setupEncryptionMode);
+    window.bridge.connect(token, names, folders, forum, serial, !!allowCreate, JSON.stringify(collectProxySettings()), setupEncryptionMode, channelInputMode === 'ids');
 }
 
 function applyChannelFieldMode() {
@@ -678,6 +666,9 @@ function applyChannelFieldMode() {
     hints[2].textContent = setupText(ids ? 'foldersIdHint' : 'foldersHint');
     hints[3].textContent = setupText(ids ? 'forumIdHint' : 'forumHint');
     hints[4].textContent = setupText(ids ? 'serialIdHint' : 'serialHint');
+    ['names','folders','files','serial'].forEach((name, index) => {
+        hints[index + 1].textContent += `. ${setupText('channelDefaultHint')} ${name}.`;
+    });
     inpNames.placeholder = ids ? '123456789012345678' : 'names';
     inpFolders.placeholder = ids ? '123456789012345678' : 'folders';
     inpForum.placeholder = ids ? '123456789012345678' : 'files';

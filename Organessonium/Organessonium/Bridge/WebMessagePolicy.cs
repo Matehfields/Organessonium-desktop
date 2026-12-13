@@ -22,7 +22,10 @@ internal static class WebMessagePolicy
         ["loadSyncState"] = "", ["discoverSyncFolders"] = "", ["chooseSyncFolder"] = "", ["openSyncFolder"] = "S",
         ["addSyncFolder"] = "SB", ["updateSyncFolder"] = "S", ["removeSyncFolder"] = "S", ["syncNow"] = "S",
         ["pauseSync"] = "B", ["resolveSyncConflict"] = "SSSB", ["setSyncPreferences"] = "BB",
-        ["connect"] = "SSSSSBSS", ["logout"] = "", ["openGuide"] = "", ["setCurrentPath"] = "SSb",
+        ["connect"] = "SSSSSBSSb", ["logout"] = "", ["openGuide"] = "", ["setCurrentPath"] = "SSb",
+        ["setWorkspaceFileInput"] = "B", ["pasteLocalFiles"] = "SS", ["pasteLibraryFiles"] = "SS",
+        ["beginClipboardFile"] = "SSSN", ["appendClipboardFile"] = "SNS",
+        ["finishClipboardFile"] = "S", ["cancelClipboardFile"] = "S",
         ["loadApps"] = "", ["loadFavorites"] = "b", ["loadSynchronizedDevices"] = "b", ["setFavorite"] = "SB",
         ["searchLibrary"] = "NS",
         ["refreshCurrentFolder"] = "", ["refreshServerIndex"] = "b", ["loadVisibleThumbnails"] = "SS",
@@ -40,7 +43,7 @@ internal static class WebMessagePolicy
         ["uploadMarkdownImageData"] = "SSSS", ["resolveMarkdownImage"] = "SS", ["resolveEncryptedMarkdownImage"] = "SSS",
         ["resolveEncryptedDriveMarkdownImage"] = "SS", ["configureCustomEncryption"] = "SB", ["setEncryptionMode"] = "S",
         ["exportCustomEncryptionKey"] = "S", ["importCustomEncryptionKey"] = "", ["provideRecoveryPassword"] = "SX",
-        ["setupEncryption"] = "Ssb", ["saveSettings"] = "SNSSSBSBBSSNNSSNSBSXNNBSSB", ["testProxy"] = "SNSBSXB",
+        ["setupEncryption"] = "Ssb", ["saveSettings"] = "SNSSSBSBBSSNNSSNSBSXNNBSSBb", ["testProxy"] = "SNSBSXB",
         ["applyWindowTheme"] = "S", ["setHostFullscreen"] = "B", ["chooseDownloadPath"] = "", ["chooseDataPath"] = ""
     };
 

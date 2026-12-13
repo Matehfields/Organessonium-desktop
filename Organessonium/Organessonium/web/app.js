@@ -6,6 +6,15 @@ let currentPath = '/', typeFilter = 'all', dateFilter = 'all';
 let currentFolderIds = ['root'];
 let libraryReconciliationPending = false;
 let uploadPublicationRenderTimer = 0;
+let workspaceFileInputAllowed = null;
+const clipboardBlockBytes = 1024 * 1024;
+const libraryClipboardFormat = 'application/x-organessonium-files';
+let libraryClipboard = null;
+let copyFromMenu = null;
+let nativePaste = null;
+let stagingClipboardFiles = false;
+const clipboardPathReplies = new Map();
+const clipboardFileReplies = new Map();
 let activeLibraryView = 'files', specialItems = [], deviceItems = [];
 let favoritesLoaded = false, devicesLoaded = false, trashLoaded = false;
 let trashParentSource = null, trashFolderParents = new Map();
@@ -152,12 +161,14 @@ const I18N = {
         uploadConflictOverwrite:'Gravar por cima',
         uploadConflictKeepBoth:'Manter os dois',
         uploadConflictSkip:'Pular',
+        uploadConflictCancel:'Cancelar',
+        previewDownloadQueued:v => 'Download na fila: ' + v.name,
         uploadConflictApplyAll:'Fazer isso para todos os conflitos deste upload',
         rename:'Renomear', addFavorite:'Adicionar aos favoritos', removeFavorite:'Remover dos favoritos',
         sidebarTrash:'Lixeira', moveToTrash:'Mover para a lixeira', restore:'Restaurar', permanentDelete:'Apagar permanentemente',
         trashConfirmTitle:'Mover para a lixeira?', trashConfirmMessage:v => v.count + ' item(ns) poderão ser restaurados pela Lixeira.',
         alreadyTrashed:'O item já está na lixeira. Use Shift+Delete para apagar permanentemente.',
-        trashEmptyHelp:'Os itens enviados à lixeira aparecerão aqui.',
+        trashEmptyTitle:'A lixeira está vazia', trashEmptyHelp:'Os itens enviados à lixeira aparecerão aqui.',
         restoreTrash:'Restaurar tudo',
         emptyTrash:'Esvaziar lixeira', emptyTrashTitle:'Esvaziar a lixeira?', emptyTrashMessage:'Todos os arquivos, pastas e versões da lixeira serão apagados permanentemente. Esta ação não pode ser desfeita.',
         deleteFilesTitle:'Apagar arquivos?', deleteFilesMessage:v => v.count + ' item(ns) serão removidos permanentemente.',
@@ -195,7 +206,9 @@ const I18N = {
         recoveryPasswordRequired:'Informe a senha.', recoveryPasswordTooShort:'Use pelo menos 8 caracteres.',
         recoveryPasswordMismatch:'As senhas não coincidem.', recoveryPasswordAction:'Continuar',
         enablePreviews:'Ativar miniaturas', simultaneousPreviews:'Miniaturas simultâneas', uploads:'Uploads', simultaneousUploadFiles:'Arquivos simultâneos', simultaneousUploadParts:'Partes simultâneas',
-        forceUploadParallelism:'Forçar 16 workers (RAM até 1 GB)', forceUploadParallelismHelp:'Aplica imediatamente aos uploads em andamento. Ignora somente o ajuste dinâmico de workers; mantém o teto global de RAM e os limites do Discord. Chunks são cifrados em RAM, sem fallback de ciphertext no disco.',
+        forceUploadParallelism:'Forçar 16 workers (RAM até 1 GiB)', forceUploadParallelismHelp:'Aplica aos uploads em andamento e desativa o ajuste dinâmico de workers. O limite compartilhado entre uploads e downloads passa de 512 MiB para 1 GiB. Os limites do Discord continuam valendo.',
+        forceDownloadParallelism:'Forçar 16 partes simultâneas',
+        forceDownloadParallelismHelp:'Aplica aos downloads em andamento e eleva o limite compartilhado de 512 MiB para 1 GiB. Ao desativar, as partes em execução terminam normalmente.',
         uploadingItems:v => v.count === 1 ? 'Enviando 1 item' : 'Enviando ' + v.count + ' itens', startingUploads:'Iniciando uploads...', queuedUpload:'Aguardando upload', cancelUpload:'Cancelar',
         uploadsFinalizing:v => 'Finalizando uploads ' + v.done + '/' + v.total,
         uploadsComplete:v => 'Uploads concluídos ' + v.done + '/' + v.total,
@@ -227,7 +240,9 @@ const I18N = {
         renameTitle:'Renomear', renameName:'Nome',
         noMatches:'Nenhum resultado encontrado', filterHint:'Ajuste os filtros para ver outros itens.', resetFilters:'Limpar filtros',
         creatingFolder:'Criando pasta', folderPending:'Aguardando confirmação do servidor', folderReady:'Pasta sincronizada',
-        emptyTitle:'Nenhum arquivo aqui', emptyHelp:'Arraste arquivos ou clique em "Enviar"',
+        emptyTitle:'Nenhum arquivo aqui', emptyHelp:'Arraste ou cole arquivos, ou clique em Novo.',
+        clipboardFileFailed:'Não foi possível preparar o arquivo da área de transferência.',
+        copyToClipboard:'Copiar', pasteFromClipboard:'Colar',
         loaded:v => 'OK ' + v.count + ' arquivo(s).', storageUsed:v => v.size + ' utilizados',
         zoomOut:'Diminuir zoom', zoomIn:'Aumentar zoom', fitToScreen:'Ajustar a tela', close:'Fechar',
         previewErrorTitle:'Não foi possível carregar a prévia',
@@ -333,12 +348,14 @@ const I18N = {
         uploadConflictOverwrite:'Overwrite',
         uploadConflictKeepBoth:'Keep both',
         uploadConflictSkip:'Skip',
+        uploadConflictCancel:'Cancel',
+        previewDownloadQueued:v => 'Download queued: ' + v.name,
         uploadConflictApplyAll:'Do this for every conflict in this upload',
         rename:'Rename', addFavorite:'Add to favorites', removeFavorite:'Remove from favorites',
         sidebarTrash:'Trash', moveToTrash:'Move to trash', restore:'Restore', permanentDelete:'Delete permanently',
         trashConfirmTitle:'Move to trash?', trashConfirmMessage:v => v.count + ' item(s) can be restored from Trash.',
         alreadyTrashed:'This item is already in Trash. Use Shift+Delete to delete permanently.',
-        trashEmptyHelp:'Items moved to Trash will appear here.',
+        trashEmptyTitle:'Trash is empty', trashEmptyHelp:'Items moved to Trash will appear here.',
         restoreTrash:'Restore all',
         emptyTrash:'Empty trash', emptyTrashTitle:'Empty the trash?', emptyTrashMessage:'All files, folders and versions in Trash will be permanently deleted. This action cannot be undone.',
         deleteFilesTitle:'Delete files?', deleteFilesMessage:v => v.count + ' item(s) will be permanently removed.',
@@ -376,7 +393,9 @@ const I18N = {
         recoveryPasswordRequired:'Enter the password.', recoveryPasswordTooShort:'Use at least 8 characters.',
         recoveryPasswordMismatch:'Passwords do not match.', recoveryPasswordAction:'Continue',
         enablePreviews:'Enable thumbnails', simultaneousPreviews:'Simultaneous thumbnails', uploads:'Uploads', simultaneousUploadFiles:'Simultaneous files', simultaneousUploadParts:'Simultaneous parts',
-        forceUploadParallelism:'Force 16 workers (RAM up to 1 GB)', forceUploadParallelismHelp:'Applies immediately to running uploads. Bypasses only dynamic worker adjustment; keeps the global RAM ceiling and Discord limits. Chunks are encrypted in RAM without ciphertext disk fallback.',
+        forceUploadParallelism:'Force 16 workers (RAM up to 1 GiB)', forceUploadParallelismHelp:'Applies to running uploads and disables dynamic worker adjustment. The shared upload and download limit rises from 512 MiB to 1 GiB. Discord limits still apply.',
+        forceDownloadParallelism:'Force 16 simultaneous parts',
+        forceDownloadParallelismHelp:'Applies to running downloads and raises the shared limit from 512 MiB to 1 GiB. In-flight parts finish normally when disabled.',
         uploadingItems:v => v.count === 1 ? 'Uploading 1 item' : 'Uploading ' + v.count + ' items', startingUploads:'Starting uploads...', queuedUpload:'Waiting to upload', cancelUpload:'Cancel',
         uploadsFinalizing:v => 'Finalizing uploads ' + v.done + '/' + v.total,
         uploadsComplete:v => 'Uploads complete ' + v.done + '/' + v.total,
@@ -408,7 +427,9 @@ const I18N = {
         renameTitle:'Rename', renameName:'Name',
         noMatches:'No results found', filterHint:'Adjust the filters to see other items.', resetFilters:'Clear filters',
         creatingFolder:'Creating folder', folderPending:'Waiting for server confirmation', folderReady:'Folder synchronized',
-        emptyTitle:'No files here', emptyHelp:'Drop files or click "Upload"',
+        emptyTitle:'No files here', emptyHelp:'Drop or paste files, or click New.',
+        clipboardFileFailed:'Could not prepare the file from the clipboard.',
+        copyToClipboard:'Copy', pasteFromClipboard:'Paste',
         loaded:v => 'OK ' + v.count + ' file(s).', storageUsed:v => v.size + ' used',
         zoomOut:'Zoom out', zoomIn:'Zoom in', fitToScreen:'Fit to screen', close:'Close',
         previewErrorTitle:'Could not load preview',
@@ -559,7 +580,7 @@ const filesGrid   = $('files-grid'),   filesList      = $('files-list'),
     moveOverlay = $('move-overlay'), moveTree       = $('move-tree'),
     pathCrumbs  = $('path-crumbs'), currentFolderTitle = $('current-folder-title'), currentFolderName = $('current-folder-name'),
     btnBack     = $('btn-back'),     btnForward     = $('btn-forward'),
-    previewOverlay=$('preview-overlay');
+    previewOverlay=$('preview-overlay'), previewDownloadNotice=$('preview-download-notice');
 
 function getInitialLanguage() {
     const lang = String((navigator.languages && navigator.languages[0]) || navigator.language || '').toLowerCase();
@@ -724,6 +745,8 @@ function applyI18n() {
     setText('sel-move-text', 'move');
     setText('sel-delete-text', 'delete');
     setText('ctx-copy-text', 'makeCopy');
+    setText('ctx-copy-clipboard-text', 'copyToClipboard');
+    setText('ctx-paste-clipboard-text', 'pasteFromClipboard');
     setText('ctx-info-text', 'viewInformation');
     setText('ctx-versions-text', 'versions');
     setText('ctx-move-text', 'move');
@@ -786,6 +809,8 @@ function applyI18n() {
     setText('setting-upload-threads-label', 'simultaneousUploadParts');
     setText('setting-force-upload', 'forceUploadParallelism');
     setText('setting-force-upload-help', 'forceUploadParallelismHelp');
+    setText('setting-force-download', 'forceDownloadParallelism');
+    setText('setting-force-download-help', 'forceDownloadParallelismHelp');
     setText('settings-downloads-title', 'downloads');
     setText('setting-dlpath-label', 'downloadFolder');
     const windows = (window.organessoniumHost?.platform ?? 'win32') === 'win32';
@@ -1037,6 +1062,7 @@ function showFilesWorkspace() {
 
 function setActiveLibraryView(view) {
     const changed = activeLibraryView !== view;
+    if (changed) resetWorkspaceSelection();
     activeLibraryView = view;
     const createButton = $('btn-sidebar-new');
     if (createButton) {
@@ -1052,6 +1078,7 @@ function setActiveLibraryView(view) {
     });
     syncSidebarSelection();
     if (changed) animateWorkspaceContent($('main-area'));
+    syncWorkspaceFileInput();
 }
 
 function showFavoritesWorkspace(force = false) {
@@ -1079,7 +1106,12 @@ function showDevicesWorkspace(force = false) {
 }
 
 // ─── Java → JS ────────────────────────────────────────────────────────────────
-window.onBridgeReady = () => { loadSettings(); setStatus(t('loading'), true); window.bridge.loadApps(); };
+window.onBridgeReady = () => {
+    loadSettings();
+    syncWorkspaceFileInput();
+    setStatus(t('loading'), true);
+    window.bridge.loadApps();
+};
 
 function appIdentityKey(app) {
     if (app && app.type !== 'folder' && app.fileId) return 'file:' + app.fileId;
@@ -1089,20 +1121,29 @@ function appIdentityKey(app) {
     return 'metadata:' + ((app && app.metadataMessageId) || '');
 }
 
-let confirmedApps = [], confirmedFavorites = [], confirmedDevices = [];
+let confirmedApps = new Map(), confirmedFavorites = [], confirmedDevices = [];
 let pendingLibraryChanges = [];
+let selectionEntries = null;
+
+function replaceConfirmedApps(apps) {
+    confirmedApps = new Map(apps.map(app => [appIdentityKey(app), app]));
+}
 
 function projectLibraryChanges() {
+    if (uploadPublicationRenderTimer) clearTimeout(uploadPublicationRenderTimer);
+    uploadPublicationRenderTimer = 0;
+    selectionEntries = null;
     if (!pendingLibraryChanges.length) {
-        allApps = confirmedApps;
+        allApps = [...confirmedApps.values()];
         specialItems = confirmedFavorites;
         deviceItems = confirmedDevices;
         return;
     }
-    const libraryKeys = new Set(confirmedApps.map(appIdentityKey));
+    const libraryKeys = new Set(confirmedApps.keys());
     const favoriteKeys = new Set(confirmedFavorites.map(appIdentityKey));
     const deviceKeys = new Set(confirmedDevices.map(appIdentityKey));
-    const byId = new Map([...confirmedFavorites, ...confirmedDevices, ...confirmedApps].map(app => [appIdentityKey(app), app]));
+    const byId = new Map([...confirmedFavorites, ...confirmedDevices].map(app => [appIdentityKey(app), app]));
+    for (const [key, app] of confirmedApps) byId.set(key, app);
     const folderParents = new Map([...byId.values()].filter(app => app.type === 'folder').map(app => [app.folderId, app.parentFolderId]));
     for (const { source, destination, creatingFolder } of pendingLibraryChanges) {
         const key = appIdentityKey(source);
@@ -1169,14 +1210,14 @@ let registryValidationUsesCache = false;
 window._onRegistryLoadStarted = hasCache => {
     registryValidationUsesCache = Boolean(hasCache);
     if (!registryValidationUsesCache) folderLoadingPath = '/';
-    if (!registryValidationUsesCache) { confirmedApps = []; projectLibraryChanges(); }
+    if (!registryValidationUsesCache) { confirmedApps.clear(); projectLibraryChanges(); }
     setStatus(registryValidationUsesCache ? t('validatingServer') : t('loading'), true);
     render();
 };
 
 window._onCachedAppsLoaded = apps => {
     if (!Array.isArray(apps)) return;
-    confirmedApps = apps;
+    replaceConfirmedApps(apps);
     projectLibraryChanges();
     syncOpenMarkdownApps();
     render();
@@ -1213,23 +1254,30 @@ window._onLibraryStatistics = statistics => {
 
 window._onAppsBatch = apps => {
     if (!Array.isArray(apps) || !apps.length) return;
-    const byId = new Map(confirmedApps.map(app => [appIdentityKey(app), app]));
-    apps.forEach(app => byId.set(appIdentityKey(app), app));
-    confirmedApps = [...byId.values()];
-    projectLibraryChanges();
-    syncOpenMarkdownApps();
-    if (isSettingsOpen() || activeWorkspaceTab !== 'files') { libraryReconciliationPending = true; return; }
-    if (!uploadPublicationRenderTimer) uploadPublicationRenderTimer = setTimeout(() => {
-        uploadPublicationRenderTimer = 0;
-        if (isSettingsOpen() || activeWorkspaceTab !== 'files') { libraryReconciliationPending = true; return; }
-        render(); scheduleVisibleThumbnails(); refreshSidebarSummary();
+    for (const app of apps) confirmedApps.set(appIdentityKey(app), app);
+    if (uploadPublicationRenderTimer) return;
+    uploadPublicationRenderTimer = setTimeout(() => {
+        if (isSettingsOpen() || activeWorkspaceTab !== 'files') {
+            flushUploadPublications();
+            libraryReconciliationPending = true;
+            return;
+        }
+        render();
+        scheduleVisibleThumbnails();
+        refreshSidebarSummary();
     }, 100);
 };
+
+function flushUploadPublications() {
+    if (!uploadPublicationRenderTimer) return;
+    projectLibraryChanges();
+    syncOpenMarkdownApps();
+}
 
 window._onAppsRemoved = apps => {
     if (!Array.isArray(apps) || !apps.length) return;
     const removed = new Set(apps.map(appIdentityKey));
-    confirmedApps = confirmedApps.filter(app => !removed.has(appIdentityKey(app)));
+    for (const key of removed) confirmedApps.delete(key);
     confirmedFavorites = confirmedFavorites.filter(app => !removed.has(appIdentityKey(app)));
     confirmedDevices = confirmedDevices.filter(app => !removed.has(appIdentityKey(app)));
     projectLibraryChanges();
@@ -1241,7 +1289,7 @@ window._onAppsRemoved = apps => {
 window._onAppsLoaded = apps => {
     if (folderLoadingPath === '/') folderLoadingPath = '';
     if (currentPath === '/@trash') { trashLoaded = true; folderLoadingPath = ''; }
-    confirmedApps = apps;
+    replaceConfirmedApps(apps);
     projectLibraryChanges();
     syncOpenMarkdownApps();
     render();
@@ -1257,7 +1305,9 @@ window._onTrashEmptying = active => {
 window._onFolderIndexReconciled = (folderId, entries) => {
     if (!Array.isArray(entries)) return;
     const id = String(folderId || 'root').toLowerCase();
-    confirmedApps = confirmedApps.filter(entry => String(entry.parentFolderId || 'root').toLowerCase() !== id).concat(entries);
+    for (const [key, entry] of confirmedApps)
+        if (String(entry.parentFolderId || 'root').toLowerCase() === id) confirmedApps.delete(key);
+    for (const entry of entries) confirmedApps.set(appIdentityKey(entry), entry);
     projectLibraryChanges();
     syncOpenMarkdownApps();
     if (!['files','trash'].includes(activeLibraryView) || !currentFolderIds.some(folder => String(folder).toLowerCase() === id)) return;
@@ -1270,7 +1320,7 @@ window._onLocalAppsChanged = apps => {
     if (!Array.isArray(apps)) return;
     folderFileCounts.clear();
     requestedFolderStatistics.clear();
-    confirmedApps = apps;
+    replaceConfirmedApps(apps);
     projectLibraryChanges();
     syncOpenMarkdownApps();
     render();
@@ -1309,7 +1359,8 @@ window._onServerIndexRefreshed = rebuilt => {
 window._onFavoriteChanged = entry => {
     if (!entry) return;
     const key = appIdentityKey(entry);
-    confirmedApps = confirmedApps.map(app => appIdentityKey(app) === key ? Object.assign(app, entry) : app);
+    const confirmed = confirmedApps.get(key);
+    if (confirmed) Object.assign(confirmed, entry);
     confirmedFavorites = confirmedFavorites.filter(app => appIdentityKey(app) !== key);
     if (entry.favorite) confirmedFavorites.push(entry);
     projectLibraryChanges();
@@ -2490,8 +2541,183 @@ window._onEncryptionKeyImported = legacy => setStatus(t(legacy === true ? 'encry
 window._onRecoveryPasswordRequired = requestId => {
     if (typeof requestId === 'string' && requestId) openRecoveryPasswordDialog('import', requestId);
 };
-window._onDragOver  = () => { dragOverlay.classList.add('drag-active'); dragOverlay.setAttribute('aria-hidden', 'false'); };
-window._onDragLeave = () => { dragOverlay.classList.remove('drag-active'); dragOverlay.setAttribute('aria-hidden', 'true'); };
+function canUseWorkspaceFileInput() {
+    return activeWorkspaceTab === 'files' && activeLibraryView === 'files' &&
+        !isSettingsOpen() && previewOverlay.classList.contains('hidden');
+}
+
+function syncWorkspaceFileInput() {
+    const allowed = canUseWorkspaceFileInput();
+    if (allowed === workspaceFileInputAllowed) return;
+    workspaceFileInputAllowed = allowed;
+    document.body.toggleAttribute('data-workspace-file-input', allowed);
+    window.bridge?.setWorkspaceFileInput?.(allowed);
+    if (!allowed) window._onDragLeave();
+}
+
+function positionFileDropOverlay() {
+    const {left, top, width, height} = $('main-area').getBoundingClientRect();
+    Object.assign(dragOverlay.style, {left:left + 'px', top:top + 'px', width:width + 'px', height:height + 'px'});
+}
+
+window._onDragOver = () => {
+    if (!canUseWorkspaceFileInput() || dragOverlay.classList.contains('drag-active')) return;
+    stopWorkspacePointerGestures();
+    positionFileDropOverlay();
+    $('main-area').classList.add('file-drop-active');
+    dragOverlay.classList.add('drag-active');
+    dragOverlay.setAttribute('aria-hidden', 'false');
+};
+window._onDragLeave = () => {
+    $('main-area').classList.remove('file-drop-active');
+    dragOverlay.classList.remove('drag-active');
+    dragOverlay.setAttribute('aria-hidden', 'true');
+};
+
+function setupWorkspaceFileInput() {
+    const hasFiles = event => event.dataTransfer?.types.includes('Files');
+    window.addEventListener('dragover', event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = canUseWorkspaceFileInput() ? 'copy' : 'none';
+        window._onDragOver();
+    });
+    window.addEventListener('dragleave', event => {
+        if (hasFiles(event) && !event.relatedTarget &&
+            (event.clientX <= 0 || event.clientY <= 0 || event.clientX >= innerWidth || event.clientY >= innerHeight))
+            window._onDragLeave();
+    });
+    window.addEventListener('drop', event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        window._onDragLeave();
+    });
+    window.addEventListener('wheel', event => {
+        if (dragOverlay.classList.contains('drag-active')) event.preventDefault();
+    }, { capture:true, passive:false });
+    window.addEventListener('blur', window._onDragLeave);
+    window.addEventListener('resize', () => {
+        if (dragOverlay.classList.contains('drag-active')) positionFileDropOverlay();
+    });
+    document.addEventListener('copy', copyLibrarySelection);
+    document.addEventListener('paste', pasteIntoLibrary);
+    document.addEventListener('keydown', event => {
+        if (!event.isTrusted || event.defaultPrevented || event.repeat || !(event.ctrlKey || event.metaKey) ||
+            event.shiftKey || event.altKey || event.key.toLowerCase() !== 'v' || !canPasteInLibrary(event.target)) return;
+        nativePaste = { destination:currentPath, started:performance.now(), result:askNativeClipboard(currentPath) };
+    });
+}
+
+function canUseLibraryClipboard(target) {
+    return activeWorkspaceTab === 'files' && !isSettingsOpen() && previewOverlay.classList.contains('hidden') &&
+        !document.querySelector('.modal-overlay:not(.hidden)') &&
+        !target?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])');
+}
+
+function canPasteInLibrary(target) {
+    return activeLibraryView === 'files' && canUseLibraryClipboard(target);
+}
+
+function copyLibrarySelection(event) {
+    if (!event.clipboardData || event.defaultPrevented || (!copyFromMenu &&
+        (!canUseLibraryClipboard(event.target) || window.getSelection()?.toString()))) return;
+    const selected = copyFromMenu || getSelectedApps();
+    const files = (selected.length ? selected : [focusedFileApp()])
+        .filter(app => app?.metadataMessageId && !isFolderApp(app) && !isTrashApp(app));
+    if (!files.length) return;
+    libraryClipboard = { id:crypto.randomUUID(), files:files.map(app => app.metadataMessageId) };
+    event.clipboardData.setData(libraryClipboardFormat, libraryClipboard.id);
+    event.clipboardData.setData('text/plain', files.map(app => app.name).join('\n'));
+    event.preventDefault();
+}
+
+function copyLibraryContextItem(app) {
+    if (!app) return;
+    copyFromMenu = selectedKeys.has(itemKey(app)) ? getSelectedApps() : [app];
+    try { document.execCommand('copy'); }
+    finally { copyFromMenu = null; }
+}
+
+function waitForClipboardReply(pending, requestId, send) {
+    return new Promise(resolve => {
+        const timer = setTimeout(() => finish(null), 15000);
+        function finish(result) {
+            clearTimeout(timer);
+            pending.delete(requestId);
+            resolve(result);
+        }
+        pending.set(requestId, finish);
+        send();
+    });
+}
+
+window._onClipboardPathsHandled = (id, accepted) => clipboardPathReplies.get(id)?.(accepted);
+window._onClipboardFileWritten = (id, error) => clipboardFileReplies.get(id)?.({error});
+
+function askNativeClipboard(destination) {
+    const id = crypto.randomUUID().replaceAll('-', '');
+    return waitForClipboardReply(clipboardPathReplies, id, () => window.bridge.pasteLocalFiles(id, destination));
+}
+
+function pasteCopiedLibraryFiles(destination) {
+    if (libraryClipboard && canPasteInLibrary(null) && currentPath === destination)
+        window.bridge.pasteLibraryFiles(JSON.stringify(libraryClipboard.files), destination);
+}
+
+async function pasteIntoLibrary(event) {
+    if (!event.isTrusted || event.defaultPrevented || !event.clipboardData || !canPasteInLibrary(event.target)) return;
+    const destination = currentPath;
+    const previous = nativePaste;
+    nativePaste = null;
+    if (libraryClipboard && event.clipboardData.getData(libraryClipboardFormat) === libraryClipboard.id) {
+        event.preventDefault();
+        pasteCopiedLibraryFiles(destination);
+        return;
+    }
+    const files = [...event.clipboardData.files];
+    const paths = previous?.destination === destination && performance.now() - previous.started < 1500
+        ? previous.result : askNativeClipboard(destination);
+    if (!files.length) return;
+    event.preventDefault();
+    if (await paths || stagingClipboardFiles) return;
+
+    stagingClipboardFiles = true;
+    try {
+        for (const file of files) {
+            if (!canPasteInLibrary(null) || currentPath !== destination) break;
+            await stageClipboardFile(file, destination);
+        }
+    } catch (error) {
+        window._onNonfatalError(error.message || t('clipboardFileFailed'));
+    } finally {
+        stagingClipboardFiles = false;
+    }
+}
+
+async function stageClipboardFile(file, destination) {
+    const id = crypto.randomUUID().replaceAll('-', '');
+    async function sendAndWait(send) {
+        const reply = await waitForClipboardReply(clipboardFileReplies, id, send);
+        if (!reply || reply.error) throw new Error(reply?.error || t('clipboardFileFailed'));
+    }
+    try {
+        await sendAndWait(() => window.bridge.beginClipboardFile(id, destination, file.name || 'clipboard.png', file.size));
+        for (let offset = 0; offset < file.size; offset += clipboardBlockBytes) {
+            const block = file.slice(offset, offset + clipboardBlockBytes);
+            const data = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result).split(',', 2)[1]);
+                reader.onerror = () => reject(new Error(t('clipboardFileFailed')));
+                reader.readAsDataURL(block);
+            });
+            await sendAndWait(() => window.bridge.appendClipboardFile(id, offset, data));
+        }
+        await sendAndWait(() => window.bridge.finishClipboardFile(id));
+    } catch (error) {
+        window.bridge.cancelClipboardFile(id);
+        throw error;
+    }
+}
 window._onPathChosen = (type, path) => {
     if (type==='download') { $('setting-dlpath').value  = path; settings.downloadPath = path; }
     else if (type==='data') { $('setting-datapath').value = path; settings.dataPath = path; }
@@ -2583,11 +2809,23 @@ window._opsAdd = (id, type, name) => {
             <div class="op-progress-line"><div class="op-progress"><div class="op-progress-bar" id="op-progress-${id}" style="width:0%"></div></div><span class="op-percent" id="op-percent-${id}">0%</span></div>
         </div>`;
     opsList.appendChild(item);
+    if (type === 'download') showPreviewDownloadNotice(name);
     if (['upload','download'].includes(type)) updateTransferPauseButton(item.querySelector('.op-icon'), id, -1, 'active');
     if (type === 'cleanup') { item.setAttribute('aria-busy', 'true'); $('op-percent-' + id).textContent = '…'; }
     opsList.scrollTop = opsList.scrollHeight;
     refreshOpsTitle();
 };
+
+let previewDownloadNoticeTimer = 0;
+function showPreviewDownloadNotice(name) {
+    if (previewOverlay.classList.contains('hidden')) return;
+    const fullscreen = document.fullscreenElement;
+    (fullscreen && previewOverlay.contains(fullscreen) ? fullscreen : previewOverlay).appendChild(previewDownloadNotice);
+    previewDownloadNotice.textContent = t('previewDownloadQueued', {name:truncate(name || t('download'), 72)});
+    previewDownloadNotice.classList.remove('hidden');
+    clearTimeout(previewDownloadNoticeTimer);
+    previewDownloadNoticeTimer = setTimeout(() => previewDownloadNotice.classList.add('hidden'), 4500);
+}
 
 window._opsUploadBatch = (id, names, sizes) => {
     opsPanel.classList.remove('hidden');
@@ -2662,7 +2900,7 @@ function paintUploadRow(batch, index, row) {
     const file = batch.files[index];
     const previousStatus = row.dataset.fileStatus;
     row.dataset.fileStatus = file.status;
-    updateTransferPauseButton(row.querySelector('.op-file-icon'), batch.id, index, file.status);
+    if (previousStatus !== file.status) updateTransferPauseButton(row.querySelector('.op-file-icon'), batch.id, index, file.status);
     const cancelButton = row.querySelector('.op-file-cancel');
     cancelButton.disabled = file.cancelling || uploadTerminalStates.has(file.status);
     const detail = row.querySelector('.op-file-detail');
@@ -2676,10 +2914,12 @@ function paintUploadRow(batch, index, row) {
         indicator.setAttribute('aria-label', percent);
         row.querySelector('.op-file-percent').textContent = percent;
     }
-    if (previousStatus === file.status) return;
-    indicator.className = 'op-file-progress ' + file.status;
-    const symbol = {done:'check',waiting:'schedule',paused:'pause',error:'error',cancelled:'block'}[file.status];
-    indicator.innerHTML = symbol ? icon(symbol,15) : '';
+    if (previousStatus !== file.status) {
+        indicator.className = 'op-file-progress ' + file.status;
+        const symbol = {done:'check',waiting:'schedule',paused:'pause',error:'error',cancelled:'block'}[file.status];
+        indicator.innerHTML = symbol ? icon(symbol,15) : '';
+    }
+    indicator.classList.toggle('has-progress', file.progress > 0 && !uploadTerminalStates.has(file.status));
 }
 
 function renderUploadRows(batch) {
@@ -3381,6 +3621,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Context
     $('ctx-copy').addEventListener('click', () => { const app = ctxTarget; hideCtx(); if (app) window.bridge.copyFile(app.metadataMessageId); });
+    $('ctx-copy-clipboard').addEventListener('click', () => { const app = ctxTarget; hideCtx(); copyLibraryContextItem(app); });
+    $('ctx-paste-clipboard').addEventListener('click', () => {
+        hideCtx();
+        pasteCopiedLibraryFiles(currentPath);
+    });
     $('ctx-info').addEventListener('click', () => { const app = ctxTarget; hideCtx(); if (app) openFileDetails(app, false); });
     $('ctx-versions').addEventListener('click', () => { const app = ctxTarget; hideCtx(); if (app) openFileDetails(app, true); });
     $('ctx-download').addEventListener('click', () => { if (ctxTarget) window.bridge.startDownload(fileRequestId(ctxTarget), ctxTarget.name); hideCtx(); });
@@ -3448,6 +3693,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 'logout');
     });
     $('setting-threads').addEventListener('input', e => { settings.downloadThreads=+e.target.value; $('thr-val').textContent=e.target.value; queueSettingsSave(); });
+    $('setting-force-download').addEventListener('click', () => {
+        settings.forceDownloadParallelism = !settings.forceDownloadParallelism;
+        syncDownloadSettings();
+        saveSettings(false);
+    });
     $('setting-preview-threads').addEventListener('input', e => { settings.previewThreads=+e.target.value; $('preview-thr-val').textContent=e.target.value; queueSettingsSave(); });
     $('setting-video-prefetch').addEventListener('input', e => { settings.videoPrefetchChunks=+e.target.value; $('video-prefetch-val').textContent=e.target.value; queueSettingsSave(); });
     $('setting-generate-video-previews').addEventListener('change', e => { settings.generateVideoPreviews=e.target.checked; queueSettingsSave(); });
@@ -3456,7 +3706,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('setting-force-upload').addEventListener('click', () => {
         settings.forceUploadParallelism = !settings.forceUploadParallelism;
         syncUploadSettings();
-        queueSettingsSave();
+        saveSettings(false);
     });
     $('btn-encryption-standard')?.addEventListener('click', () => {
         encryptionSelection = 'standard';
@@ -3586,6 +3836,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     setupSmoothScroll();
     setupMarqueeSelection();
+    setupWorkspaceFileInput();
     setupRootDropTarget();
     $('main-area').addEventListener('contextmenu', showBackgroundCtx);
     document.addEventListener('contextmenu', e => {
@@ -3594,6 +3845,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     window.addEventListener('resize', scheduleCardPreviewSync);
     document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && (marqueeState || itemDragState)) {
+            stopWorkspacePointerGestures();
+            return;
+        }
         if (!confirmOverlay.classList.contains('hidden')) {
             if (e.key === 'Enter') {
                 e.preventDefault();
@@ -4088,8 +4343,10 @@ function activateWorkspaceTab(id) {
     if (!workspaceTabs || !editorArea) { $('main-area').classList.remove('hidden'); return; }
     const previousTab = activeWorkspaceTab;
     activeWorkspaceTab = id || 'files';
+    if (previousTab !== activeWorkspaceTab) resetWorkspaceSelection();
     $('main-area').classList.toggle('hidden', activeWorkspaceTab !== 'files');
     editorArea.classList.toggle('hidden', activeWorkspaceTab === 'files');
+    syncWorkspaceFileInput();
     if (activeWorkspaceTab !== 'files') editorArea.classList.add('editor-area-active');
     else editorArea.classList.remove('editor-area-active');
     workspaceTabs.querySelectorAll('.workspace-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.tabId === activeWorkspaceTab));
@@ -5130,9 +5387,12 @@ function finishMarkdownAutoSave(id, payload) {
     entry.lastSavedMarkdown = entry.savingMarkdown;
     entry.savingMarkdown = null;
     entry.app = Object.assign(entry.app, payload);
-    const idx = confirmedApps.findIndex(a => (oldMetadataMessageId && a.metadataMessageId === oldMetadataMessageId) || (oldThreadId && fileRequestId(a) === oldThreadId));
-    if (idx >= 0) confirmedApps[idx] = Object.assign(confirmedApps[idx], payload);
-    else confirmedApps.push(Object.assign({}, payload));
+    for (const [key, app] of confirmedApps)
+        if ((oldMetadataMessageId && app.metadataMessageId === oldMetadataMessageId) || (oldThreadId && fileRequestId(app) === oldThreadId)) {
+            confirmedApps.delete(key);
+            break;
+        }
+    confirmedApps.set(appIdentityKey(entry.app), entry.app);
     projectLibraryChanges();
     filesNeedRefresh = true;
     if (activeWorkspaceTab === 'files') refreshFilesIfNeeded();
@@ -5429,144 +5689,143 @@ function marqueeSurfaceBounds() {
 
 function setupMarqueeSelection() {
     const main = $('main-area');
-    main.addEventListener('mousedown', e => {
-        if (e.button !== 0) return;
+    main.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !e.isPrimary || e.pointerType === 'touch') return;
         if (previewOverlay && !previewOverlay.classList.contains('hidden')) return;
         if (e.target.closest('.file-card,.file-row,button,input,select,.modal-overlay,.settings-panel,.preview-overlay,.ctx-menu')) return;
         const surface = marqueeSurfaceBounds();
         if (e.clientX < surface.left || e.clientX > surface.right || e.clientY < surface.top || e.clientY > surface.bottom) return;
+        stopMarqueeSelection();
         hideCtx();
         if (!e.ctrlKey && !e.metaKey && !e.shiftKey) clearSelection();
         const mainRect = surface.mainRect;
         marqueeState = {
+            pointerId:e.pointerId,
             startClientX:e.clientX,
             startClientY:e.clientY,
             lastClientX:e.clientX,
             lastClientY:e.clientY,
             startX:e.clientX - mainRect.left + main.scrollLeft,
             startY:e.clientY - mainRect.top + main.scrollTop,
-            lastX:e.clientX - mainRect.left + main.scrollLeft,
-            lastY:e.clientY - mainRect.top + main.scrollTop,
             additive:e.ctrlKey || e.metaKey || e.shiftKey,
             base:new Set(selectedKeys),
             active:false,
             frame:0,
-            autoScroll:0,
-            autoScrollFrame:0
+            items:null
         };
-        document.addEventListener('mousemove', onMarqueeMove);
-        document.addEventListener('mouseup', onMarqueeUp);
+        if (e.isTrusted) main.setPointerCapture(e.pointerId);
         e.preventDefault();
     });
+    window.addEventListener('pointermove', onMarqueeMove, true);
+    window.addEventListener('pointerup', e => {
+        if (marqueeState?.pointerId !== e.pointerId) return;
+        if (marqueeState.active) updateMarqueeFrame(marqueeState, false);
+        stopMarqueeSelection();
+    }, true);
+    for (const eventName of ['pointercancel','lostpointercapture']) {
+        main.addEventListener(eventName, e => {
+            if (marqueeState?.pointerId === e.pointerId) stopMarqueeSelection();
+        });
+    }
+    window.addEventListener('blur', stopWorkspacePointerGestures);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopWorkspacePointerGestures();
+    });
+    main.addEventListener('scroll', scheduleMarqueeFrame, { passive:true });
+    const resize = new ResizeObserver(invalidateMarqueeGeometry);
+    for (const element of [main, filesGrid, filesList]) resize.observe(element);
 }
 
 function onMarqueeMove(e) {
-    if (!marqueeState) return;
-    updateMarqueePointer(e.clientX, e.clientY);
-    const moved = Math.abs(e.clientX - marqueeState.startClientX) + Math.abs(e.clientY - marqueeState.startClientY);
-    if (!marqueeState.active && moved < 5) return;
-    if (!marqueeState.active) {
-        marqueeState.active = true;
+    const st = marqueeState;
+    if (st?.pointerId !== e.pointerId) return;
+    if (!(e.buttons & 1)) { stopMarqueeSelection(); return; }
+    st.lastClientX = e.clientX;
+    st.lastClientY = e.clientY;
+    const moved = Math.abs(e.clientX - st.startClientX) + Math.abs(e.clientY - st.startClientY);
+    if (!st.active && moved < 5) return;
+    if (!st.active) {
+        st.active = true;
         marqueeEl = document.createElement('div');
         marqueeEl.className = 'selection-rect';
         document.body.appendChild(marqueeEl);
     }
-    if (!marqueeState.frame) marqueeState.frame = requestAnimationFrame(() => {
-        if (!marqueeState) return;
-        marqueeState.frame = 0;
-        updateMarqueeAutoScroll(); updateMarqueeSelection(); updateMarqueeRect();
-    });
+    scheduleMarqueeFrame();
     e.preventDefault();
 }
 
-function onMarqueeUp() {
-    if (marqueeState?.frame) { cancelAnimationFrame(marqueeState.frame); updateMarqueeSelection(); }
-    if (marqueeState && marqueeState.autoScrollFrame) cancelAnimationFrame(marqueeState.autoScrollFrame);
-    if (marqueeEl) marqueeEl.remove();
-    marqueeEl = null;
+function stopMarqueeSelection() {
+    const st = marqueeState;
+    if (!st) return;
     marqueeState = null;
-    document.removeEventListener('mousemove', onMarqueeMove);
-    document.removeEventListener('mouseup', onMarqueeUp);
-}
-
-function updateMarqueePointer(clientX, clientY) {
+    if (st.frame) cancelAnimationFrame(st.frame);
+    marqueeEl?.remove();
+    marqueeEl = null;
     const main = $('main-area');
-    const surface = marqueeSurfaceBounds();
-    const boundedX = Math.max(surface.left, Math.min(surface.right, clientX));
-    const boundedY = Math.max(surface.top, Math.min(surface.bottom, clientY));
-    marqueeState.lastClientX = boundedX;
-    marqueeState.lastClientY = boundedY;
-    marqueeState.lastX = boundedX - surface.mainRect.left + main.scrollLeft;
-    marqueeState.lastY = boundedY - surface.mainRect.top + main.scrollTop;
+    if (main.hasPointerCapture(st.pointerId)) main.releasePointerCapture(st.pointerId);
 }
 
-function updateMarqueeAutoScroll() {
+function stopWorkspacePointerGestures() {
+    stopMarqueeSelection();
+    if (itemDragState) cleanupInternalItemDrag();
+}
+
+function invalidateMarqueeGeometry() {
+    if (marqueeState) marqueeState.items = null;
+    scheduleMarqueeFrame();
+}
+
+function scheduleMarqueeFrame() {
     const st = marqueeState;
-    if (!st || !st.active) return;
-    const rect = marqueeSurfaceBounds();
-    const margin = 78;
-    let speed = 0;
-    if (st.lastClientY < rect.top + margin) speed = -Math.ceil((rect.top + margin - st.lastClientY) / 3);
-    else if (st.lastClientY > rect.bottom - margin) speed = Math.ceil((st.lastClientY - (rect.bottom - margin)) / 3);
-    st.autoScroll = Math.max(-32, Math.min(32, speed));
-    if (st.autoScroll && !st.autoScrollFrame) st.autoScrollFrame = requestAnimationFrame(stepMarqueeAutoScroll);
+    if (!st?.active || st.frame) return;
+    st.frame = requestAnimationFrame(() => {
+        st.frame = 0;
+        if (marqueeState === st) updateMarqueeFrame(st, true);
+    });
 }
 
-function stepMarqueeAutoScroll() {
-    const st = marqueeState;
-    if (!st || !st.active || !st.autoScroll) {
-        if (st) st.autoScrollFrame = 0;
-        return;
-    }
-    const main = $('main-area');
-    main.scrollTop += st.autoScroll;
-    updateMarqueePointer(st.lastClientX, st.lastClientY);
-    updateMarqueeRect();
-    updateMarqueeSelection();
-    st.autoScrollFrame = requestAnimationFrame(stepMarqueeAutoScroll);
-}
-
-function updateMarqueeRect() {
+function updateMarqueeFrame(st, scroll) {
     const main = $('main-area');
     const surface = marqueeSurfaceBounds();
     const mainRect = surface.mainRect;
-    const contentX = Math.min(marqueeState.startX, marqueeState.lastX);
-    const contentY = Math.min(marqueeState.startY, marqueeState.lastY);
-    const x = contentX - main.scrollLeft + mainRect.left;
-    const y = contentY - main.scrollTop + mainRect.top;
-    const w = Math.abs(marqueeState.lastX - marqueeState.startX);
-    const h = Math.abs(marqueeState.lastY - marqueeState.startY);
-    const left = Math.max(surface.left, Math.min(surface.right, x));
-    const top = Math.max(surface.top, Math.min(surface.bottom, y));
-    const right = Math.max(left, Math.min(surface.right, x + w));
-    const bottom = Math.max(top, Math.min(surface.bottom, y + h));
-    Object.assign(marqueeEl.style, { left:left + 'px', top:top + 'px', width:(right - left) + 'px', height:(bottom - top) + 'px' });
-}
-
-function updateMarqueeSelection() {
-    const main = $('main-area');
-    const mainRect = main.getBoundingClientRect();
+    const previousScroll = main.scrollTop;
+    const pointerY = Math.max(surface.top, Math.min(surface.bottom, st.lastClientY));
+    const edge = 78;
+    if (scroll) {
+        if (pointerY < surface.top + edge) main.scrollTop -= Math.ceil((surface.top + edge - pointerY) / 3);
+        else if (pointerY > surface.bottom - edge) main.scrollTop += Math.ceil((pointerY - surface.bottom + edge) / 3);
+    }
+    const offsetX = main.scrollLeft - mainRect.left;
+    const offsetY = main.scrollTop - mainRect.top;
+    const contentX = Math.max(surface.left, Math.min(surface.right, st.lastClientX)) + offsetX;
+    const contentY = pointerY + offsetY;
     const rect = {
-        left:Math.min(marqueeState.startX, marqueeState.lastX),
-        top:Math.min(marqueeState.startY, marqueeState.lastY),
-        right:Math.max(marqueeState.startX, marqueeState.lastX),
-        bottom:Math.max(marqueeState.startY, marqueeState.lastY)
+        left:Math.min(st.startX, contentX),
+        top:Math.min(st.startY, contentY),
+        right:Math.max(st.startX, contentX),
+        bottom:Math.max(st.startY, contentY)
     };
-    const next = marqueeState.additive ? new Set(marqueeState.base) : new Set();
-    main.querySelectorAll('.file-card[data-key],.file-row[data-key]').forEach(el => {
-        if (!el.dataset.key) return;
-        const r = el.getBoundingClientRect();
-        const itemRect = {
-            left:r.left - mainRect.left + main.scrollLeft,
-            top:r.top - mainRect.top + main.scrollTop,
-            right:r.right - mainRect.left + main.scrollLeft,
-            bottom:r.bottom - mainRect.top + main.scrollTop
-        };
-        const hit = !(itemRect.right < rect.left || itemRect.left > rect.right || itemRect.bottom < rect.top || itemRect.top > rect.bottom);
-        if (hit) next.add(el.dataset.key);
+
+    st.items ??= Array.from(main.querySelectorAll('.file-card[data-key],.file-row[data-key]'), el => {
+        const bounds = el.getBoundingClientRect();
+        return { key:el.dataset.key, left:bounds.left + offsetX, right:bounds.right + offsetX,
+            top:bounds.top + offsetY, bottom:bounds.bottom + offsetY };
     });
-    selectedKeys = next;
-    updateSelectionUI();
+    const next = new Set(st.additive ? st.base : []);
+    for (const item of st.items) {
+        if (item.right >= rect.left && item.left <= rect.right && item.bottom >= rect.top && item.top <= rect.bottom)
+            next.add(item.key);
+    }
+    const left = Math.max(surface.left, Math.min(surface.right, rect.left - offsetX));
+    const top = Math.max(surface.top, Math.min(surface.bottom, rect.top - offsetY));
+    const right = Math.max(left, Math.min(surface.right, rect.right - offsetX));
+    const bottom = Math.max(top, Math.min(surface.bottom, rect.bottom - offsetY));
+    Object.assign(marqueeEl.style, { left:left + 'px', top:top + 'px', width:(right - left) + 'px', height:(bottom - top) + 'px' });
+    if (selectedKeys.size !== next.size || [...next].some(key => !selectedKeys.has(key))) {
+        selectedKeys = next;
+        updateSelectionUI();
+    }
+    if (main.scrollTop !== previousScroll) scheduleMarqueeFrame();
 }
 
 function setupRootDropTarget() {
@@ -5625,6 +5884,7 @@ function beginInternalItemDrag(e, app, sourceEl) {
 function onInternalItemDragMove(e) {
     const st = itemDragState;
     if (!st) return;
+    if (e.isTrusted && !(e.buttons & 1)) { cleanupInternalItemDrag(); return; }
     st.x = e.clientX;
     st.y = e.clientY;
     const moved = Math.abs(st.x - st.startX) + Math.abs(st.y - st.startY);
@@ -5711,8 +5971,10 @@ function stepInternalAutoScroll() {
         if (st) st.autoScrollFrame = 0;
         return;
     }
-    $('main-area').scrollTop += st.autoScroll;
-    st.autoScrollFrame = requestAnimationFrame(stepInternalAutoScroll);
+    const main = $('main-area');
+    const previous = main.scrollTop;
+    main.scrollTop += st.autoScroll;
+    st.autoScrollFrame = main.scrollTop === previous ? 0 : requestAnimationFrame(stepInternalAutoScroll);
 }
 
 function onInternalItemDragUp(e) {
@@ -5795,6 +6057,8 @@ function openPreview(app, searchItems = null) {
     previewIndex  = previewFiles.findIndex(a => fileRequestId(a) === fileRequestId(app));
     if (previewIndex < 0) previewIndex = 0;
     previewOverlay.classList.remove('hidden');
+    stopWorkspacePointerGestures();
+    syncWorkspaceFileInput();
     scheduleNativeTitleBarDragRegion(0);
     loadPreviewApp(app, false);
 }
@@ -5813,6 +6077,10 @@ function closePreview() {
     pendingVideoMemoryRecovery = null;
     autoPlayNextVideoId = null;
     previewOverlay.classList.add('hidden');
+    syncWorkspaceFileInput();
+    clearTimeout(previewDownloadNoticeTimer);
+    previewDownloadNotice.classList.add('hidden');
+    if (previewDownloadNotice.parentElement !== previewOverlay) previewOverlay.appendChild(previewDownloadNotice);
     scheduleNativeTitleBarDragRegion(0);
     $('preview-body').innerHTML = `<div class="preview-load-state">
         <div class="preview-progress-ring" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
@@ -5895,6 +6163,8 @@ function makeMoveItem(path, label, depth) {
 
 // ─── Navegação ────────────────────────────────────────────────────────────────
 function navigate(path, addHistory = true, folderId = '') {
+    flushUploadPublications();
+    if (path !== currentPath) resetWorkspaceSelection();
     setActiveLibraryView(path === '/@trash' || path.startsWith('/@trash/') ? 'trash'
         : path === '/@synchronized' || path.startsWith('/@synchronized/') ? 'devices' : 'files');
     if (addHistory && path !== currentPath) { historyBack.push({ path:currentPath, folderIds:[...currentFolderIds] }); historyForward = []; }
@@ -6192,7 +6462,7 @@ function openUploadConflict(requestId, payload = {}) {
     $('upload-conflict-detail').textContent = t('uploadConflictDetails', { existing, batch });
     $('upload-conflict-overwrite').textContent = t('uploadConflictOverwrite');
     $('upload-conflict-keep').textContent = t('uploadConflictKeepBoth');
-    $('upload-conflict-skip').textContent = t('uploadConflictSkip');
+    $('upload-conflict-skip').textContent = t(payload.singleFile ? 'uploadConflictCancel' : 'uploadConflictSkip');
     $('upload-conflict-apply-text').textContent = t('uploadConflictApplyAll');
     $('upload-conflict-apply').checked = false;
     $('upload-conflict-apply-wrap').classList.toggle('hidden', !payload.multipleConflicts);
@@ -6509,7 +6779,7 @@ function loadSettings() {
     settings.accentColorMode = ['system','preset','custom'].includes(settings.accentColorMode) ? settings.accentColorMode : 'system';
     settings.accentColor = normalizeAccentColor(settings.accentColor);
     applyTheme(settings.theme); applyCardSize(settings.cardSize); syncAccentControls();
-    $('setting-threads').value=settings.downloadThreads; $('thr-val').textContent=settings.downloadThreads;
+    syncDownloadSettings();
     $('setting-upload-files').value=settings.maxParallelUploads; $('upload-files-val').textContent=settings.maxParallelUploads;
     syncUploadSettings();
     $('setting-preview-threads').value=settings.previewThreads; $('preview-thr-val').textContent=settings.previewThreads;
@@ -6528,6 +6798,17 @@ function loadSettings() {
     applyI18n();
     syncAccentControls();
 }
+function syncDownloadSettings() {
+    const forced = settings.forceDownloadParallelism === true;
+    const threads = forced ? 16 : settings.downloadThreads;
+    $('setting-threads').value = threads;
+    $('setting-threads').disabled = forced;
+    $('thr-val').textContent = threads;
+    const toggle = $('setting-force-download');
+    toggle.classList.toggle('active', forced);
+    toggle.setAttribute('aria-pressed', String(forced));
+}
+
 function syncUploadSettings() {
     const forced = settings.forceUploadParallelism === true;
     const workers = forced ? 16 : settings.uploadThreads;
@@ -6616,6 +6897,8 @@ function updatePreviewCacheSize(bytes) {
     el.textContent = t('cacheSize', { size:fmtSize(Number(bytes) || 0) });
 }
 function saveSettings(showStatus = true) {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = 0;
     window.bridge.saveSettings(
         settings.cardSize||'medium',
         settings.downloadThreads,
@@ -6642,7 +6925,8 @@ function saveSettings(showStatus = true) {
         settings.forceUploadParallelism === true,
         settings.accentColorMode,
         settings.accentColor,
-        settings.generateVideoPreviews !== false
+        settings.generateVideoPreviews !== false,
+        settings.forceDownloadParallelism === true
     );
     settingsProxyPasswordDirty = false;
     try { localStorage.setItem('organessonium.lang', settings.language||'system'); } catch (_) {}
@@ -6697,11 +6981,13 @@ function setupSettingsCategories() {
 }
 function openSettings() {
     if (isSettingsOpen()) return;
+    resetWorkspaceSelection();
     settingsPanel.classList.remove('hidden');
     settingsPanel.classList.add('open');
     settingsPanel.setAttribute('aria-hidden', 'false');
     document.body.classList.add('settings-view');
     $('main-area').classList.add('hidden');
+    syncWorkspaceFileInput();
     editorArea?.classList.add('hidden');
     $('btn-sidebar-new').disabled = true;
     $('btn-sidebar-new').setAttribute('aria-disabled', 'true');
@@ -6726,6 +7012,7 @@ function closeSettings(restoreWorkspace = true) {
     create.setAttribute('aria-disabled', String(create.disabled));
     if (restoreWorkspace) {
         $('main-area').classList.toggle('hidden', activeWorkspaceTab !== 'files');
+        syncWorkspaceFileInput();
         editorArea?.classList.toggle('hidden', activeWorkspaceTab === 'files');
         if (activeWorkspaceTab === 'files') flushLibraryReconciliation();
     }
@@ -6869,6 +7156,7 @@ function configureContextMenu(mode, app = null) {
     const hasOtherTabs = markdownTabs.size > (ctxTabTarget && ctxTabTarget !== 'files' ? 1 : 0);
 
     showCtxPart('ctx-copy', isItem && !isFolder && !inTrash && !!app.metadataMessageId);
+    showCtxPart('ctx-copy-clipboard', isItem && !isFolder && !inTrash && !!app.metadataMessageId);
     showCtxPart('ctx-info', isItem && !!app.metadataMessageId);
     showCtxPart('ctx-versions', isItem && !isFolder && Array.isArray(app.versions) && app.versions.length > 0);
     showCtxPart('ctx-download', isItem && !!app.threadId && !app.pendingCreation);
@@ -6883,9 +7171,11 @@ function configureContextMenu(mode, app = null) {
     showCtxPart('ctx-pending', pending);
     if (pending) $('ctx-pending').textContent = t('folderPending');
 
-    showCtxPart('ctx-new-folder', activeLibraryView !== 'trash' && (mode === 'background' || isFilesTab));
-    showCtxPart('ctx-upload', activeLibraryView !== 'trash' && (mode === 'background' || isFilesTab));
-    showCtxPart('ctx-upload-folder', activeLibraryView !== 'trash' && (mode === 'background' || isFilesTab));
+    const fileActions = canUseWorkspaceFileInput() && (mode === 'background' || isFilesTab);
+    showCtxPart('ctx-paste-clipboard', fileActions && !!libraryClipboard);
+    showCtxPart('ctx-new-folder', fileActions);
+    showCtxPart('ctx-upload', fileActions);
+    showCtxPart('ctx-upload-folder', fileActions);
     showCtxPart('ctx-refresh', mode === 'background' || isFilesTab);
     showCtxPart('ctx-view-sep', mode === 'background' || isFilesTab);
     showCtxPart('ctx-grid', mode === 'background' || isFilesTab);
@@ -7067,7 +7357,7 @@ function syncRenderedItems(container, items, kind, create) {
 }
 
 function render() {
-    if (uploadPublicationRenderTimer) { clearTimeout(uploadPublicationRenderTimer); uploadPublicationRenderTimer = 0; }
+    flushUploadPublications();
     const trashRootView = activeLibraryView === 'trash' && currentPath === '/@trash';
     $('btn-empty-trash').classList.toggle('hidden', !trashRootView);
     $('btn-restore-trash').classList.toggle('hidden', !trashRootView);
@@ -7104,6 +7394,7 @@ function render() {
             ? [folder, allApps.filter(app => app.type === 'folder' && (app.path || '/') === currentPath && app.name === folder)] : folder), files]);
     if (signature === libraryRenderSignature) { updateSelectionUI(); return; }
     libraryRenderSignature = signature;
+    invalidateMarqueeGeometry();
     resetThumbnailViewport();
     renderPathCrumbs();
     if (!total) {
@@ -7111,12 +7402,16 @@ function render() {
         emptyState.classList.remove('hidden');
         emptyState.classList.toggle('folder-loading', loadingFolder);
         const filtered = !loadingFolder && (typeFilter !== 'all' || dateFilter !== 'all');
-        emptyState.firstElementChild.classList.toggle('hidden', filtered);
+        const trashView = activeLibraryView === 'trash';
+        $('empty-library-icon').classList.toggle('hidden', filtered || trashView);
+        $('empty-trash-icon').classList.toggle('hidden', filtered || !trashView);
         $('empty-filter-icon').classList.toggle('hidden', !filtered);
         $('reset-empty-filters').classList.toggle('hidden', !filtered);
         $('reset-empty-filters').textContent = t('resetFilters');
-        $('empty-title').textContent = loadingFolder ? t('loading') : t(filtered ? 'noMatches' : 'emptyTitle');
-        $('empty-help').textContent = loadingFolder ? '' : t(filtered ? 'filterHint' : activeLibraryView === 'trash' ? 'trashEmptyHelp' : 'emptyHelp');
+        $('empty-title').textContent = loadingFolder ? t('loading') : t(filtered ? 'noMatches' : trashView ? 'trashEmptyTitle' : 'emptyTitle');
+        $('empty-help').textContent = loadingFolder ? '' : filtered ? t('filterHint') :
+            trashView ? t('trashEmptyHelp') : activeLibraryView === 'files' ? t('emptyHelp') : '';
+        clearSelection();
         return;
     }
     emptyState.classList.add('hidden');
@@ -7527,7 +7822,9 @@ function isTrashApp(app) {
     return false;
 }
 function getSelectedApps() {
-    return appsForActiveView().filter(a => selectedKeys.has(itemKey(a)) && a.metadataMessageId);
+    if (!selectedKeys.size) return [];
+    selectionEntries ??= new Map(appsForActiveView().filter(app => app.metadataMessageId).map(app => [itemKey(app), app]));
+    return [...selectedKeys].map(key => selectionEntries.get(key)).filter(Boolean);
 }
 function focusedFileApp() {
     const focused = document.activeElement && document.activeElement.closest
@@ -7537,15 +7834,16 @@ function focusedFileApp() {
     return appsForActiveView().find(a => itemKey(a) === focused.dataset.key && a.metadataMessageId) || null;
 }
 function updateSelectionUI() {
-    const validKeys = new Set(appsForActiveView().filter(a => a.metadataMessageId).map(itemKey));
-    selectedKeys = new Set([...selectedKeys].filter(k => validKeys.has(k)));
-    document.querySelectorAll('[data-key]').forEach(el => {
+    const selectedApps = getSelectedApps();
+    if (selectedApps.length !== selectedKeys.size) selectedKeys = new Set(selectedApps.map(itemKey));
+    $('main-area').querySelectorAll('[data-key]').forEach(el => {
         const selected = selectedKeys.has(el.dataset.key);
         el.classList.toggle('selected', selected);
-        if (el.hasAttribute('aria-selected')) el.setAttribute('aria-selected', selected ? 'true' : 'false');
+        const value = String(selected);
+        if (el.hasAttribute('aria-selected') && el.getAttribute('aria-selected') !== value)
+            el.setAttribute('aria-selected', value);
     });
     const bar = $('selection-bar');
-    const selectedApps = getSelectedApps();
     const count = selectedApps.length;
     bar.classList.toggle('hidden', count === 0);
     $('selection-count').textContent = t('selectedCount', { count });
@@ -7555,6 +7853,12 @@ function updateSelectionUI() {
 function clearSelection() {
     selectedKeys.clear();
     updateSelectionUI();
+}
+
+function resetWorkspaceSelection() {
+    stopWorkspacePointerGestures();
+    selectionEntries = null;
+    clearSelection();
 }
 function toggleSelection(app) {
     const key = itemKey(app);

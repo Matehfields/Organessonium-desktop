@@ -3,7 +3,8 @@ const { readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, session,
+const { fileURLToPath } = require('node:url');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, session,
   shell, systemPreferences, Tray } = require('electron');
 const { origin, mediaOrigin, isAppPage, openAsset, proxyMedia } = require('./protocol.cjs');
 const { dataKey, nativeActions, registerAppImageLauncher } = require('./native.cjs');
@@ -15,6 +16,24 @@ const backendName = 'Organessonium.ElectronBackend' + (process.platform === 'win
 const source = path.resolve(__dirname, '../Organessonium/Organessonium');
 const defaultBackend = path.resolve(__dirname, '../Organessonium/Organessonium.ElectronBackend/bin/Release/net10.0', backendName);
 const maximumMessageBytes = 32 * 1024 * 1024;
+
+function clipboardFilePaths() {
+  for (const format of ['text/uri-list', 'x-special/gnome-copied-files', 'public.file-url']) {
+    const data = clipboard.readBuffer(format);
+    if (!data.length || data.length > 4 * 1024 * 1024) continue;
+    const paths = new Set();
+    for (const line of data.toString('utf8').replace(/\0+$/g, '').split(/\r?\n/)) {
+      if (!line.startsWith('file:')) continue;
+      try {
+        const local = fileURLToPath(line);
+        if (!path.isAbsolute(local)) continue;
+        paths.add(local);
+      } catch { /* An unsupported or malformed file URL is ignored. */ }
+    }
+    if (paths.size > 0 && paths.size <= 10000) return [...paths];
+  }
+  return [];
+}
 
 async function start({ isolatedData, background = process.argv.includes('--background') } = {}) {
   app.setName(product);
@@ -260,6 +279,16 @@ async function start({ isolatedData, background = process.argv.includes('--backg
 
   ipcMain.on('organessonium:message', (event, payload) => {
     if (!authorize(event) || !payload || typeof payload.method !== 'string' || !Array.isArray(payload.args)) return;
+    if (payload.method === 'pasteLocalFiles' && process.platform !== 'win32') {
+      const [requestId, destination] = payload.args;
+      if (new URL(event.senderFrame.url).pathname !== '/index.html' || !browser.isFocused() ||
+          typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId) ||
+          typeof destination !== 'string' || destination.length > 32767) return;
+      let paths = [];
+      try { paths = clipboardFilePaths(); } catch { /* A browser File can still be pasted. */ }
+      send({ kind: 'clipboardPaths', requestId, destination, paths });
+      return;
+    }
     if (Buffer.byteLength(JSON.stringify(payload)) <= maximumMessageBytes)
       send({ kind: 'message', source: event.senderFrame.url, payload });
   });

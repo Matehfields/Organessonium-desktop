@@ -179,11 +179,11 @@ internal static partial class Program
                 _opsUploadBatch('interaction',Array(914).fill('image.jpg'));clearSelection();
                 window.__main=document.getElementById('main-area');window.__surface=marqueeSurfaceBounds();
                 window.__first=document.querySelector('.cards-grid .file-card').getBoundingClientRect();
-                __main.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0,clientX:__surface.left+3,clientY:__surface.top+3}));
+                __main.dispatchEvent(new PointerEvent('pointerdown',{pointerId:1,isPrimary:true,buttons:1,bubbles:true,button:0,clientX:__surface.left+3,clientY:__surface.top+3}));
                 window.__moveStarted=performance.now();
                 for(let i=0;i<20;i++){
                     _opsUploadFileProgress('interaction',i%16,'active',i+1,'Enviando');
-                    document.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:__first.right-2,clientY:__first.bottom-2}));
+                    document.dispatchEvent(new PointerEvent('pointermove',{pointerId:1,isPrimary:true,buttons:1,bubbles:true,clientX:__first.right-2,clientY:__first.bottom-2}));
                 }
                 window.__moveMs=performance.now()-__moveStarted;
                 """);
@@ -191,7 +191,7 @@ internal static partial class Program
             await Check("window.__moveMs<500&&document.querySelector('.selection-rect').getBoundingClientRect().width>100&&selectedKeys.size>0", "a seleção atrasou durante o upload ou não alcançou os cards");
             Console.WriteLine("SELECTION_RESULT " + await view.ExecuteScriptAsync("JSON.stringify({moveMilliseconds:__moveMs,selected:selectedKeys.size,files:allApps.length})"));
             await view.ExecuteScriptAsync("""
-                document.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+                document.dispatchEvent(new PointerEvent('pointerup',{pointerId:1,isPrimary:true,bubbles:true}));
                 window.__navigation=[];window.bridge.setCurrentPath=(...args)=>__navigation.push(args);
                 showTrashWorkspace();_onAppsLoaded(allApps);showFilesWorkspace();showTrashWorkspace();
                 """);

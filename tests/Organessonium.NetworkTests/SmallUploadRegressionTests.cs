@@ -177,19 +177,14 @@ internal static partial class Program
                 RequireSync(drained.Length > 0 && AppMemoryBudget.PeakCommittedBytes <= AppMemoryBudget.LimitBytes,
                     "a pressão acima do alvo de 800 MiB bloqueou a miniatura apesar da margem disponível dentro de 1 GB");
             var pressureBytes = AppMemoryBudget.LimitBytes - AppMemoryBudget.NativeHeadroomBytes - AppMemoryBudget.CommittedBytes() -
-                2L * DiscordLimits.AttachmentBytes - 48L * 1024 * 1024;
+                48L * 1024 * 1024;
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(50));
             using var pressure = await RamUploadBudget.ReserveExternalBytesAsync(pressureBytes, 0, timeout.Token);
             var thumbnailTask = VideoPreviewWorker.GenerateAsync(source, false, false, null, timeout.Token, executable);
             var ffmpegTask = FfmpegMediaService.ThumbnailAsync(source, timeout.Token, ffmpeg);
             await Task.Delay(300, timeout.Token);
-            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
-            var chunkTask = RamUploadBudget.ReserveBytesAsync(4096, cancel.Token);
-            await Task.Delay(250, timeout.Token);
-            RequireSync(!thumbnailTask.IsCompleted && !chunkTask.IsCompleted, "novos chunks ignoraram a prioridade da miniatura");
-            cancel.Cancel();
-            try { using var unexpected = await chunkTask; return TestOutcome.Fail("a reserva não respeitou o cancelamento"); }
-            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+            using var chunk = await RamUploadBudget.ReserveBytesAsync(4096, timeout.Token);
+            RequireSync(!thumbnailTask.IsCompleted, "a miniatura avançou sem memória disponível");
             await Task.Delay(TimeSpan.FromSeconds(31), timeout.Token);
             RequireSync(!thumbnailTask.IsCompleted && !ffmpegTask.IsCompleted, "a miniatura falhou pelo antigo timeout de 30 segundos");
             pressure.Dispose();

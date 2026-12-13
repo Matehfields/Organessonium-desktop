@@ -14,6 +14,7 @@ internal static class AppMemoryBudget
     private const uint SilentBreakaway = 0x1000;
     private static readonly object Sync = new();
     private static SafeFileHandle? _job;
+    private static SafeFileHandle? _mediaJob;
     private static int[] _webViewIds = [];
     private static int[] _mediaWorkerIds = [];
     internal static IDisposable RegisterMediaWorker(Process process)
@@ -25,6 +26,15 @@ internal static class AppMemoryBudget
             {
                 if (!IsProcessInJob(process.Handle, _job, out var attached)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 if (!attached && !AssignProcessToJobObject(_job, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (_mediaJob == null)
+                    _mediaJob = CreateMemoryJob(new ExtendedLimits
+                    {
+                        Basic = new BasicLimits { Flags = ProcessMemoryLimit },
+                        ProcessMemory = (UIntPtr)LimitBytes
+                    });
+                if (!IsProcessInJob(process.Handle, _mediaJob, out var mediaAttached) ||
+                    (!mediaAttached && !AssignProcessToJobObject(_mediaJob, process.Handle)))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             _mediaWorkerIds = [.. _mediaWorkerIds, process.Id];
         }
@@ -45,19 +55,25 @@ internal static class AppMemoryBudget
         lock (Sync)
         {
             if (_job != null) return;
-            var job = CreateJobObject(IntPtr.Zero, null);
-            if (job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            // Keep measuring the backend without imposing a process-wide ceiling on transfer buffers.
+            var job = CreateMemoryJob(new ExtendedLimits { Basic = new BasicLimits { Flags = SilentBreakaway } });
             try
             {
-                var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = ProcessMemoryLimit | SilentBreakaway }, ProcessMemory = (UIntPtr)LimitBytes };
-                if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>()))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
                 using var process = Process.GetCurrentProcess();
                 if (!AssignProcessToJobObject(job, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 _job = job;
             }
             catch { job.Dispose(); throw; }
         }
+    }
+
+    private static SafeFileHandle CreateMemoryJob(ExtendedLimits limits)
+    {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (!job.IsInvalid && SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>())) return job;
+        var error = Marshal.GetLastWin32Error();
+        job.Dispose();
+        throw new Win32Exception(error);
     }
 
     internal static void RegisterWebViewProcesses(IEnumerable<int> processIds)
@@ -69,7 +85,7 @@ internal static class AppMemoryBudget
     internal static long CommittedBytes()
     {
         // The backend and explicitly registered media workers share admission accounting.
-        // Browser processes are observed separately and never consume this process limit.
+        // Browser processes are observed separately.
         var job = _job;
         if (job != null && QueryJobMemory(job, 28, out var usage, (uint)Marshal.SizeOf<MemoryUsage>(), IntPtr.Zero))
             return checked((long)usage.Current);

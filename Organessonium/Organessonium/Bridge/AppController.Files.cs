@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using Organessonium.Models;
 using Organessonium.Services;
 
@@ -67,10 +68,22 @@ public sealed partial class AppController
         await StartDownloadAsync(entry.ThreadId, entry.Name, selectedVersion: entry);
     }
 
-    private async Task CopyFileAsync(string metadataMessageId)
+    private async Task PasteLibraryFilesAsync(string fileIds, string destination)
+    {
+        await AwaitFolderCreationAsync(destination);
+        var ids = JsonSerializer.Deserialize<string[]>(fileIds) ?? [];
+        foreach (var id in ids.Distinct(StringComparer.Ordinal))
+        {
+            if (_loggingOut || _closing) return;
+            await CopyFileAsync(id, destination);
+        }
+    }
+
+    private async Task CopyFileAsync(string metadataMessageId, string? destination = null)
     {
         var original = await FindDetailedFileAsync(metadataMessageId);
         if (original.Type != "file") throw new InvalidOperationException("Fazer cópia está disponível para arquivos.");
+        var target = destination ?? original.Path;
         var opId = NewId();
         var token = BeginTransferOperation(opId);
         var directory = Directory.CreateTempSubdirectory("organessonium_copy_");
@@ -82,19 +95,26 @@ public sealed partial class AppController
             var entries = CurrentLocalEntries();
             var extension = Path.GetExtension(original.Name);
             var stem = Path.GetFileNameWithoutExtension(original.Name);
-            var copyName = "Cópia de " + stem + extension;
-            for (var number = 2; entries.Any(item => item.Path == original.Path && item.Name.Equals(copyName, StringComparison.OrdinalIgnoreCase)); number++)
+            var registry = Registry();
+            var targetId = target == "/" ? AppRegistry.RootFolderId :
+                FolderIdForPath(entries, target) ?? await registry.ResolveFolderIdByPathAsync(target, token);
+            if (string.IsNullOrEmpty(targetId)) throw new IOException("A pasta de destino não está disponível.");
+            var targetEntries = await registry.LoadCachedFolderAsync(targetId, target, token);
+            var usedNames = entries.Where(entry => entry.Path == target).Concat(targetEntries)
+                .Select(entry => entry.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var copyName = destination != null && !usedNames.Contains(original.Name) ? original.Name : "Cópia de " + stem + extension;
+            for (var number = 2; usedNames.Contains(copyName); number++)
                 copyName = $"Cópia de {stem} ({number}){extension}";
             var source = new FileInfo(Path.Combine(directory.FullName, PathRules.CleanFileName(copyName)));
             await Task.Run(() => File.Move(downloaded.FullName, source.FullName), token);
             var settings = _store.Load();
             var uploader = new ForumUploader(RequireApi(), settings.AppsForumId,
                 Organessonium.Services.MetadataEncryption.MetadataCodec.ForEncryption(_encryption, () => _store.Load().EncryptionMode));
-            var registry = Registry();
-            var copy = await Task.Run(() => UploadSingleAsync(opId, 0, 1, source, original.Path, entries, uploader,
+            var copy = await Task.Run(() => UploadSingleAsync(opId, 0, 1, source, target, entries, uploader,
                 registry, settings, new UiThrottle(), token), token);
-            ReplaceLocalEntry(entries, copy);
-            await PublishLocalRegistryAsync(registry, entries);
+            var visible = CurrentLocalEntries();
+            ReplaceLocalEntry(visible, copy);
+            await PublishLocalRegistryAsync(registry, visible, refreshStatistics: false, incremental: true, changedEntry: copy);
             await OpsUpdateAsync(opId, "done", "Cópia criada");
         }
         catch (OperationCanceledException) { await OpsUpdateAsync(opId, "cancelled", "Cancelado"); }
