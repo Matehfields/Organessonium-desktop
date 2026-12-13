@@ -5,12 +5,13 @@ param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
     [string]$Title,
     [string]$Repository = $env:GITHUB_REPOSITORY,
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$IncludeStorePackages,
     [switch]$IncludeElectron
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$repoRoot = [System.IO.Path]::GetFullPath($RepositoryRoot)
 $directory = [System.IO.Path]::GetFullPath($ArtifactDirectory)
 Import-Module (Join-Path $repoRoot 'tools\Versioning.psm1') -Force
 $info = Get-OrganessoniumVersionInfo -RepositoryRoot $repoRoot
@@ -55,7 +56,7 @@ $testParameters = @{ ArtifactDirectory = $directory; RepositoryRoot = $repoRoot 
 if (-not $IncludeStorePackages) {
     $testParameters.SkipStorePackages = $true
 }
-& (Join-Path $PSScriptRoot 'Test-ReleaseArtifacts.ps1') @testParameters
+& (Join-Path $repoRoot 'release/Test-ReleaseArtifacts.ps1') @testParameters
 if ($LASTEXITCODE -ne 0) {
     throw 'A validação dos artefatos falhou; a release não será publicada.'
 }
@@ -84,11 +85,46 @@ if (Test-Path -LiteralPath $stage) {
 }
 $null = New-Item -ItemType Directory -Force -Path $stage
 $stagedFiles = @()
+$splitNotes = @()
 foreach ($relativePath in $selected) {
-    $source = Join-Path $directory $relativePath.Replace('/', '\')
-    $destination = Join-Path $stage ([System.IO.Path]::GetFileName($relativePath))
-    Copy-Item -LiteralPath $source -Destination $destination -Force
-    $stagedFiles += $destination
+    $source = Get-Item -LiteralPath (Join-Path $directory $relativePath) -ErrorAction Stop
+    if ($source.Length -lt 2GB) {
+        $destination = Join-Path $stage $source.Name
+        Copy-Item -LiteralPath $source.FullName -Destination $destination -Force
+        $stagedFiles += $destination
+        continue
+    }
+
+    $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (!$sevenZip) { $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
+    if (!(Test-Path -LiteralPath $sevenZip -PathType Leaf)) { throw 'Instale o 7-Zip para publicar arquivos de 2 GiB ou mais.' }
+
+    $archive = Join-Path $stage "$($source.Name).7z"
+    Push-Location -LiteralPath $source.DirectoryName
+    try {
+        & $sevenZip a -t7z -mx=0 -v1900m $archive $source.Name
+        if ($LASTEXITCODE -ne 0) { throw "Não foi possível dividir $($source.Name)." }
+        & $sevenZip t "$archive.001"
+        if ($LASTEXITCODE -ne 0) { throw "Os volumes de $($source.Name) falharam na verificação." }
+    }
+    finally {
+        Pop-Location
+    }
+
+    $volumes = @(Get-ChildItem -LiteralPath $stage -Filter "$($source.Name).7z.*" -File | Sort-Object Name)
+    if ($volumes.Count -lt 2 -or ($volumes | Where-Object { $_.Length -le 0 -or $_.Length -ge 2GB })) {
+        throw "Os volumes de $($source.Name) não atendem ao limite da release."
+    }
+    $stagedFiles += $volumes.FullName
+    $originalHash = (Get-FileHash -LiteralPath $source.FullName).Hash.ToLowerInvariant()
+    $splitNotes += '- Baixe todos os volumes de `{0}.7z` e abra `{1}` no 7-Zip para extrair o arquivo. O SHA-256 do arquivo extraído é `{2}`.' -f $source.Name, $volumes[0].Name, $originalHash
+}
+
+if ($splitNotes.Count -gt 0) {
+    $extendedNotes = Join-Path $stage 'release-notes.md'
+    @((Get-Content -LiteralPath $NotesFile -Raw).TrimEnd(), '', '### Arquivos em volumes', '') + $splitNotes |
+        Set-Content -LiteralPath $extendedNotes -Encoding utf8
+    $NotesFile = $extendedNotes
 }
 
 $hashLines = foreach ($file in $stagedFiles) {
@@ -124,10 +160,15 @@ else {
     }
 }
 
-$uploadArguments = @('release', 'upload', $Tag) + $stagedFiles + @('--repo', $Repository, '--clobber')
-& gh @uploadArguments
-if ($LASTEXITCODE -ne 0) {
-    throw "O envio dos artefatos falhou. O rascunho da release $Tag foi preservado para recuperação."
+foreach ($file in $stagedFiles) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        & gh release upload $Tag $file --repo $Repository --clobber
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($attempt -eq 3) {
+            throw "O envio de $([IO.Path]::GetFileName($file)) falhou. O rascunho da release $Tag foi preservado."
+        }
+        Start-Sleep -Seconds (5 * $attempt)
+    }
 }
 
 $publishedJson = & gh release view $Tag --repo $Repository --json assets

@@ -367,6 +367,7 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 - Compila portáteis e MSIs por padrão; `include_store_packages` inclui MSIX e MSIXBundle.
 - Se o envio falhar, o rascunho permanece para recuperação.
 - Não sobrescreve release já publicada.
+- Arquivos de 2 GiB ou mais são anexados em volumes 7-Zip. Baixe todos os volumes e extraia a partir do arquivo terminado em `.001`. As notas incluem o SHA-256 do arquivo extraído, e o manifesto cobre os volumes.
 
 ### 7.4 `electron.yml`
 

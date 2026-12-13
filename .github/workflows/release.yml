@@ -279,16 +279,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          WORKFLOW_SHA: ${{ github.sha }}
         run: |
+          $publisher = Join-Path $env:RUNNER_TEMP 'Publish-Release.ps1'
+          $script = git show "${env:WORKFLOW_SHA}:release/Publish-Release.ps1"
+          if ($LASTEXITCODE -ne 0 -or !$script) { throw 'Não foi possível ler o publicador do commit do workflow.' }
+          Set-Content -LiteralPath $publisher -Value $script -Encoding utf8
           $parameters = @{
             Tag = $env:TAG
             NotesFile = (Join-Path $env:RUNNER_TEMP 'release-notes.md')
             ArtifactDirectory = "artifacts/releases/$env:VERSION-build.$env:BUILD"
             Repository = '${{ github.repository }}'
+            RepositoryRoot = $PWD.Path
             IncludeElectron = $true
           }
           if ('${{ inputs.include_store_packages }}' -eq 'true') { $parameters.IncludeStorePackages = $true }
-          ./release/Publish-Release.ps1 @parameters
+          & $publisher @parameters
 
       - name: Remover certificado temporário
         if: always()
