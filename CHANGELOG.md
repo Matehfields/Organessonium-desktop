@@ -8,6 +8,16 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+## [1.1.1] - 2026-12-13
+
+### Build 20
+
+- O resumo lateral acumula itens e armazenamento na mesma linha durante a leitura dos seriais em paralelo, incluindo Dispositivos.
+- Aplicativo mostra a verificação de metadados e permite refazê-la. Seriais divergentes são corrigidos com base nas entradas confirmadas.
+- Miniaturas aparecem conforme ficam prontas, com até 16 carregamentos simultâneos.
+- A prévia tem um menu de opções ao lado do zoom e um botão dedicado para baixar o arquivo aberto.
+- O título do armazenamento permanece visível durante a conferência dos seriais remotos.
+
 ## [1.1.0] - 2026-12-13
 
 ### Build 19

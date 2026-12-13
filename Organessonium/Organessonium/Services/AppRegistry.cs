@@ -740,7 +740,7 @@ public sealed partial class AppRegistry
                 if (before.TryGetValue(mapping.FolderId, out var previous) &&
                     _mappings.TryGetValue(mapping.FolderId, out var current) && current == previous &&
                     (previous.SerialMessageId != mapping.SerialMessageId || previous.SerialSha256 != mapping.SerialSha256))
-                    await _serials.InvalidateCachedFolderAsync(mapping.FolderId);
+                    _serials.ForgetCachedValidation(mapping.FolderId);
             }
             var currentIds = canonical.Select(mapping => mapping.FolderId)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1817,9 +1817,11 @@ public sealed partial class AppRegistry
         IEnumerable<AppEntry> entries,
         CancellationToken cancellationToken,
         bool publishImmediately = false,
-        bool preserveRemoteSerials = false)
+        bool preserveRemoteSerials = false,
+        FolderIndexMapping? auditedMapping = null,
+        FolderDescriptor? auditedDescriptor = null)
     {
-        if (!publishImmediately && DeferFolderSerial(folderId)) return;
+        if (auditedMapping == null && !publishImmediately && DeferFolderSerial(folderId)) return;
         await _serialSynchronizationGate.WaitAsync(cancellationToken);
         try
         {
@@ -1831,7 +1833,8 @@ public sealed partial class AppRegistry
                 return;
             }
 
-            var descriptor = ResolveFolderDescriptor(normalizedFolderId, folderPath);
+            if (auditedMapping != null && (mapping != auditedMapping || IsFolderBusyForAudit(mapping))) return;
+            var descriptor = auditedDescriptor ?? ResolveFolderDescriptor(normalizedFolderId, folderPath);
             var pending = _store.ReadPendingFolderSerial(normalizedFolderId);
             if (pending != null)
             {
@@ -1845,13 +1848,21 @@ public sealed partial class AppRegistry
                 }
                 else entries = pending.Entries;
             }
+            var children = entries as IReadOnlyList<AppEntry> ?? entries.ToList();
+            var verifiedStorageBytes = auditedMapping == null
+                ? await ResolveSerialStorageBytesAsync(mapping, descriptor.Path, children, cancellationToken)
+                : null;
+            if (!_mappings.TryGetValue(normalizedFolderId, out var latest) || latest != mapping) return;
             var serial = _serials.BuildFolderSerial(
                 normalizedFolderId,
                 descriptor.ParentFolderId,
                 descriptor.Name,
-                entries,
-                MappingSnapshot());
-            var updated = await _serials.SaveFolderAsync(serial, mapping, cancellationToken, preserveRemoteSerials);
+                children,
+                MappingSnapshot(),
+                verifiedStorageBytes);
+            // Keep the confirmed remote serial available until the audited replacement is indexed.
+            var updated = await _serials.SaveFolderAsync(serial, mapping, cancellationToken,
+                preserveRemoteSerials || auditedMapping != null);
             if (updated == mapping)
             {
                 if (pending != null && !string.IsNullOrEmpty(mapping.SerialMessageId))
@@ -1969,10 +1980,16 @@ public sealed partial class AppRegistry
     {
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var total = await ReadLibraryStatisticsAsync(folderId, visited, token, cachedOnly);
-        if (total == null || folderId != RootFolderId || !_mappings.ContainsKey(TrashFolderId) || visited.Contains(TrashFolderId)) return total;
-        var trash = await ReadLibraryStatisticsAsync(TrashFolderId, visited, token, cachedOnly);
-        return trash == null ? null : new LibraryStatistics(total.FileCount + trash.FileCount,
-            total.FolderCount + trash.FolderCount, total.TotalBytes + trash.TotalBytes);
+        if (total == null || folderId != RootFolderId) return total;
+        foreach (var extra in new[] { TrashFolderId, SynchronizedRootFolderId })
+        {
+            if (visited.Contains(extra) || (!_mappings.ContainsKey(extra) && !_serials.HasCachedFolder(extra))) continue;
+            var nested = await ReadLibraryStatisticsAsync(extra, visited, token, cachedOnly);
+            if (nested == null) return null;
+            total = new LibraryStatistics(total.FileCount + nested.FileCount, total.FolderCount + nested.FolderCount,
+                total.TotalBytes + nested.TotalBytes);
+        }
+        return total;
     }
 
     private async Task<LibraryStatistics?> ReadLibraryStatisticsAsync(
@@ -1986,7 +2003,7 @@ public sealed partial class AppRegistry
             return null;
         }
 
-        var serial = cachedOnly
+        var serial = cachedOnly || (folderId == SynchronizedRootFolderId && !_mappings.ContainsKey(folderId))
             ? await _serials.LoadCachedFolderAsync(folderId, cancellationToken, retainInMemory: false)
             : await _serials.LoadFolderAsync(await GetMappingAsync(folderId, cancellationToken), cancellationToken, retainInMemory: false);
         if (serial != null)

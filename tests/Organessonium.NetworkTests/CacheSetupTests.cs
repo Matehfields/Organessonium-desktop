@@ -95,16 +95,23 @@ internal static partial class Program
                 Children = [new() { Id = "photo", Name = "photo.jpg" }, new() { Id = "folder", IsFolder = true, Name = "Photos" }] });
             await Save(new FolderSerial { FolderId = "folder", Aggregate = new() { TotalBytes = 40L * 1024 * 1024 * 1024 },
                 Children = [new() { Id = "video", Name = "video.mov" }] });
+            await Save(new FolderSerial { FolderId = "synchronized", Aggregate = new() { TotalBytes = 1024 },
+                Children = [new() { Id = "synced-file", Name = "synced.jpg" }] });
             using var api = new DiscordApiClient("isolated-cache-test", new HttpClient(new RejectStartupNetwork()));
             var timer = Stopwatch.StartNew();
-            var statistics = await new AppRegistry(api, store, new AppSettings()).GetCachedLibraryStatisticsAsync();
-            RequireSync(statistics is { FileCount: 2, FolderCount: 1, TotalBytes: 64424509440 }, "os totais locais ignoraram uma pasta/versão ou dependeram da rede");
+            var reads = new List<LibrarySerialProgress>();
+            var statistics = await new AppRegistry(api, store, new AppSettings())
+                .ReadLibrarySerialStatisticsAsync(localOnly: true, reads.Add, default);
+            RequireSync(statistics is { FileCount: 3, FolderCount: 1, TotalBytes: 64424510464 },
+                "os totais locais ignoraram uma pasta ou a área sincronizada");
+            RequireSync(reads.First().Phase == "local" && reads.Last().Read == reads.Last().Total,
+                "a leitura local não emitiu o início e o avanço dos seriais");
             store.SaveLibraryStatistics(statistics!);
             RequireSync(new SettingsStore(root).LoadLibraryStatistics() == statistics, "o agregado não sobreviveu à reabertura");
             Console.WriteLine("METRIC cached startup statistics ms=" + timer.ElapsedMilliseconds);
             var nested = Path.Combine(store.SerialCacheDirectory.FullName, "serial_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("folder"))).ToLowerInvariant() + ".bin");
             await File.WriteAllBytesAsync(nested, "invalid-serial"u8.ToArray());
-            RequireSync(await new AppRegistry(api, store, new AppSettings()).GetCachedLibraryStatisticsAsync() == null &&
+            RequireSync(await new AppRegistry(api, store, new AppSettings()).ReadLibrarySerialStatisticsAsync(true, null, default) == null &&
                 store.LoadLibraryStatistics() == statistics, "serial local inválido apagou o último total ou bloqueou o fallback");
             return TestOutcome.Pass();
         }
@@ -265,11 +272,25 @@ internal static partial class Program
             using var resources = new PreviewResourceRegistry();
             using var adapter = new WebView2PreviewAdapter(view, resources); adapter.Attach();
             var url = resources.Register(file, "image/png");
-            await view.ExecuteScriptAsync("window.__organessoniumSettings={previewEnabled:true};window.onBridgeReady();window.__photo={fileId:'photo',threadId:'photo',name:'photo.png',type:'file',path:'/',parentFolderId:'root'};window._onAppsLoaded([window.__photo]);window.bridge.requestPreview=(id,name)=>window._onPreviewReady('image',name," + JsonSerializer.Serialize(url) + ",id);openPreview(window.__photo);");
+            await view.ExecuteScriptAsync("window.__organessoniumSettings={previewEnabled:true};window.onBridgeReady();window.__photo={fileId:'photo',threadId:'photo',metadataMessageId:'photo-metadata',name:'photo.png',type:'file',path:'/',parentFolderId:'root'};window._onAppsLoaded([window.__photo]);window.bridge.requestPreview=(id,name)=>window._onPreviewReady('image',name," + JsonSerializer.Serialize(url) + ",id);openPreview(window.__photo);");
             const string imageReady = "document.querySelector('#preview-body .preview-img')?.naturalWidth===1";
             for (var attempt = 0; attempt < 50 && await view.ExecuteScriptAsync(imageReady) != "true"; attempt++) await Task.Delay(100);
             await Check(imageReady, "o painel de prévia não exibiu a imagem do cache cifrado");
-            await view.ExecuteScriptAsync("closePreview()");
+            await view.ExecuteScriptAsync("""
+                window.__otherPhoto={...window.__photo,fileId:'other-photo',threadId:'other-photo',metadataMessageId:'other-metadata',name:'other.png'};
+                window._onAppsLoaded([window.__photo,window.__otherPhoto]);
+                toggleSelection(window.__photo);toggleSelection(window.__otherPhoto);
+                $('preview-more').click();
+                """);
+            await Check("$('preview-more').previousElementSibling===$('preview-zoom-controls')&&$('preview-more').getAttribute('aria-expanded')==='true'&&ctxMenu.parentElement===previewOverlay&&$('ctx-move').offsetWidth>0", "o menu de ações não abriu ao lado do zoom na prévia");
+            await Check("$('ctx-download').classList.contains('hidden')&&$('preview-dl').offsetWidth>0", "a prévia duplicou a ação de download ou ocultou o botão dedicado");
+            await view.ExecuteScriptAsync("$('ctx-move').click()");
+            await Check("!moveOverlay.classList.contains('hidden')&&moveTarget.length===1&&moveTarget[0].fileId==='photo'&&selectedKeys.size===2", "o menu da prévia incluiu outros itens selecionados na biblioteca");
+            await view.ExecuteScriptAsync("$('move-cancel').click();$('preview-more').click();$('preview-close').click();clearSelection()");
+            await Check("ctxMenu.classList.contains('hidden')&&$('preview-more').getAttribute('aria-expanded')==='false'", "fechar a prévia deixou aberto o menu de ações");
+            await view.ExecuteScriptAsync("showCtx({clientX:200,clientY:200},window.__photo)");
+            await Check("$('ctx-download').offsetWidth>0", "o menu geral deixou de oferecer o download");
+            await view.ExecuteScriptAsync("hideCtx();clearSelection()");
             using var dummyView = new WebView2();
             var bridge = new WebMessageBridge(dummyView, script => view.ExecuteScriptAsync(script));
             await using var controller = new AppController(new System.Windows.Window(), store, bridge, _ => Task.CompletedTask);
@@ -299,9 +320,20 @@ internal static partial class Program
             for (var attempt = 0; attempt < 50 && store.Load().DownloadPath != customDownload; attempt++) await Task.Delay(50);
             RequireSync(new SettingsStore(store.DataDirectory).Load().DownloadPath == customDownload, "a escolha personalizada de downloads não foi preservada");
             await (Task)typeof(AppController).GetMethod("SendLibraryStatisticsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(controller, [new LibraryStatistics(2, 1, 64424509440)])!;
-            await view.ExecuteScriptAsync("window._onAppsLoaded([]);window._onServerReadState(true)");
-            await Check("document.getElementById('storage-display').textContent.includes('60')&&document.getElementById('server-read-status').querySelector('.svg-icon').getAnimations()[0].effect.getKeyframes().at(-1).transform.includes('-360deg')", "totais locais ou sentido da animação incorretos");
-            await Check("document.getElementById('server-item-count').textContent==='3'", "a quantidade anterior de itens não apareceu");
+            await view.ExecuteScriptAsync("window._onAppsLoaded([])");
+            await bridge.CallAsync("_onLibrarySerialProgress", new LibrarySerialProgress("local", 0, 5, 0, 0));
+            await Check("$('storage-display').textContent==='…'&&$('server-item-count').textContent==='…'", "a leitura mostrou o total salvo antes de começar a contagem");
+            await bridge.CallAsync("_onLibrarySerialProgress", new LibrarySerialProgress("local", 2, 5, 2, 21474836480));
+            await Check("$('sidebar-storage-title').textContent===t('serialReadLocal')&&$('storage-display').textContent.includes('20')&&$('server-item-count').textContent==='2'&&!document.querySelector('.sidebar-server-summary progress')", "a leitura não atualizou a única contagem da barra lateral");
+            await Check("$('server-read-status').querySelector('.svg-icon').getAnimations()[0].effect.getKeyframes().at(-1).transform.includes('-360deg')", "sentido da animação de leitura incorreto");
+            await bridge.CallAsync("_onLibrarySerialProgress", new LibrarySerialProgress("remote", 0, 0, 0, 0));
+            await Check("$('sidebar-storage-title').textContent===t('sidebarStorage')&&$('server-read-status').classList.contains('hidden')&&$('storage-display').textContent.includes('60')&&$('server-item-count').textContent==='3'", "a conferência remota mudou o título, exibiu o ícone ou zerou o total");
+            await bridge.CallAsync("_onLibrarySerialProgress", (object?)null);
+            await bridge.CallAsync("_onLibraryAuditProgress", new LibraryAuditProgress("reading", 3, 5, 241, 0, 0));
+            await view.ExecuteScriptAsync("selectSettingsCategory('application')");
+            await Check("$('server-read-status').classList.contains('hidden')&&$('library-audit-status').textContent===t('libraryAuditReading')&&$('library-audit-bar').value===3&&$('library-audit-count').textContent.includes('241')&&$('btn-library-audit').disabled", "o card não processou a contagem e o estado enviados pela ponte");
+            await bridge.CallAsync("_onLibraryAuditProgress", new LibraryAuditProgress("done", 5, 5, 250, 2, 0));
+            await Check("$('library-audit-status').textContent===t('libraryAuditDone')&&$('library-audit-count').textContent.includes('250')&&!$('btn-library-audit').disabled", "o card não exibiu a conclusão ou não liberou outra verificação");
             await view.ExecuteScriptAsync("localStorage.setItem('private-account','old-bot');");
             await view.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllProfile);
             await Navigate("setup.html");

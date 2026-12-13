@@ -268,7 +268,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
             settings.UploadThreads = Math.Clamp(GetInt(values, "uploadThreads", settings.UploadThreads), 1, 16);
             settings.ForceUploadParallelism = GetBool(values, "forceUploadParallelism", false);
             settings.ForceDownloadParallelism = GetBool(values, "forceDownloadParallelism", false);
-            settings.PreviewThreads = Math.Clamp(GetInt(values, "previewThreads", settings.PreviewThreads), 1, 8);
+            settings.PreviewThreads = Math.Clamp(GetInt(values, "previewThreads", settings.PreviewThreads), 1, AppSettings.MaximumPreviewThreads);
             settings.VideoPrefetchChunks = Math.Clamp(GetInt(values, "videoPrefetchChunks", 1), 0, VideoStreamSession.MaximumPrefetchChunks);
             settings.DownloadPath = WindowsDownloadsFolder.Resolve(Get(values, "downloadPath", settings.DownloadPath));
             settings.DataPath = DataDirectory.FullName;
@@ -405,7 +405,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
             Upsert(connection, "uploadThreads", Math.Clamp(settings.UploadThreads, 1, 16).ToString());
             Upsert(connection, "forceUploadParallelism", settings.ForceUploadParallelism.ToString());
             Upsert(connection, "forceDownloadParallelism", settings.ForceDownloadParallelism.ToString());
-            Upsert(connection, "previewThreads", Math.Clamp(settings.PreviewThreads, 1, 8).ToString());
+            Upsert(connection, "previewThreads", Math.Clamp(settings.PreviewThreads, 1, AppSettings.MaximumPreviewThreads).ToString());
             Upsert(connection, "videoPrefetchChunks", Math.Clamp(settings.VideoPrefetchChunks, 0, VideoStreamSession.MaximumPrefetchChunks).ToString());
             settings.DownloadPath = WindowsDownloadsFolder.Resolve(settings.DownloadPath);
             Upsert(connection, "downloadPath", settings.DownloadPath);
@@ -439,6 +439,22 @@ public sealed class SettingsStore : IEncryptionSecretStore
     }
 
     public List<AppEntry> LoadCachedEntriesForFolder(string folderId) => LoadCachedEntriesForFolder(folderId, null);
+
+    internal long CountCachedFolderDetails(string folderId)
+    {
+        lock (_lock)
+        {
+            using var connection = Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT COUNT(*) FROM app_entries
+                WHERE COALESCE(NULLIF(parent_folder_id, ''), 'root') = $folder
+                AND (type <> 'file' OR size_bytes > 0 OR chunk_count > 0)
+                """;
+            command.Parameters.AddWithValue("$folder", folderId);
+            return (long)command.ExecuteScalar()!;
+        }
+    }
 
     internal sealed record LibrarySearchResult(
         [property: System.Text.Json.Serialization.JsonPropertyName("name")] string Name,
@@ -962,7 +978,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
         settings.UploadThreads = Math.Clamp(GetInt(values, "uploadThreads", settings.UploadThreads), 1, 16);
         settings.ForceUploadParallelism = GetBool(values, "forceUploadParallelism", false);
         settings.ForceDownloadParallelism = GetBool(values, "forceDownloadParallelism", false);
-        settings.PreviewThreads = Math.Clamp(GetInt(values, "previewThreads", settings.PreviewThreads), 1, 8);
+        settings.PreviewThreads = Math.Clamp(GetInt(values, "previewThreads", settings.PreviewThreads), 1, AppSettings.MaximumPreviewThreads);
         settings.DownloadPath = WindowsDownloadsFolder.Resolve(Get(values, "downloadPath", settings.DownloadPath));
         settings.DataPath = DataDirectory.FullName;
         settings.PreviewEnabled = GetBool(values, "previewEnabled", settings.PreviewEnabled);

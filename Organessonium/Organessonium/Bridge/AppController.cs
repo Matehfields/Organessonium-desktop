@@ -102,6 +102,7 @@ public sealed partial class AppController : IAsyncDisposable
     private readonly ConcurrentDictionary<string, DirectoryInfo> _previewDirs = new();
     private readonly ConcurrentDictionary<string, string> _previewUrls = new();
     private readonly ConcurrentDictionary<string, byte> _thumbnailLoads = new();
+    private readonly SemaphoreSlim _thumbnailWorkerLimit = new(AppSettings.MaximumPreviewThreads);
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _thumbnailRequests = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _previewRequests = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource> _accountWork = new();
@@ -305,6 +306,7 @@ public sealed partial class AppController : IAsyncDisposable
             case "setFavorite": _ = RunAsync(() => SetFavoriteAsync(ArgString(args, 0), ArgBool(args, 1, false))); return Task.CompletedTask;
             case "refreshCurrentFolder": _ = RunAsync(RefreshCurrentFolderAsync); return Task.CompletedTask;
             case "refreshServerIndex": _ = RunAsync(() => RefreshServerIndexAsync(ArgBool(args, 0, false))); return Task.CompletedTask;
+            case "runLibraryAudit": _ = RunAsync(() => RunLibraryAuditAsync(Registry(), RequireApi().PayloadLifetime, refreshMappings: true)); return Task.CompletedTask;
             case "loadVisibleThumbnails": _ = RunAsync(() => RunTrackedThumbnailRequestAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
             case "loadVisibleFolderStatistics": _ = RunAsync(() => LoadVisibleFolderStatisticsAsync(ArgString(args, 0))); return Task.CompletedTask;
             case "requestPreview": _ = RunAsync(() => RunTrackedPreviewAsync(() => RequestPreviewAsync(ArgString(args, 0), ArgString(args, 1)))); return Task.CompletedTask;
@@ -725,13 +727,11 @@ public sealed partial class AppController : IAsyncDisposable
         {
             await _bridge.CallAsync("_onServerReadState", true);
             var registry = Registry();
+            await _bridge.CallAsync("_onLibrarySerialProgress", new LibrarySerialProgress("local", 0, 0, 0, 0));
             await _bridge.CallAsync("_onFolderLoadState", "/", true);
-            var previousStatistics = _store.LoadLibraryStatistics();
-            if (previousStatistics is null or { FileCount: 0, FolderCount: 0, TotalBytes: 0 })
-                previousStatistics = await registry.GetCachedLibraryStatisticsAsync();
-            var needsStatistics = previousStatistics is null or { FileCount: 0, FolderCount: 0, TotalBytes: 0 };
-            if (!needsStatistics) await SendLibraryStatisticsAsync(previousStatistics!);
-            await ResumeLibraryMutationsAsync();
+            if (_store.LoadLibraryStatistics() is { } previousStatistics &&
+                previousStatistics is not { FileCount: 0, FolderCount: 0, TotalBytes: 0 })
+                await SendLibraryStatisticsAsync(previousStatistics);
             var cached = await registry.LoadCachedFolderAsync(AppRegistry.RootFolderId, "/");
             _loadedApps = cached;
             var hasCache = cached.Count > 0;
@@ -743,14 +743,11 @@ public sealed partial class AppController : IAsyncDisposable
             if (hasCache) await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
             _ = RunAsync(async () =>
             {
+                var token = RequireApi().PayloadLifetime;
                 try
                 {
-                    await registry.RefreshMappingsAsync();
-                    var refreshed = await registry.LoadFolderSerialAsync(AppRegistry.RootFolderId, "/");
-                    ReplaceLoadedFolder(AppRegistry.RootFolderId, refreshed);
-                    await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
-                    if (needsStatistics) _ = RunAsync(() => PublishStartupStatisticsAsync(registry));
-                    _ = RunAsync(() => registry.ResumePendingFolderSerialsAsync());
+                    await RefreshSerialSummaryAsync(registry, token);
+                    await RefreshVisibleLibrarySerialsAsync(registry, token, loadRoot: true);
                 }
                 catch (OperationCanceledException)
                 {
@@ -766,6 +763,12 @@ public sealed partial class AppController : IAsyncDisposable
                     await _bridge.CallAsync("_onFolderLoadState", "/", false);
                     await _bridge.CallAsync("_onServerReadState", false);
                 }
+                if (!token.IsCancellationRequested)
+                {
+                    await ResumeLibraryMutationsAsync();
+                    _ = RunAsync(() => registry.ResumePendingFolderSerialsAsync(token));
+                    await RunLibraryAuditAsync(registry, token);
+                }
             });
             readStateHandedToRefresh = true;
         }
@@ -773,6 +776,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             if (!readStateHandedToRefresh)
             {
+                await _bridge.CallAsync("_onLibrarySerialProgress", (object?)null);
                 await _bridge.CallAsync("_onFolderLoadState", "/", false);
                 await _bridge.CallAsync("_onServerReadState", false);
             }
@@ -888,21 +892,12 @@ public sealed partial class AppController : IAsyncDisposable
     private async Task RefreshServerIndexAsync(bool rebuildSerials)
     {
         await _bridge.CallAsync("_onServerReadState", true);
+        var registry = Registry();
+        var token = RequireApi().PayloadLifetime;
         try
         {
-            var registry = Registry();
-            async Task Refreshed(string folderId, IReadOnlyList<AppEntry> entries)
-            {
-                ReplaceLoadedFolder(folderId, entries);
-                await Task.CompletedTask;
-            }
-            if (rebuildSerials)
-            {
-                await registry.RefreshServerIndexAsync(true, onFolderRefreshed: Refreshed);
-                await ReadRemoteLibraryMutationsAsync(registry, RequireApi().PayloadLifetime);
-            }
-            else await registry.RefreshSerialIndexAsync(onFolderRefreshed: Refreshed);
-            await _bridge.CallAsync("_onAppsLoaded", _loadedApps);
+            await RefreshSerialSummaryAsync(registry, token);
+            await RefreshVisibleLibrarySerialsAsync(registry, token);
             var favoriteVersion = Interlocked.Increment(ref _favoriteLoadVersion);
             var favorites = await registry.LoadFavoritesAsync(forceRefresh: true);
             if (favoriteVersion == Volatile.Read(ref _favoriteLoadVersion))
@@ -917,13 +912,20 @@ public sealed partial class AppController : IAsyncDisposable
                 _deviceApps = devices;
                 await _bridge.CallAsync("_onSpecialItemsLoaded", "devices", devices);
             }
-            if (rebuildSerials) await PublishLibraryFileCountAsync(registry);
-            else if (await registry.GetCachedLibraryStatisticsAsync() is { } statistics) await SendLibraryStatisticsAsync(statistics);
-            await _bridge.CallAsync("_onServerIndexRefreshed", rebuildSerials);
+            await _bridge.CallAsync("_onServerIndexRefreshed", false);
         }
         finally
         {
             await _bridge.CallAsync("_onServerReadState", false);
+            if (!token.IsCancellationRequested)
+            {
+                _ = RunAsync(async () =>
+                {
+                    if (rebuildSerials) await RunAsync(() => ReadRemoteLibraryMutationsAsync(registry, token));
+                    _ = RunAsync(() => registry.ResumePendingFolderSerialsAsync(token));
+                    await RunLibraryAuditAsync(registry, token);
+                });
+            }
         }
     }
 
@@ -1164,23 +1166,6 @@ public sealed partial class AppController : IAsyncDisposable
         if (refreshStatistics) _ = RunAsync(() => PublishLibraryFileCountAsync(registry));
     }
 
-    private int _startupStatisticsPending;
-
-    private async Task PublishStartupStatisticsAsync(AppRegistry registry)
-    {
-        if (Interlocked.CompareExchange(ref _startupStatisticsPending, 1, 0) != 0) return;
-        try
-        {
-            await _bridge.CallAsync("_onServerReadState", true);
-            await PublishLibraryFileCountAsync(registry, cancellationToken: _session?.Api?.PayloadLifetime ?? default);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _startupStatisticsPending, 0);
-            await _bridge.CallAsync("_onServerReadState", false);
-        }
-    }
-
     private async Task PublishLibraryFileCountAsync(AppRegistry registry, bool cachedOnly = false, CancellationToken cancellationToken = default)
     {
         if (_loggingOut)
@@ -1193,19 +1178,7 @@ public sealed partial class AppController : IAsyncDisposable
             var revision = Interlocked.Read(ref _localStatisticsRevision);
             var statistics = cachedOnly ? await registry.GetCachedLibraryStatisticsAsync(cancellationToken) :
                 await registry.GetLibraryStatisticsAsync(AppRegistry.RootFolderId, cancellationToken);
-            Task? publication = null;
-            if (statistics != null)
-            {
-                lock (_localStatisticsSync)
-                {
-                    if (!_loggingOut && ReferenceEquals(registry, _registry) && revision == _localStatisticsRevision)
-                    {
-                        _store.SaveLibraryStatistics(statistics);
-                        publication = SendLibraryStatisticsAsync(statistics);
-                    }
-                }
-            }
-            if (publication != null) await publication;
+            if (statistics != null) await PublishCurrentLibraryStatisticsAsync(registry, statistics, revision);
         }
         catch (OperationCanceledException) when (_loggingOut)
         {
@@ -1214,6 +1187,17 @@ public sealed partial class AppController : IAsyncDisposable
         catch (Exception ex)
         {
             AppLogger.Error("Registry.LibraryFileCount", ex);
+        }
+    }
+
+    private Task PublishCurrentLibraryStatisticsAsync(AppRegistry registry, LibraryStatistics statistics, long revision)
+    {
+        lock (_localStatisticsSync)
+        {
+            if (_loggingOut || !ReferenceEquals(registry, _registry) || revision != _localStatisticsRevision)
+                return Task.CompletedTask;
+            _store.SaveLibraryStatistics(statistics);
+            return SendLibraryStatisticsAsync(statistics);
         }
     }
 
@@ -1330,7 +1314,6 @@ public sealed partial class AppController : IAsyncDisposable
         var cancellationToken = request.Token;
         try
         {
-            await Task.Delay(80, cancellationToken);
             var appsByThread = (libraryView == "favorites" ? _favoriteApps :
                     libraryView == "devices" ? _deviceApps.Concat(_loadedApps) :
                     CurrentLocalEntries())
@@ -1343,11 +1326,10 @@ public sealed partial class AppController : IAsyncDisposable
                 .ToList();
             var downloader = Downloader();
             using var http = NetworkConfig.Current.CreateAttachmentClient();
-            using var previewSlots = new SemaphoreSlim(Math.Clamp(settings.PreviewThreads, 1, 8));
 
             async Task<string?> LoadThumbnailAsync(AppEntry app)
             {
-                await previewSlots.WaitAsync(cancellationToken);
+                await _thumbnailWorkerLimit.WaitAsync(cancellationToken);
                 try
                 {
                     if (path != _currentPath || !IsThumbnailCandidate(app, path, favoritesView))
@@ -1434,54 +1416,44 @@ public sealed partial class AppController : IAsyncDisposable
 
                         return thumb;
                     }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.Error("Thumbnail.Load", ex, app.ThreadId);
-                        return null;
-                    }
                     finally
                     {
                         _thumbnailLoads.TryRemove(app.PayloadCacheKey, out _);
                     }
                 }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    AppLogger.Error("Thumbnail.Load", ex, app.ThreadId);
+                    return null;
+                }
                 finally
                 {
-                    previewSlots.Release();
+                    _thumbnailWorkerLimit.Release();
                 }
             }
 
-            var thumbnailTasks = apps.Select(LoadThumbnailAsync).ToList();
-            try
+            var pending = new List<AppEntry>();
+            foreach (var app in apps)
             {
-                for (var index = 0; index < apps.Count; index++)
-                {
-                    var thumbnail = await thumbnailTasks[index];
-                    if (thumbnail != null)
-                    {
-                        await DeliverThumbnailAsync(
-                            apps[index].RequestId,
-                            thumbnail,
-                            path,
-                            visibleIdSet,
-                            cancellationToken);
-                    }
-                }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!IsThumbnailCandidate(app, path, favoritesView)) continue;
+                var ready = app.LogicalChunkCount > 0 ? ThumbnailCache.Get(app.ThumbnailCacheKey) : null;
+                if (ready != null)
+                    await DeliverThumbnailAsync(app.RequestId, ready, path, visibleIdSet, cancellationToken);
+                else pending.Add(app);
             }
-            finally
+            await Parallel.ForEachAsync(pending, new ParallelOptions
             {
-                try
+                MaxDegreeOfParallelism = Math.Clamp(settings.PreviewThreads, 1, AppSettings.MaximumPreviewThreads),
+                CancellationToken = cancellationToken
+            }, async (app, ct) =>
+            {
+                var thumbnail = await LoadThumbnailAsync(app);
+                if (thumbnail != null)
                 {
-                    await Task.WhenAll(thumbnailTasks);
+                    await DeliverThumbnailAsync(app.RequestId, thumbnail, path, visibleIdSet, ct);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    // All scheduled loads observe the superseding viewport request.
-                }
-            }
+            });
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -4480,7 +4452,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             settings.Proxy.Password = ArgString(args, 19, settings.Proxy.Password);
         }
-        settings.PreviewThreads = Math.Clamp(ArgInt(args, 20, settings.PreviewThreads), 1, 8);
+        settings.PreviewThreads = Math.Clamp(ArgInt(args, 20, settings.PreviewThreads), 1, AppSettings.MaximumPreviewThreads);
         settings.VideoPrefetchChunks = Math.Clamp(ArgInt(args, 21, settings.VideoPrefetchChunks), 0, VideoStreamSession.MaximumPrefetchChunks);
         settings.ForceUploadParallelism = ArgBool(args, 22, settings.ForceUploadParallelism);
         settings.AccentColorMode = WindowsAccentService.NormalizeMode(ArgString(args, 23, settings.AccentColorMode));

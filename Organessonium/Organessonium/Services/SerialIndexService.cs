@@ -59,26 +59,13 @@ public sealed class SerialIndexService
     public async Task<FolderSerial?> LoadFolderAsync(
         FolderIndexMapping mapping,
         CancellationToken cancellationToken = default,
-        bool retainInMemory = true)
+        bool retainInMemory = true,
+        DiscordMessageDto? listedMessage = null)
     {
-        if (!string.IsNullOrWhiteSpace(mapping.SerialSha256) &&
-            (!_verifiedLocalHashes.TryGetValue(mapping.FolderId, out var verifiedHash) ||
-             !verifiedHash.Equals(mapping.SerialSha256, StringComparison.OrdinalIgnoreCase)))
+        if (await HasMatchingCacheAsync(mapping, cancellationToken))
         {
-            var cachedHash = await CachedSerialSha256Async(mapping.FolderId, cancellationToken);
-            if (!mapping.SerialSha256.Equals(cachedHash, StringComparison.OrdinalIgnoreCase))
-                await InvalidateCachedFolderAsync(mapping.FolderId);
-            _verifiedLocalHashes[mapping.FolderId] = mapping.SerialSha256;
-        }
-        if (_loadedFolders.TryGetValue(mapping.FolderId, out var loaded))
-        {
-            return loaded;
-        }
-
-        var cached = await ReadCachedFolderAsync(mapping.FolderId, cancellationToken, retainInMemory);
-        if (cached != null)
-        {
-            return cached;
+            var cached = await ReadCachedFolderAsync(mapping.FolderId, cancellationToken, retainInMemory);
+            if (cached != null) return cached;
         }
 
         if (string.IsNullOrWhiteSpace(_settings.SerialChannelId) ||
@@ -89,7 +76,7 @@ public sealed class SerialIndexService
 
         try
         {
-            var message = await _discord.GetMessageAsync(
+            var message = listedMessage != null && listedMessage.Id == mapping.SerialMessageId ? listedMessage : await _discord.GetMessageAsync(
                 _settings.SerialChannelId,
                 mapping.SerialMessageId,
                 cancellationToken);
@@ -116,7 +103,9 @@ public sealed class SerialIndexService
             }
 
             await WriteCachedAsync(mapping.FolderId, bytes, cancellationToken);
+            _verifiedLocalHashes[mapping.FolderId] = hash;
             if (retainInMemory) _loadedFolders[mapping.FolderId] = serial;
+            else _loadedFolders.TryRemove(mapping.FolderId, out _);
             _verifiedRemoteSerialIds[mapping.FolderId] = mapping.SerialMessageId;
             return serial;
         }
@@ -127,7 +116,6 @@ public sealed class SerialIndexService
         catch (DiscordApiException ex) when ((int)ex.StatusCode == 404)
         {
             _verifiedRemoteSerialIds.TryRemove(mapping.FolderId, out _);
-            await InvalidateCachedFolderAsync(mapping.FolderId);
             AppLogger.Error("Serial.LoadFolder", ex, mapping.FolderId);
             return null;
         }
@@ -138,6 +126,37 @@ public sealed class SerialIndexService
             return null;
         }
     }
+
+    internal bool HasCachedFolder(string folderId) => _loadedFolders.ContainsKey(folderId) || CacheFile(folderId).Exists;
+
+    internal async Task<bool> HasMatchingCacheAsync(FolderIndexMapping mapping, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(mapping.SerialSha256)) return HasCachedFolder(mapping.FolderId);
+        if (_verifiedLocalHashes.TryGetValue(mapping.FolderId, out var verified) &&
+            mapping.SerialSha256.Equals(verified, StringComparison.OrdinalIgnoreCase) && HasCachedFolder(mapping.FolderId))
+            return true;
+
+        var hash = await CachedSerialSha256Async(mapping.FolderId, token);
+        if (mapping.SerialSha256.Equals(hash, StringComparison.OrdinalIgnoreCase))
+        {
+            _verifiedLocalHashes[mapping.FolderId] = mapping.SerialSha256;
+            return true;
+        }
+
+        ForgetCachedValidation(mapping.FolderId);
+        return false;
+    }
+
+    internal void ForgetCachedValidation(string folderId)
+    {
+        _verifiedLocalHashes.TryRemove(folderId, out _);
+        _loadedFolders.TryRemove(folderId, out _);
+        _verifiedRemoteSerialIds.TryRemove(folderId, out _);
+    }
+
+    internal bool MatchesPublishedSnapshot(FolderSerial previous, FolderSerial candidate) =>
+        FolderSerialCodec.SamePublishedContent(previous,
+            _codec.DecodeFolder(_codec.EncodeFolder(candidate, FolderSerialCodec.PublishedVersion)));
 
     public async Task<FolderSerial?> LoadStandaloneSerialAsync(
         string serialId,
@@ -297,7 +316,8 @@ public sealed class SerialIndexService
         string parentFolderId,
         string folderName,
         IEnumerable<AppEntry> entries,
-        IReadOnlyDictionary<string, FolderIndexMapping> mappings)
+        IReadOnlyDictionary<string, FolderIndexMapping> mappings,
+        long? verifiedStorageBytes = null)
     {
         var source = entries.Where(entry => entry != null).ToList();
         var normalizedFolderId = string.IsNullOrWhiteSpace(folderId) ? RootFolderId : folderId;
@@ -320,7 +340,7 @@ public sealed class SerialIndexService
             TotalItems = children.Count,
             FileCount = files.Count,
             FolderCount = children.Count - files.Count,
-            TotalBytes = source.Where(entry => entry.Type != "folder").Sum(FileVersioning.StorageBytes),
+            TotalBytes = verifiedStorageBytes ?? source.Where(entry => entry.Type != "folder").Sum(FileVersioning.StorageBytes),
             ImageCount = files.Count(IsImage),
             VideoCount = files.Count(IsVideo),
             TypeCounts = typeCounts

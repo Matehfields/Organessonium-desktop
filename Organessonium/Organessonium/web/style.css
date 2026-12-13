@@ -231,6 +231,9 @@ img{
     color:var(--text-muted);font-size:11px;line-height:20px;white-space:nowrap;
 }
 .sidebar-item-count strong{color:var(--text-secondary);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;}
+.sidebar-storage-line .summary-placeholder{font-size:12px;font-weight:600;line-height:20px;}
+.library-audit-details progress{display:block;width:100%;height:6px;accent-color:var(--accent);}
+.library-audit-details{width:100%;align-items:flex-start;}
 .server-read-status,.server-read-status>[data-icon]{display:inline-flex;align-items:center;justify-content:center;}
 .server-read-status{color:var(--accent);flex:none;}
 .server-read-status .svg-icon{animation:serverReadSpin .9s linear infinite;}

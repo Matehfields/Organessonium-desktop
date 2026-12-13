@@ -68,9 +68,11 @@ internal static partial class Program
         var registry = new AppRegistry(api, h.Store, h.Settings);
         using var web = new WebView2(); var owner = new System.Windows.Window();
         var readStates = new List<bool>();
+        var auditDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new WebMessageBridge(web, script =>
         {
             if (script.Contains("_onServerReadState")) readStates.Add(script.Contains("[true]"));
+            if (script.Contains("_onLibraryAuditProgress") && script.Contains("\"phase\":\"done\"")) auditDone.TrySetResult();
             return Task.CompletedTask;
         });
         await using var controller = new AppController(owner, h.Store, bridge, _ => Task.CompletedTask);
@@ -79,27 +81,30 @@ internal static partial class Program
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         typeof(AppController).GetField("_registry", flags)!.SetValue(controller, registry);
         await ((Task)typeof(AppController).GetMethod("RefreshServerIndexAsync", flags)!.Invoke(controller, [false])!).WaitAsync(TimeSpan.FromSeconds(10));
-        RequireSync(!barrier.Started.Task.IsCompleted && readStates.SequenceEqual(new[] { true, false }),
-            "atualizar pelos seriais iniciou uma varredura de metadados");
+        await barrier.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        RequireSync(readStates.SequenceEqual(new[] { true, false }) &&
+            !h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name),
+            "a leitura rápida esperou pela varredura de metadados");
         readStates.Clear();
         await ((Task)typeof(AppController).GetMethod("LoadFolderAtPathAsync", flags)!.Invoke(controller, ["/", "[\"root\"]", false])!).WaitAsync(TimeSpan.FromSeconds(10));
-        RequireSync(!barrier.Started.Task.IsCompleted && readStates.SequenceEqual(new[] { true, false }),
-            "abrir a pasta paginou metadados apesar do serial válido");
-        readStates.Clear();
-        await ((Task)typeof(AppController).GetMethod("LoadAppsAsync", flags)!.Invoke(controller, null)!).WaitAsync(TimeSpan.FromSeconds(10));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        while (readStates.Count < 2) await Task.Delay(25, timeout.Token);
-        RequireSync(!barrier.Started.Task.IsCompleted && readStates.SequenceEqual(new[] { true, false }) &&
-            !h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name),
-            "a abertura iniciou uma varredura automática apesar do serial válido");
+        RequireSync(readStates.SequenceEqual(new[] { true, false }), "abrir a pasta esperou pela auditoria em andamento");
         barrier.Allow.TrySetResult();
+        await auditDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        RequireSync(h.Store.LoadCachedEntriesForFolder("root").Any(entry => entry.Name == unindexed.Name),
+            "a auditoria de F5 não reconciliou o arquivo fora do serial");
+        readStates.Clear();
         var rebuilt = AppEntry.File("rebuild-only.bin", "second-payload", TransferState.Now(), 4, "/");
         rebuilt.ChunkCount = 1; rebuilt.ChunkMessageIds = ["second-message"];
         await metadata.SendEntryAsync(h.Api, "root-thread", rebuilt);
+        auditDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await ((Task)typeof(AppController).GetMethod("RefreshServerIndexAsync", flags)!.Invoke(controller, [true])!).WaitAsync(TimeSpan.FromSeconds(15));
-        RequireSync(readStates.SequenceEqual(new[] { true, false, true, false }) &&
+        await auditDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        RequireSync(readStates.SequenceEqual(new[] { true, false }) &&
             h.Store.LoadCachedEntriesForFolder("root").Count(entry => entry.Name == rebuilt.Name || entry.Name == unindexed.Name) == 2,
-            "a reconstrução explícita não leu o metadata ausente do serial");
+            "Ctrl+F5 não reconciliou o metadata ausente do serial");
+        auditDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await ((Task)typeof(AppController).GetMethod("LoadAppsAsync", flags)!.Invoke(controller, null)!).WaitAsync(TimeSpan.FromSeconds(10));
+        await auditDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
         return TestOutcome.Pass();
     });
 

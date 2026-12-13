@@ -28,7 +28,7 @@ internal static class WebMessagePolicy
         ["finishClipboardFile"] = "S", ["cancelClipboardFile"] = "S",
         ["loadApps"] = "", ["loadFavorites"] = "b", ["loadSynchronizedDevices"] = "b", ["setFavorite"] = "SB",
         ["searchLibrary"] = "NS",
-        ["refreshCurrentFolder"] = "", ["refreshServerIndex"] = "b", ["loadVisibleThumbnails"] = "SS",
+        ["refreshCurrentFolder"] = "", ["refreshServerIndex"] = "b", ["runLibraryAudit"] = "", ["loadVisibleThumbnails"] = "SS",
         ["loadVisibleFolderStatistics"] = "S", ["requestPreview"] = "SS", ["requestVideoQuality"] = "SSS",
         ["closePreview"] = "S", ["videoPlayback"] = "SSNNBBB", ["clearPreviewCache"] = "", ["getPreviewCacheSize"] = "",
         ["videoPlayerStats"] = "SS", ["saveVideoPreferences"] = "S", ["prepareVideoFrameDownload"] = "SS",

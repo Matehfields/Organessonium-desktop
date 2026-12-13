@@ -18,7 +18,7 @@ const clipboardFileReplies = new Map();
 let activeLibraryView = 'files', specialItems = [], deviceItems = [];
 let favoritesLoaded = false, devicesLoaded = false, trashLoaded = false;
 let trashParentSource = null, trashFolderParents = new Map();
-let serverReadDepth = 0;
+let serialReadPhase = null, serialReadSubtotal = null, libraryAuditProgress = null;
 let trashEmptying = false;
 let ctxTarget = null;
 let customFolderColorTarget = null;
@@ -108,6 +108,15 @@ const I18N = {
         back:'Voltar', forward:'Avançar', gridView:'Grade', listView:'Lista', refresh:'Atualizar', newFolder:'Nova pasta', newMarkdown:'Novo arquivo Markdown', newMarkdownDefault:'Novo documento.md',
         uploadFolder:'Enviar pasta', upload:'Enviar', settings:'Configurações',
         sidebarNew:'Novo', sidebarFiles:'Arquivos', sidebarFavorites:'Favoritos', sidebarDevices:'Dispositivos', sidebarTransfers:'Transferências', sidebarStorage:'Armazenamento no servidor',
+        serialReadLocal:'Lendo seriais locais', serialReadRemote:'Conferindo seriais remotos',
+        libraryAuditTitle:'Verificação de metadados', libraryAuditDescription:'Compara os índices do servidor com os seriais e atualiza as diferenças confirmadas.',
+        libraryAuditStart:'Verificar agora', libraryAuditAgain:'Verificar novamente',
+        libraryAuditIdle:'Aguardando verificação', libraryAuditReading:'Lendo metadados do servidor',
+        libraryAuditRepairing:'Conferindo e atualizando seriais', libraryAuditDone:'Verificação concluída',
+        libraryAuditError:'A verificação foi interrompida',
+        libraryAuditCount:v => v.items + ' itens encontrados · ' + v.folders + ' pastas verificadas',
+        libraryAuditResult:v => v.repaired + ' seriais atualizados · ' + v.pending + ' pastas pendentes',
+        serialRefreshDone:'Seriais atualizados.',
         sidebarNewFolder:'Pasta', sidebarNewMarkdown:'Arquivo de texto (.md)', sidebarUploadFiles:'Upload de arquivos', sidebarUploadFolders:'Upload de pastas',
         sidebarItems:'Itens no servidor', sidebarItemSuffix:'itens', sidebarFolders:'Pastas', sidebarCollapse:'Recolher barra lateral', sidebarExpand:'Expandir barra lateral',
         sortName:'Nome', sortSize:'Tamanho', sortDate:'Data',
@@ -295,6 +304,15 @@ const I18N = {
         back:'Back', forward:'Forward', gridView:'Grid view', listView:'List view', refresh:'Refresh', newFolder:'New folder', newMarkdown:'New Markdown file', newMarkdownDefault:'Untitled document.md',
         uploadFolder:'Upload folder', upload:'Upload', settings:'Settings',
         sidebarNew:'New', sidebarFiles:'Files', sidebarFavorites:'Favorites', sidebarDevices:'Devices', sidebarTransfers:'Transfers', sidebarStorage:'Server storage',
+        serialReadLocal:'Reading local indexes', serialReadRemote:'Checking remote indexes',
+        libraryAuditTitle:'Metadata verification', libraryAuditDescription:'Compares server metadata with the folder indexes and updates confirmed differences.',
+        libraryAuditStart:'Verify now', libraryAuditAgain:'Verify again',
+        libraryAuditIdle:'Waiting for verification', libraryAuditReading:'Reading server metadata',
+        libraryAuditRepairing:'Checking and updating indexes', libraryAuditDone:'Verification complete',
+        libraryAuditError:'Verification was interrupted',
+        libraryAuditCount:v => v.items + ' items found · ' + v.folders + ' folders checked',
+        libraryAuditResult:v => v.repaired + ' indexes updated · ' + v.pending + ' folders pending',
+        serialRefreshDone:'Indexes updated.',
         sidebarNewFolder:'Folder', sidebarNewMarkdown:'Text file (.md)', sidebarUploadFiles:'Upload files', sidebarUploadFolders:'Upload folders',
         sidebarItems:'Items on server', sidebarItemSuffix:'items', sidebarFolders:'Folders', sidebarCollapse:'Collapse sidebar', sidebarExpand:'Expand sidebar',
         sortName:'Name', sortSize:'Size', sortDate:'Date',
@@ -720,7 +738,6 @@ function applyI18n() {
     setA11y('sidebar-trash', 'sidebarTrash');
     setText('sel-restore-text', 'restore');
     setText('ctx-restore-text', 'restore');
-    setText('sidebar-storage-title', 'sidebarStorage');
     setText('server-items-label', 'sidebarItemSuffix');
     setText('sidebar-settings-text', 'settings');
     setA11y('sidebar-settings', 'settings');
@@ -729,6 +746,7 @@ function applyI18n() {
     setA11y('preview-zoom-out', 'zoomOut');
     setA11y('preview-zoom-in', 'zoomIn');
     setA11y('preview-zoom-reset', 'fitToScreen');
+    setA11y('preview-more', 'options');
     setA11y('preview-dl', 'download');
     setA11y('preview-close', 'close');
 
@@ -896,6 +914,7 @@ function applyI18n() {
     refreshOpsTitle();
     syncSidebarChrome();
     refreshSidebarSummary();
+    renderLibraryAudit();
     refreshOpenEditorsI18n();
     syncSettingsPageLanguage();
 }
@@ -941,14 +960,55 @@ function formatServerCount(value) {
 }
 
 function refreshSidebarSummary() {
-    const hasFiles = Number.isFinite(libraryFileCount);
-    const hasFolders = Number.isFinite(libraryFolderCount);
-    const hasBytes = Number.isFinite(libraryTotalBytes);
-    if (storageDisp) storageDisp.textContent = hasBytes ? fmtSize(libraryTotalBytes) : '…';
+    const phase = serialReadPhase;
+    const itemCount = Number.isFinite(libraryFileCount) && Number.isFinite(libraryFolderCount)
+        ? libraryFileCount + libraryFolderCount : null;
+    const hasSnapshot = Number.isFinite(libraryTotalBytes) && itemCount !== null;
+    const useSubtotal = phase === 'local' || (phase === 'remote' && !hasSnapshot);
+    const bytes = useSubtotal ? serialReadSubtotal?.bytes : libraryTotalBytes;
+    const items = useSubtotal ? serialReadSubtotal?.items : itemCount;
+    const hasBytes = Number.isFinite(bytes);
+    if (storageDisp) {
+        storageDisp.textContent = hasBytes ? fmtSize(bytes) : '…';
+        storageDisp.classList.toggle('summary-placeholder', !hasBytes);
+    }
     if (serverItemCount) {
-        serverItemCount.textContent = hasFiles && hasFolders
-            ? formatServerCount(libraryFileCount + libraryFolderCount)
-            : '…';
+        serverItemCount.textContent = Number.isFinite(items) ? formatServerCount(items) : '…';
+    }
+    $('sidebar-storage-title').textContent = t(phase === 'local' ? 'serialReadLocal' : 'sidebarStorage');
+    $('server-read-status').classList.toggle('hidden', phase !== 'local');
+}
+
+function renderLibraryAudit() {
+    const progress = libraryAuditProgress;
+    const phase = progress?.phase || 'idle';
+    const active = phase === 'reading' || phase === 'repairing';
+    const label = {
+        idle:'libraryAuditIdle', reading:'libraryAuditReading', repairing:'libraryAuditRepairing',
+        done:'libraryAuditDone', error:'libraryAuditError'
+    }[phase] || 'libraryAuditIdle';
+    $('library-audit-status').textContent = t(label);
+    const button = $('btn-library-audit');
+    button.disabled = active;
+    button.textContent = t(progress && !active ? 'libraryAuditAgain' : 'libraryAuditStart');
+    const bar = $('library-audit-bar');
+    bar.classList.toggle('hidden', !active);
+    if (phase === 'reading' && progress.totalFolders > 0) {
+        bar.max = progress.totalFolders;
+        bar.value = progress.foldersRead;
+    } else bar.removeAttribute('value');
+    const count = $('library-audit-count');
+    const result = $('library-audit-result');
+    count.classList.toggle('hidden', !progress);
+    result.classList.toggle('hidden', !progress || phase === 'reading');
+    if (progress) {
+        count.textContent = t('libraryAuditCount', {
+            items:formatServerCount(progress.itemsFound),
+            folders:formatServerCount(progress.foldersRead) + '/' + formatServerCount(progress.totalFolders)
+        });
+        result.textContent = t('libraryAuditResult', {
+            repaired:formatServerCount(progress.repaired), pending:formatServerCount(progress.pending)
+        });
     }
 }
 
@@ -1332,9 +1392,15 @@ window._onFolderLoadState = (path, loading) => {
     folderLoadingPath = loading ? path : '';
     render();
 };
-window._onServerReadState = active => {
-    serverReadDepth = Math.max(0, serverReadDepth + (active ? 1 : -1));
-    $('server-read-status')?.classList.toggle('hidden', serverReadDepth === 0);
+window._onLibrarySerialProgress = value => {
+    serialReadPhase = value?.phase ?? null;
+    if (!value || value.phase === 'local') serialReadSubtotal = value?.items > 0 ? value : null;
+    else if (value.items > (serialReadSubtotal?.items ?? 0)) serialReadSubtotal = value;
+    refreshSidebarSummary();
+};
+window._onLibraryAuditProgress = value => {
+    libraryAuditProgress = value;
+    renderLibraryAudit();
 };
 window._onSpecialItemsLoaded = (view, items) => {
     if (!Array.isArray(items)) return;
@@ -1352,8 +1418,8 @@ window._onSpecialItemsLoaded = (view, items) => {
         scheduleVisibleThumbnails();
     }
 };
-window._onServerIndexRefreshed = rebuilt => {
-    setStatus(rebuilt ? 'Índice reconstruído.' : 'Índice atualizado.', false);
+window._onServerIndexRefreshed = () => {
+    setStatus(t('serialRefreshDone'), false);
     scheduleVisibleThumbnails();
 };
 window._onFavoriteChanged = entry => {
@@ -1525,18 +1591,17 @@ function requestVisibleThumbnails() {
     if (!settings.previewEnabled) return;
     if (!window.bridge || typeof window.bridge.loadVisibleThumbnails !== 'function') return;
     const ids = Array.from(visibleThumbnailIds)
-        .filter(id => id && !(window._thumbs && window._thumbs[id]) && !document.querySelector('[data-thumb="' + id + '"] img'));
+        .filter(id => id && !window._thumbs?.[id]);
     if (!ids.length) return;
     window.bridge.loadVisibleThumbnails(JSON.stringify(ids), activeLibraryView);
 }
 
 function scheduleVisibleThumbnails() {
-    if (!settings.previewEnabled) return;
-    clearTimeout(thumbnailRequestTimer);
+    if (!settings.previewEnabled || thumbnailRequestTimer) return;
     thumbnailRequestTimer = setTimeout(() => {
         thumbnailRequestTimer = 0;
         requestVisibleThumbnails();
-    }, 80);
+    }, 60);
 }
 
 window._onPreviewLoading = () => {
@@ -2631,9 +2696,8 @@ function copyLibrarySelection(event) {
     event.preventDefault();
 }
 
-function copyLibraryContextItem(app) {
-    if (!app) return;
-    copyFromMenu = selectedKeys.has(itemKey(app)) ? getSelectedApps() : [app];
+function copyLibraryContextItems(items) {
+    copyFromMenu = items;
     try { document.execCommand('copy'); }
     finally { copyFromMenu = null; }
 }
@@ -3504,7 +3568,13 @@ document.addEventListener('DOMContentLoaded', () => {
     $('folder-color-overlay').addEventListener('click', e => { if (e.target.id === 'folder-color-overlay') closeCustomFolderColor(); });
     $('rename-cancel').addEventListener('click',   closeRenameModal);
     $('rename-confirm').addEventListener('click',  confirmRename);
-    $('rename-name-input').addEventListener('keydown', e => { if (e.key==='Enter') confirmRename(); if (e.key==='Escape') closeRenameModal(); });
+    $('rename-name-input').addEventListener('keydown', e => {
+        if (e.key === 'Enter') confirmRename();
+        if (e.key === 'Escape') {
+            if (!previewOverlay.classList.contains('hidden')) e.stopPropagation();
+            closeRenameModal();
+        }
+    });
     $('rename-overlay').addEventListener('click', e => { if (e.target.id === 'rename-overlay') closeRenameModal(); });
 
     // Confirmação
@@ -3556,7 +3626,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Mover
     $('ctx-move').addEventListener('click', () => {
-        if (ctxTarget) openMoveModal(selectedKeys.has(itemKey(ctxTarget)) ? getSelectedApps() : ctxTarget);
+        if (ctxTarget) openMoveModal(contextActionItems());
         hideCtx();
     });
     $('move-cancel').addEventListener('click',  closeMoveModal);
@@ -3621,7 +3691,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Context
     $('ctx-copy').addEventListener('click', () => { const app = ctxTarget; hideCtx(); if (app) window.bridge.copyFile(app.metadataMessageId); });
-    $('ctx-copy-clipboard').addEventListener('click', () => { const app = ctxTarget; hideCtx(); copyLibraryContextItem(app); });
+    $('ctx-copy-clipboard').addEventListener('click', () => {
+        if (!ctxTarget) return;
+        const items = contextActionItems();
+        hideCtx();
+        copyLibraryContextItems(items);
+    });
     $('ctx-paste-clipboard').addEventListener('click', () => {
         hideCtx();
         pasteCopiedLibraryFiles(currentPath);
@@ -3660,14 +3735,20 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('ctx-delete').addEventListener('click', deleteContextTarget);
     $('ctx-restore').addEventListener('click', () => {
-        const items = ctxTarget && selectedKeys.has(itemKey(ctxTarget)) ? getSelectedApps() : [ctxTarget];
-        hideCtx(); restoreItems(items.filter(Boolean));
+        const items = contextActionItems();
+        hideCtx(); restoreItems(items);
     });
 
     // Preview
     $('preview-close').addEventListener('click', closePreview);
     $('preview-prev').addEventListener('click',  previewPrev);
     $('preview-next').addEventListener('click',  previewNext);
+    $('preview-more').addEventListener('click', event => {
+        if (ctxMode === 'preview') {
+            event.stopPropagation();
+            hideCtx();
+        } else if (previewAppRef) showCtx(event, previewAppRef, 'preview');
+    });
     $('preview-dl').addEventListener('click', () => { if (previewAppRef) window.bridge.startDownload(fileRequestId(previewAppRef), previewAppRef.name); });
     $('preview-body').addEventListener('click', closePreviewFromBackdrop);
 
@@ -3699,6 +3780,7 @@ document.addEventListener('DOMContentLoaded', () => {
         saveSettings(false);
     });
     $('setting-preview-threads').addEventListener('input', e => { settings.previewThreads=+e.target.value; $('preview-thr-val').textContent=e.target.value; queueSettingsSave(); });
+    $('btn-library-audit').addEventListener('click', () => window.bridge.runLibraryAudit());
     $('setting-video-prefetch').addEventListener('input', e => { settings.videoPrefetchChunks=+e.target.value; $('video-prefetch-val').textContent=e.target.value; queueSettingsSave(); });
     $('setting-generate-video-previews').addEventListener('change', e => { settings.generateVideoPreviews=e.target.checked; queueSettingsSave(); });
     $('setting-upload-files').addEventListener('input', e => { settings.maxParallelUploads=+e.target.value; $('upload-files-val').textContent=e.target.value; queueSettingsSave(); });
@@ -3929,7 +4011,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (e.key==='Escape') {
             if (closeFileDetails()) return;
-            if (!previewOverlay.classList.contains('hidden')) { closePreview(); return; }
+            if (ctxMode === 'preview') { hideCtx(); $('preview-more').focus(); return; }
+            if (!previewOverlay.classList.contains('hidden')) {
+                if (!moveOverlay.classList.contains('hidden')) closeMoveModal();
+                else closePreview();
+                return;
+            }
             if (selectedKeys.size) { clearSelection(); return; }
             closeSidebarNewMenu(); sortMenu.classList.add('hidden'); typeFilterMenu.classList.add('hidden'); dateFilterMenu.classList.add('hidden'); hideCtx(); closeSettings(); closeFolderModal(); hideConfirm(); closeMoveModal();
         }
@@ -6034,6 +6121,7 @@ const PREVIEWABLE = new Set(['jpg','jpeg','png','gif','bmp','webp','tiff','tif',
 function canPreview(name) { return !!name; }
 
 function loadPreviewApp(app, showLoading) {
+    if (ctxMode === 'preview') hideCtx();
     window.bridge.setPreviewVisible?.(true);
     stopVideoPlayback();
     pendingVideoQualitySwitch = null;
@@ -6069,6 +6157,7 @@ function isMarkdownFile(name) {
 }
 
 function closePreview() {
+    if (ctxMode === 'preview') hideCtx();
     window.bridge.setPreviewVisible?.(false);
     stopVideoPlayback();
     disposeActiveImage();
@@ -6186,7 +6275,7 @@ function refreshCurrentFolder() {
     refreshServerIndex(false);
 }
 function refreshServerIndex(rebuildSerials) {
-    setStatus(rebuildSerials ? 'Reconstruindo índice...' : 'Atualizando índice...', true);
+    setStatus(t('serialReadRemote'), true);
     folderFileCounts.clear();
     requestedFolderStatistics.clear();
     if (window.bridge && typeof window.bridge.refreshServerIndex === 'function') {
@@ -6770,7 +6859,7 @@ function loadSettings() {
     settings.cardSize = CARD_SIZES[settings.cardSize] ? settings.cardSize : 'medium';
     settings.uploadThreads = Math.max(1, Math.min(16, Number(settings.uploadThreads) || 4));
     settings.forceUploadParallelism = settings.forceUploadParallelism === true;
-    settings.previewThreads = Math.max(1, Math.min(8, Number(settings.previewThreads) || 4));
+    settings.previewThreads = Math.max(1, Math.min(16, Number(settings.previewThreads) || 4));
     settings.videoPrefetchChunks = Math.max(0, Math.min(6, Number.isFinite(Number(settings.videoPrefetchChunks)) ? Number(settings.videoPrefetchChunks) : 1));
     settings.maxParallelUploads = Math.max(1, Math.min(16, Number(settings.maxParallelUploads) || 3));
     settings.encryptionMode = settings.encryptionMode === 'custom' ? 'custom' : 'standard';
@@ -7062,27 +7151,32 @@ function syncCardPreviewSize() {
 }
 
 // ─── Context menu ─────────────────────────────────────────────────────────────
-function showCtx(e, app) {
+function showCtx(e, app, mode = 'item') {
     e.preventDefault?.();
     e.stopPropagation?.();
+    const fromPreview = mode === 'preview';
     ctxTarget = app;
-    ctxMode = 'item';
+    ctxMode = mode;
     ctxTabTarget = null;
-    if (app && app.metadataMessageId && !selectedKeys.has(itemKey(app))) {
+    if (fromPreview) {
+        previewOverlay.appendChild(ctxMenu);
+        $('preview-more').setAttribute('aria-expanded', 'true');
+    } else if (app && app.metadataMessageId && !selectedKeys.has(itemKey(app))) {
         clearSelection();
         selectedKeys.add(itemKey(app));
         updateSelectionUI();
     }
-    configureContextMenu('item', app);
+    configureContextMenu(mode, app);
     const r = e.currentTarget ? e.currentTarget.getBoundingClientRect() : null;
-    const x = e.clientX || (r ? r.right - 160 : 12);
-    const y = e.clientY || (r ? r.bottom + 4 : 12);
-    positionContextMenu(x, y, true);
+    const x = fromPreview ? r.right : e.clientX || (r ? r.right - 160 : 12);
+    const y = fromPreview ? r.bottom + 4 : e.clientY || (r ? r.bottom + 4 : 12);
+    positionContextMenu(x, y, true, fromPreview);
+    if (fromPreview && e.detail === 0) ctxMenu.querySelector('.ctx-item:not(.hidden)')?.focus();
     if (!isFolderApp(app) && app.metadataMessageId) requestFileInformation(app, info => {
-        if (ctxTarget !== app || ctxMode !== 'item' || ctxMenu.classList.contains('hidden')) return;
+        if (ctxTarget !== app || ctxMode !== mode || ctxMenu.classList.contains('hidden')) return;
         app.versions = info.entry.versions || [];
-        configureContextMenu('item', app);
-        positionContextMenu(x, y);
+        configureContextMenu(mode, app);
+        positionContextMenu(x, y, false, fromPreview);
     });
 }
 
@@ -7147,7 +7241,7 @@ function showTabCtx(e, tabId) {
 }
 
 function configureContextMenu(mode, app = null) {
-    const isItem = mode === 'item' && !!app;
+    const isItem = (mode === 'item' || mode === 'preview') && !!app;
     const isFolder = isItem && isFolderApp(app);
     const inTrash = isItem && isTrashApp(app);
     const hasSelection = selectedKeys.size > 0;
@@ -7159,7 +7253,7 @@ function configureContextMenu(mode, app = null) {
     showCtxPart('ctx-copy-clipboard', isItem && !isFolder && !inTrash && !!app.metadataMessageId);
     showCtxPart('ctx-info', isItem && !!app.metadataMessageId);
     showCtxPart('ctx-versions', isItem && !isFolder && Array.isArray(app.versions) && app.versions.length > 0);
-    showCtxPart('ctx-download', isItem && !!app.threadId && !app.pendingCreation);
+    showCtxPart('ctx-download', mode === 'item' && !!app?.threadId && !app.pendingCreation);
     showCtxPart('ctx-move', isItem && !inTrash && !!app.metadataMessageId);
     showCtxPart('ctx-rename', isItem && !inTrash && !!app.metadataMessageId);
     showCtxPart('ctx-favorite', isItem && !inTrash && !!app.metadataMessageId);
@@ -7199,13 +7293,13 @@ function showCtxPart(id, visible) {
     if (el) el.classList.toggle('hidden', !visible);
 }
 
-function positionContextMenu(x, y, animate = false) {
+function positionContextMenu(x, y, animate = false, alignRight = false) {
     ctxMenu.style.left = '0px';
     ctxMenu.style.top = '0px';
     ctxMenu.classList.remove('hidden');
     const w = ctxMenu.offsetWidth || 180;
     const h = ctxMenu.offsetHeight || 120;
-    const px = Math.max(4, Math.min(window.innerWidth - w - 4, x));
+    const px = Math.max(4, Math.min(window.innerWidth - w - 4, alignRight ? x - w : x));
     const py = Math.max(4, Math.min(window.innerHeight - h - 4, y));
     ctxMenu.style.left = px + 'px';
     ctxMenu.style.top = py + 'px';
@@ -7221,9 +7315,18 @@ function positionContextMenu(x, y, animate = false) {
 function hideCtx() {
     ctxMenu.classList.add('hidden');
     ctxMenu.classList.remove('ctx-menu-enter');
+    if (ctxMode === 'preview') {
+        document.body.appendChild(ctxMenu);
+        $('preview-more').setAttribute('aria-expanded', 'false');
+    }
     ctxTarget = null;
     ctxTabTarget = null;
     ctxMode = 'item';
+}
+
+function contextActionItems() {
+    if (!ctxTarget) return [];
+    return ctxMode !== 'preview' && selectedKeys.has(itemKey(ctxTarget)) ? getSelectedApps() : [ctxTarget];
 }
 
 function isFolderApp(app) {
@@ -7240,8 +7343,8 @@ function deleteContextTarget() {
         hideCtx();
         return;
     }
-    const selected = selectedKeys.has(itemKey(ctxTarget)) ? getSelectedApps() : [];
-    const items = selected.length ? selected : [ctxTarget];
+    const targets = contextActionItems();
+    const items = targets.length ? targets : [ctxTarget];
     hideCtx();
     requestDelete(items, items.some(isTrashApp));
 }

@@ -37,6 +37,31 @@ public sealed partial class AppRegistry
         return entries;
     }
 
+    private async Task<long?> ResolveSerialStorageBytesAsync(FolderIndexMapping mapping, string path,
+        IReadOnlyList<AppEntry> entries, CancellationToken token)
+    {
+        // OSER v3 carries the aggregate but omits individual sizes and chunk references.
+        var incomplete = entries.Where(entry => entry.Type == "file" && entry.SizeBytes == 0 &&
+            entry.LogicalChunkCount == 0 && entry.MetadataMessageId.Length > 0).ToArray();
+        if (incomplete.Length == 0) return null;
+
+        var current = await ReadChangedFolderIndexAsync(mapping, path, incomplete, token);
+        var details = current.Where(entry => entry.Type == "file")
+            .GroupBy(entry => entry.MetadataMessageId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        var total = entries.Where(entry => entry.Type == "file").Sum(FileVersioning.StorageBytes);
+        foreach (var entry in incomplete)
+        {
+            var verified = details.GetValueOrDefault(entry.MetadataMessageId) ??
+                await LoadFileDetailsAsync(entry, token, forceRefresh: true, cacheDetails: false);
+            if (verified.FileId != entry.FileId || verified.ThreadId != entry.ThreadId ||
+                verified.Encryption?.Salt != entry.Encryption?.Salt)
+                throw new InvalidDataException("O tamanho de um arquivo do serial não pôde ser confirmado.");
+            total = checked(total - FileVersioning.StorageBytes(entry) + FileVersioning.StorageBytes(verified));
+        }
+        return total;
+    }
+
     internal IAsyncDisposable BeginSerialBatch()
     {
         lock (_serialBatchSync)

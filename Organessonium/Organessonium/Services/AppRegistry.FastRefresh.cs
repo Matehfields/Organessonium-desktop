@@ -41,27 +41,4 @@ public sealed partial class AppRegistry
         finally { _entryMutationGate.Release(); }
     }
 
-    internal async Task RefreshSerialIndexAsync(CancellationToken token = default,
-        Func<string, IReadOnlyList<AppEntry>, Task>? onFolderRefreshed = null)
-    {
-        await _serverIndexRefreshGate.WaitAsync(token);
-        try
-        {
-            await RefreshMappingsAsync(token);
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            async Task Read(string id, string path)
-            {
-                if (!visited.Add(id)) return;
-                var entries = await LoadFolderSerialAsync(id, path, token, allowMetadataFallback: false);
-                if (onFolderRefreshed != null) await onFolderRefreshed(id, entries);
-                foreach (var folder in entries.Where(entry => entry.Type == "folder" && _mappings.ContainsKey(entry.FolderId)))
-                    await Read(folder.FolderId, PathRules.ChildPath(folder));
-            }
-            await Read(RootFolderId, "/");
-            if (_mappings.ContainsKey(SynchronizedRootFolderId)) await Read(SynchronizedRootFolderId, SynchronizedRootPath);
-            if (_mappings.ContainsKey(TrashFolderId)) await Read(TrashFolderId, TrashPath);
-            await ResumePendingFolderSerialsAsync(token);
-        }
-        finally { _serverIndexRefreshGate.Release(); }
-    }
 }

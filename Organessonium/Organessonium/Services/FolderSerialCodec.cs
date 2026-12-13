@@ -130,7 +130,13 @@ public sealed class FolderSerialCodec
         return stream.ToArray();
     }
 
-    public static bool SameContent(FolderSerial left, FolderSerial right)
+    public static bool SameContent(FolderSerial left, FolderSerial right) =>
+        SameContent(left, right, includeChildSizes: true);
+
+    internal static bool SamePublishedContent(FolderSerial left, FolderSerial right) =>
+        SameContent(left, right, includeChildSizes: PublishedVersion >= 4);
+
+    private static bool SameContent(FolderSerial left, FolderSerial right, bool includeChildSizes)
     {
         if (left.FolderId != right.FolderId ||
             left.ParentFolderId != right.ParentFolderId ||
@@ -149,7 +155,7 @@ public sealed class FolderSerialCodec
             if (a.Id != b.Id || a.NamesMessageId != b.NamesMessageId ||
                 a.ParentFolderId != b.ParentFolderId || a.Name != b.Name ||
                 a.ThreadId != b.ThreadId || a.IsFolder != b.IsFolder ||
-                a.MimeType != b.MimeType || a.UploadedAt != b.UploadedAt || a.SizeBytes != b.SizeBytes ||
+                a.MimeType != b.MimeType || a.UploadedAt != b.UploadedAt || (includeChildSizes && a.SizeBytes != b.SizeBytes) ||
                 a.PreviewMessageId != b.PreviewMessageId ||
                 !SameEncryption(a.Encryption, b.Encryption) ||
                 a.FolderColor != b.FolderColor || a.DeviceType != b.DeviceType || a.Favorite != b.Favorite)

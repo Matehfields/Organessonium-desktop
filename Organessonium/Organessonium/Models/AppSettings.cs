@@ -58,6 +58,7 @@ public sealed class AppSettings
 
     [JsonPropertyName("previewThreads")]
     public int PreviewThreads { get; set; } = 4;
+    internal const int MaximumPreviewThreads = 16;
 
     [JsonPropertyName("videoPrefetchChunks")]
     public int VideoPrefetchChunks { get; set; } = 1;
