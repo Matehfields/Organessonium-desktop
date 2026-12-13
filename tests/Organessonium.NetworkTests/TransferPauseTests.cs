@@ -31,7 +31,7 @@ internal static partial class Program
             {
                 if (script.Contains("_opsUploadFileProgress")) uploadPaused.TrySetResult();
                 if (script.Contains("_opsUpdate")) downloadPaused.TrySetResult();
-                if (script.Contains("1 GB")) memoryPaused.TrySetResult();
+                if (script.Contains("limite configurado")) memoryPaused.TrySetResult();
             }
             return Task.CompletedTask;
         });

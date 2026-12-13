@@ -55,6 +55,7 @@ public sealed partial class ForumDownloader
     private readonly MetadataService _metadata;
     private readonly StorageReadContext? _storageReads;
     private readonly bool _previewDownload;
+    internal DownloadConcurrencyRegistry? DownloadConcurrency { get; init; }
 
     public ForumDownloader(DiscordApiClient discord, AppSettings settings, EncryptionService encryption, Func<HttpClient>? downloadClientFactory = null,
         StorageReadContext? storageReads = null, bool previewDownload = false)
@@ -985,7 +986,7 @@ public sealed partial class ForumDownloader
         long lastDetailedReport = 0;
         var parallelism = Math.Min(preview ? Math.Clamp(_settings.DownloadThreads, 1, 16) : _settings.EffectiveDownloadThreads, partCount);
         using var workers = new AdaptiveUploadGate(parallelism, adaptive: false);
-        using var liveWorkers = preview ? null : DownloadConcurrencyRegistry.Register(workers);
+        using var liveWorkers = preview ? null : DownloadConcurrency?.Register(workers);
         var tasks = new HashSet<Task>();
         try
         {

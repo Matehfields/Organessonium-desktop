@@ -108,7 +108,7 @@ internal static partial class Program
             await view.ExecuteScriptAsync("window.__organessoniumSettings={uploadThreads:4,forceUploadParallelism:false,language:'pt-BR',animationsEnabled:false};window.onBridgeReady();openSettings();");
             await Task.Delay(150);
             async Task Check(string script, string message) => RequireSync(await view.ExecuteScriptAsync(script) == "true", message);
-            await Check("document.getElementById('setting-force-upload').textContent.includes('1 GB')", "o limite de RAM não apareceu no botão");
+            await Check("document.getElementById('setting-force-upload').textContent.includes('1 GiB')", "o limite de RAM não apareceu no botão");
             await view.ExecuteScriptAsync("document.getElementById('setting-force-upload').click()");
             await Check("document.getElementById('setting-force-upload').getAttribute('aria-pressed')==='true'&&document.getElementById('setting-upload-threads').disabled&&document.getElementById('upload-thr-val').textContent==='16'", "o botão não mostrou 16 workers");
             await view.ExecuteScriptAsync("document.getElementById('setting-force-upload').click();closeSettings();window._opsAdd('budget','upload','source.bin');window._opsUploadBatch('budget',['source.bin']);window._opsTransferMetrics('budget','upload',0,1,0,1000000,0,0);");

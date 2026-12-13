@@ -59,7 +59,7 @@ pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia
 
 Acrescente `-IncludeUi` para os testes que abrem janelas WebView2. Os testes de mídia exigem `runtime-package.zip` e, em alguns casos, `ffprobe.exe` de uma distribuição completa do FFmpeg. Consulte [git.md](git.md) para os detalhes e limitações.
 
-O workflow reutilizável `electron.yml` compila e valida o backend e a janela Electron em cada plataforma, usando dados isolados e sem acessar o Discord. O `ci.yml` executa os testes. O `build.yml` gera instaladores, disponíveis nos artefatos da execução por 14 dias. Um commit `build(release): ...` enviado à `main` aciona a compilação do SHA aprovado assim que o CI passa.
+O workflow reutilizável `electron.yml` compila e valida o backend e a janela Electron em cada plataforma, usando dados isolados e sem acessar o Discord. O `ci.yml` executa os testes. O `build.yml` gera instaladores de revisão, disponíveis nos artefatos da execução por 14 dias. Um commit `build(release): ...` enviado à `main` aciona a compilação de revisão do SHA aprovado. A publicação segue pelo `release.yml`, que aguarda o CI da tag e anexa os pacotes Electron e WebView2 diretamente à release.
 
 ## Versionamento
 

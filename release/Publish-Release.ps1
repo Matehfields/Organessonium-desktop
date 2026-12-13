@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
     [string]$Title,
     [string]$Repository = $env:GITHUB_REPOSITORY,
-    [switch]$IncludeStorePackages
+    [switch]$IncludeStorePackages,
+    [switch]$IncludeElectron
 )
 
 $ErrorActionPreference = 'Stop'
@@ -134,6 +135,21 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Não foi possível conferir os artefatos enviados. O rascunho foi preservado.'
 }
 $publishedAssets = @(($publishedJson | ConvertFrom-Json).assets)
+if ($IncludeElectron) {
+    $prefix = "Organessonium-Electron-$($info.Version)-build.$($info.Build)"
+    $electronAssets = @(
+        "$prefix-win-x64-setup.exe",
+        "$prefix-linux-x64.AppImage",
+        "$prefix-linux-x64.deb",
+        "$prefix-osx-arm64.dmg",
+        "$prefix-osx-x64.dmg"
+    ) + @('win-x64', 'linux-x64', 'osx-arm64', 'osx-x64' | ForEach-Object { "SHA256SUMS-Electron-$_.txt" })
+    foreach ($name in $electronAssets) {
+        if (!($publishedAssets | Where-Object { $_.name -ceq $name -and $_.size -gt 0 })) {
+            throw "O artefato $name está ausente ou vazio. O rascunho foi preservado."
+        }
+    }
+}
 foreach ($file in $stagedFiles) {
     $name = [System.IO.Path]::GetFileName($file)
     $asset = $publishedAssets | Where-Object { $_.name -eq $name } | Select-Object -First 1

@@ -15,9 +15,10 @@ internal static partial class Program
         var previewPressure = AppMemoryBudget.AdmissionBytes - AppMemoryBudget.CommittedBytes() - 32 * mib;
         using var preview = await RamUploadBudget.ReserveExternalBytesAsync(previewPressure, 0, token);
         RamUploadBudget.SetForcedTransferMode(false);
-        DownloadConcurrencyRegistry.Apply(4);
+        var concurrency = new DownloadConcurrencyRegistry();
+        concurrency.Apply(4);
         using var gate = new AdaptiveUploadGate(4, adaptive: false);
-        using var registration = DownloadConcurrencyRegistry.Register(gate);
+        using var registration = concurrency.Register(gate);
         var workers = new List<AdaptiveUploadGate.Lease>();
         var parts = new List<IDisposable>();
         try
@@ -31,7 +32,10 @@ internal static partial class Program
             RequireSync(!fifth.IsCompleted, "o modo normal ultrapassou o limite de quatro workers configurado");
 
             RamUploadBudget.SetForcedTransferMode(true);
-            DownloadConcurrencyRegistry.Apply(16);
+            concurrency.Apply(16);
+            using var separateGate = new AdaptiveUploadGate(5, adaptive: false);
+            using var separateRegistration = new DownloadConcurrencyRegistry().Register(separateGate);
+            RequireSync(separateGate.CurrentLimit == 5, "a configuração de um download afetou outra instância");
             workers.Add(await fifth);
             parts.Add(await RamUploadBudget.ReserveBytesAsync(partBytes, token));
             for (var index = 5; index < 16; index++)
@@ -42,7 +46,7 @@ internal static partial class Program
             RequireSync(gate.CurrentLimit == 16, "o modo forçado não se aplicou durante o download");
 
             RamUploadBudget.SetForcedTransferMode(false);
-            DownloadConcurrencyRegistry.Apply(4);
+            concurrency.Apply(4);
             var nextWorker = gate.EnterAsync(token);
             var nextPart = RamUploadBudget.ReserveBytesAsync(64 * mib, token);
             using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -69,7 +73,6 @@ internal static partial class Program
             foreach (var part in parts) part.Dispose();
             foreach (var worker in workers) worker.Dispose();
             RamUploadBudget.SetForcedTransferMode(false);
-            DownloadConcurrencyRegistry.Apply(4);
         }
     }
 

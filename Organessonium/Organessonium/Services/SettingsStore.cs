@@ -17,6 +17,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
     internal const string ProxyPasswordSetting = "proxyPassword";
     internal const string ProtectedProxyPasswordSetting = "proxyPasswordProtectedV1";
     private readonly object _lock = new();
+    internal DownloadConcurrencyRegistry DownloadConcurrency { get; } = new();
     private readonly bool _cleanupDefaultData;
     private readonly string? _legacyIniPath;
 

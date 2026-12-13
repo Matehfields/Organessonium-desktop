@@ -4501,11 +4501,11 @@ public sealed partial class AppController : IAsyncDisposable
         _onThemeChanged(settings.Theme);
     }
 
-    private static void ApplyTransferSettings(AppSettings settings)
+    private void ApplyTransferSettings(AppSettings settings)
     {
         RamUploadBudget.SetForcedTransferMode(settings.ForceDownloadParallelism || settings.ForceUploadParallelism);
         UploadConcurrencyRegistry.Apply(settings.ForceUploadParallelism, settings.UploadThreads);
-        DownloadConcurrencyRegistry.Apply(settings.EffectiveDownloadThreads);
+        _store.DownloadConcurrency.Apply(settings.EffectiveDownloadThreads);
     }
 
     private async Task TestProxyAsync(JsonElement[] args)
@@ -4583,7 +4583,10 @@ public sealed partial class AppController : IAsyncDisposable
     private ForumDownloader Downloader(bool preview = false)
     {
         return new ForumDownloader(RequireApi(), _store.Load(), _encryption, _downloadClientFactory,
-            new StorageReadContext(Registry().SharedStorage), previewDownload: preview);
+            new StorageReadContext(Registry().SharedStorage), previewDownload: preview)
+        {
+            DownloadConcurrency = _store.DownloadConcurrency
+        };
     }
 
     private DiscordApiClient RequireApi()

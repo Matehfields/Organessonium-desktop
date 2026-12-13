@@ -345,7 +345,10 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
         await _transfers.SaveAsync(transfer, token);
         try
         {
-            var downloader = new ForumDownloader(_api, _settings, _encryption, _downloadClients, new StorageReadContext(_registry.SharedStorage));
+            var downloader = new ForumDownloader(_api, _settings, _encryption, _downloadClients, new StorageReadContext(_registry.SharedStorage))
+            {
+                DownloadConcurrency = _store.DownloadConcurrency
+            };
             var file = await downloader.DownloadAndAssembleAsync(entry, cache, transfer, _transfers, _ => { }, token,
                 p => progress(new(transfer.TransferId, revision.RelativePath, "download", p.Percent, "downloading")));
             if (file.Length != revision.SizeBytes || await HashAsync(file.FullName, token) != revision.Hash)

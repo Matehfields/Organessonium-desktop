@@ -1,36 +1,36 @@
 namespace Organessonium.Services;
 
-internal static class DownloadConcurrencyRegistry
+internal sealed class DownloadConcurrencyRegistry
 {
-    private static readonly object Sync = new();
-    private static readonly HashSet<AdaptiveUploadGate> Active = [];
-    private static int? _configuredWorkers;
+    private readonly object _sync = new();
+    private readonly HashSet<AdaptiveUploadGate> _active = [];
+    private int? _configuredWorkers;
 
-    internal static IDisposable Register(AdaptiveUploadGate gate)
+    internal IDisposable Register(AdaptiveUploadGate gate)
     {
-        lock (Sync)
+        lock (_sync)
         {
             if (_configuredWorkers is int workers) gate.Reconfigure(workers, adaptive: false);
-            Active.Add(gate);
+            _active.Add(gate);
         }
-        return new Registration(gate);
+        return new Registration(this, gate);
     }
 
-    internal static void Apply(int workers)
+    internal void Apply(int workers)
     {
-        lock (Sync)
+        lock (_sync)
         {
             if (_configuredWorkers == workers) return;
             _configuredWorkers = workers;
-            foreach (var gate in Active) gate.Reconfigure(workers, adaptive: false);
+            foreach (var gate in _active) gate.Reconfigure(workers, adaptive: false);
         }
     }
 
-    private sealed class Registration(AdaptiveUploadGate gate) : IDisposable
+    private sealed class Registration(DownloadConcurrencyRegistry owner, AdaptiveUploadGate gate) : IDisposable
     {
         public void Dispose()
         {
-            lock (Sync) Active.Remove(gate);
+            lock (owner._sync) owner._active.Remove(gate);
         }
     }
 }

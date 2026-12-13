@@ -8,6 +8,15 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+## [1.1.0] - 2026-12-13
+
+### Build 19
+
+- A quantidade de partes simultâneas do download é aplicada às transferências da instância em uso, incluindo os downloads da sincronização.
+- O CI no macOS Intel usa FFmpeg pré-compilado. A release inclui os pacotes Electron dos três sistemas e a distribuição WebView2.
+
+### Builds 17 e 18
+
 - Colagem e arraste de arquivos do sistema na aba Arquivos. Arquivos da biblioteca também podem ser copiados e colados em outra pasta.
 - Conflitos de upload de arquivo único oferecem Cancelar. Prévia em tela cheia exibe a confirmação de download.
 - A configuração inicial avança com Enter e usa os canais padrão para campos personalizados vazios.
@@ -17,8 +26,6 @@ número de build independente. A fonte única dos dois valores é `Version.props
 - Menos trabalho na interface ao receber muitas confirmações de upload.
 - Menus com abertura animada, filtros sem resultado com opção de limpeza e progresso de criação de pastas.
 - Reutilização de pastas no upload, estimativa mais estável em lotes grandes e atualização gradual dos totais durante a exclusão.
-
-## [1.1.0] - 2026-12-09
 
 ### Build 16
 

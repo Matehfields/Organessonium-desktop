@@ -29,11 +29,15 @@ jobs:
   validate:
     name: Validar tag, versão e changelog
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
       package_version: ${{ steps.version.outputs.package_version }}
+      commit: ${{ steps.tag.outputs.commit }}
     steps:
       - name: Exigir dispatch a partir da main
         shell: pwsh
@@ -60,6 +64,7 @@ jobs:
         run: ./tools/version.ps1 validate -GitHubOutput
 
       - name: Validar tag anotada na main
+        id: tag
         shell: pwsh
         env:
           TAG: ${{ inputs.tag }}
@@ -83,6 +88,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "A tag $tag aponta para um commit que não está contido na main."
           }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "commit=$tagCommit"
 
       - name: Validar seção revisada do CHANGELOG
         shell: pwsh
@@ -92,9 +98,66 @@ jobs:
           $notes = Join-Path $env:RUNNER_TEMP 'release-notes-validate.md'
           ./release/Get-ReleaseNotes.ps1 -Version $env:VERSION -OutputPath $notes
 
+      - name: Aguardar aprovação do CI do commit da tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+        run: |
+          $run = $null
+          for ($attempt = 0; $attempt -lt 12 -and !$run; $attempt++) {
+            $json = gh run list --workflow ci.yml --branch main --event push --commit $env:COMMIT --limit 1 --json databaseId
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $run = ($json | ConvertFrom-Json) | Select-Object -First 1
+            if (!$run) { Start-Sleep -Seconds 5 }
+          }
+          if (!$run) { throw 'CI do commit da tag não encontrado.' }
+          gh run watch $run.databaseId --interval 20 --exit-status
+          exit $LASTEXITCODE
+
+  draft:
+    name: Preparar rascunho da release
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - name: Criar ou retomar rascunho
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUILD: ${{ needs.validate.outputs.build }}
+        run: |
+          $existing = gh release view $env:TAG --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($existing -ne 'true') { throw 'A release já está publicada.' }
+            exit 0
+          }
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          ./release/Get-ReleaseNotes.ps1 -Version $env:VERSION -OutputPath $notes
+          gh release create $env:TAG --draft --verify-tag --title "Organessônium $env:VERSION (build $env:BUILD)" --notes-file $notes
+          exit $LASTEXITCODE
+
+  electron:
+    needs: [validate, draft]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/electron.yml
+    with:
+      target_ref: ${{ needs.validate.outputs.commit }}
+      package_installers: true
+      release_tag: ${{ inputs.tag }}
+
   publish:
     name: Compilar e publicar release
-    needs: validate
+    needs: [validate, electron]
     runs-on: windows-latest
     environment: release
     permissions:
@@ -108,7 +171,7 @@ jobs:
       - name: Checkout da tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -222,6 +285,7 @@ jobs:
             NotesFile = (Join-Path $env:RUNNER_TEMP 'release-notes.md')
             ArtifactDirectory = "artifacts/releases/$env:VERSION-build.$env:BUILD"
             Repository = '${{ github.repository }}'
+            IncludeElectron = $true
           }
           if ('${{ inputs.include_store_packages }}' -eq 'true') { $parameters.IncludeStorePackages = $true }
           ./release/Publish-Release.ps1 @parameters

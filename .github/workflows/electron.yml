@@ -9,9 +9,9 @@ on:
       package_installers:
         type: boolean
         default: false
-
-permissions:
-  contents: read
+      release_tag:
+        type: string
+        default: ''
 
 jobs:
   electron:
@@ -55,10 +55,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm
 
-      - name: Preparar mídia no macOS
-        if: runner.os == 'macOS'
+      - name: Preparar mídia no macOS ARM64
+        if: matrix.rid == 'osx-arm64'
+        timeout-minutes: 5
         run: |
           command -v ffmpeg >/dev/null || brew install ffmpeg
+
+      - name: Preparar FFmpeg pré-compilado no macOS Intel
+        if: matrix.rid == 'osx-x64'
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/organessonium-media"
+          cd "$RUNNER_TEMP/organessonium-media"
+          curl --fail --location --retry 2 --max-time 90 \
+            --output ffmpeg https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64
+          echo 'ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894  ffmpeg' | shasum -a 256 -c
+          chmod +x ffmpeg
+          echo "$PWD" >> "$GITHUB_PATH"
 
       - name: Baixar ativos de mídia verificados no Windows
         if: runner.os == 'Windows'
@@ -134,7 +147,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Disponibilizar instaladores do Electron
-        if: inputs.package_installers
+        if: inputs.package_installers && inputs.release_tag == ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: organessonium-electron-${{ matrix.rid }}
@@ -146,3 +159,31 @@ jobs:
             artifacts/electron/${{ matrix.rid }}/*/version.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Anexar instaladores ao rascunho da release
+        if: inputs.package_installers && inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          RID: ${{ matrix.rid }}
+        run: |
+          $draft = gh release view $env:TAG --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0 -or $draft -ne 'true') { throw 'Rascunho da release indisponível.' }
+          Import-Module ./tools/Versioning.psm1 -Force
+          $info = Get-OrganessoniumVersionInfo -RepositoryRoot .
+          $dist = "artifacts/electron/$env:RID/$($info.Version)-build.$($info.Build)/dist"
+          $base = "Organessonium-Electron-$($info.Version)-build.$($info.Build)-$env:RID"
+          $names = switch ($env:RID) {
+            'win-x64' { "$base-setup.exe" }
+            'linux-x64' { "$base.AppImage"; "$base.deb" }
+            default { "$base.dmg" }
+          }
+          $files = @($names | ForEach-Object { Get-Item -LiteralPath (Join-Path $dist $_) -ErrorAction Stop })
+          $sums = Join-Path $dist "SHA256SUMS-Electron-$env:RID.txt"
+          $files | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath $sums -Encoding utf8
+          $assets = @($files.FullName) + $sums
+          gh release upload $env:TAG @assets --clobber
+          exit $LASTEXITCODE

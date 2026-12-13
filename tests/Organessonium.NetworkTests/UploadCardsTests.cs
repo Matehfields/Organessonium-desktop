@@ -201,6 +201,8 @@ internal static partial class Program
             await view.ExecuteScriptAsync("_onFolderIndexReconciled('trash',[])");
             await Check("document.querySelectorAll('.file-card').length===0", "a Lixeira conservou um card removido na reconciliação");
             await view.ExecuteScriptAsync("_onDragOver()");
+            await Check("dragOverlay.getAttribute('aria-hidden')==='true'&&!dragOverlay.classList.contains('drag-active')", "a Lixeira aceitou arraste de arquivos");
+            await view.ExecuteScriptAsync("showFilesWorkspace();_onDragOver()");
             await Check("dragOverlay.getAttribute('aria-hidden')==='false'&&dragOverlay.classList.contains('drag-active')", "o indicador de arquivos arrastados não apareceu");
             await view.ExecuteScriptAsync("_onDragLeave()");
             await Task.Delay(250);
