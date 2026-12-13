@@ -373,6 +373,7 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 - Chamado pelo CI e pela compilação manual. O build manual repassa o ref escolhido no formulário.
 - A matriz usa Windows x64, Linux x64, macOS Intel e macOS Apple Silicon.
 - O runner macOS Intel usa FFmpeg pré-compilado fixado por SHA-256 para a validação de mídia. O binário é usado no runner.
+- O runner Linux instala as dependências de mídia e empacotamento usando as fontes oficiais do Ubuntu.
 - Em cada sistema, valida SQLite, caminhos de sincronização, proteção local, mídia, protocolo e abertura da interface com dados de teste isolados.
 - O build de revisão disponibiliza os instaladores NSIS, AppImage, DEB e DMG em **Actions > Artifacts** por 14 dias. Na publicação, `release.yml` aguarda o CI do commit anotado, reúne esses pacotes no rascunho da release e publica após validar também os arquivos WebView2.
 

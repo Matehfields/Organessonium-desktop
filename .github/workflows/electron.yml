@@ -51,9 +51,13 @@ jobs:
 
       - name: Preparar mídia e ambiente gráfico no Linux
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_options=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_options[@]}" install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm
 
       - name: Preparar mídia no macOS ARM64
         if: matrix.rid == 'osx-arm64'
