@@ -499,6 +499,11 @@ Object.assign(I18N['pt-BR'], {
     "settingsIntro": "Personalize a interface e escolha como seus arquivos são enviados, baixados e protegidos.",
     "settingsCategories": "Categorias de configurações",
     "settingsApplication": "Aplicativo",
+    "settingsAbout": "Sobre",
+    "aboutVersion": v => 'Versão ' + v.version,
+    "aboutPrivacy": "Política de privacidade",
+    "aboutRepository": "Projeto no GitHub",
+    "aboutProfile": "Perfil de Matehfields no GitHub",
     "settingsStorage": "Armazenamento local",
     "settingsStartup": "Inicialização e segundo plano",
     "settingsDiagnostics": "Diagnóstico",
@@ -541,6 +546,11 @@ Object.assign(I18N.en, {
     "settingsIntro": "Personalize the interface and choose how your files are uploaded, downloaded and protected.",
     "settingsCategories": "Settings categories",
     "settingsApplication": "Application",
+    "settingsAbout": "About",
+    "aboutVersion": v => 'Version ' + v.version,
+    "aboutPrivacy": "Privacy policy",
+    "aboutRepository": "Project on GitHub",
+    "aboutProfile": "Matehfields on GitHub",
     "settingsStorage": "Local storage",
     "settingsStartup": "Startup and background",
     "settingsDiagnostics": "Diagnostics",
@@ -7030,6 +7040,10 @@ function isSettingsOpen() { return settingsPanel.getAttribute('aria-hidden') ===
 function syncSettingsPageLanguage() {
     document.querySelectorAll('[data-settings-text]').forEach(node => node.textContent = t(node.dataset.settingsText));
     document.querySelector('.settings-categories')?.setAttribute('aria-label', t('settingsCategories'));
+    $('about-version').textContent = settings.appVersion ? t('aboutVersion', { version:settings.appVersion }) : '';
+    $('about-build').textContent = Number.isInteger(settings.appBuild) ? 'Build ' + settings.appBuild : '';
+    $('about-profile').setAttribute('aria-label', t('aboutProfile'));
+    $('about-profile').title = t('aboutProfile');
     syncEncryptionSettings();
     syncUploadSettings();
     if (typeof syncSettingsSelects === 'function') syncSettingsSelects();

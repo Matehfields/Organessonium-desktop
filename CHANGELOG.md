@@ -10,6 +10,11 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.1] - 2026-12-13
 
+### Build 21
+
+- Configurações ganha a categoria Sobre, com versão e build, política de privacidade e links do GitHub.
+- A auditoria preserva a separação entre as raízes técnicas e as pastas da biblioteca ao reconciliar seriais.
+
 ### Build 20
 
 - O resumo lateral acumula itens e armazenamento na mesma linha durante a leitura dos seriais em paralelo, incluindo Dispositivos.

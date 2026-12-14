@@ -2009,10 +2009,11 @@ public sealed partial class AppRegistry
         if (serial != null)
         {
             long fileCount = serial.Children.LongCount(child => !child.IsFolder);
-            long folderCount = serial.Children.LongCount(child => child.IsFolder);
+            long folderCount = 0;
             long totalBytes = Math.Max(0, serial.Aggregate.TotalBytes);
-            foreach (var child in serial.Children.Where(child => child.IsFolder))
+            foreach (var child in serial.Children.Where(child => child.IsFolder && !IsLibraryRootId(child.Id)))
             {
+                folderCount++;
                 if (string.IsNullOrWhiteSpace(child.Id))
                 {
                     return null;
@@ -2046,12 +2047,13 @@ public sealed partial class AppRegistry
             : await RefreshFolderCoreAsync(folderId, ResolveKnownFolderPath(folderId), cancellationToken, readOnly: true);
         if (cachedOnly && cachedEntries.Count == 0) return null;
         long cachedFileCount = cachedEntries.LongCount(entry => entry.Type != "folder");
-        long cachedFolderCount = cachedEntries.LongCount(entry => entry.Type == "folder");
+        long cachedFolderCount = 0;
         long cachedTotalBytes = cachedEntries
             .Where(entry => entry.Type != "folder")
             .Sum(FileVersioning.StorageBytes);
-        foreach (var child in cachedEntries.Where(entry => entry.Type == "folder"))
+        foreach (var child in cachedEntries.Where(entry => entry.Type == "folder" && !IsLibraryRootId(entry.FolderId)))
         {
+            cachedFolderCount++;
             if (string.IsNullOrWhiteSpace(child.FolderId))
             {
                 return null;

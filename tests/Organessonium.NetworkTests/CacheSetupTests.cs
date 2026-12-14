@@ -92,7 +92,8 @@ internal static partial class Program
             async Task Save(FolderSerial serial) => await File.WriteAllBytesAsync(Path.Combine(store.SerialCacheDirectory.FullName,
                 "serial_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serial.FolderId))).ToLowerInvariant() + ".bin"), codec.EncodeFolder(serial, 3));
             await Save(new FolderSerial { FolderId = "root", Aggregate = new() { TotalBytes = 20L * 1024 * 1024 * 1024 },
-                Children = [new() { Id = "photo", Name = "photo.jpg" }, new() { Id = "folder", IsFolder = true, Name = "Photos" }] });
+                Children = [new() { Id = "photo", Name = "photo.jpg" }, new() { Id = "folder", IsFolder = true, Name = "Photos" },
+                    new() { Id = AppRegistry.SynchronizedRootFolderId, IsFolder = true, Name = "synchronized" }] });
             await Save(new FolderSerial { FolderId = "folder", Aggregate = new() { TotalBytes = 40L * 1024 * 1024 * 1024 },
                 Children = [new() { Id = "video", Name = "video.mov" }] });
             await Save(new FolderSerial { FolderId = "synchronized", Aggregate = new() { TotalBytes = 1024 },
@@ -103,7 +104,7 @@ internal static partial class Program
             var statistics = await new AppRegistry(api, store, new AppSettings())
                 .ReadLibrarySerialStatisticsAsync(localOnly: true, reads.Add, default);
             RequireSync(statistics is { FileCount: 3, FolderCount: 1, TotalBytes: 64424510464 },
-                "os totais locais ignoraram uma pasta ou a área sincronizada");
+                "os totais locais ignoraram arquivos ou contaram a raiz técnica como uma pasta da biblioteca");
             RequireSync(reads.First().Phase == "local" && reads.Last().Read == reads.Last().Total,
                 "a leitura local não emitiu o início e o avanço dos seriais");
             store.SaveLibraryStatistics(statistics!);

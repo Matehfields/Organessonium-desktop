@@ -239,14 +239,21 @@ internal static partial class Program
                 $('ops-body').dispatchEvent(new Event('scroll'));
                 """);
             var deadline = Stopwatch.StartNew();
-            const string tailShown = "$('op-file-long-run-'+(__transferCount-1))?.dataset.fileStatus==='paused'";
-            while (deadline.Elapsed < TimeSpan.FromSeconds(3) && await view.ExecuteScriptAsync(tailShown) != "true") await Task.Delay(50);
-            var panel = await view.ExecuteScriptAsync("""
+            const string readPanel = """
                 JSON.stringify({rows:document.querySelectorAll('#op-long-run .op-file-row').length,
                     ms:__transferUpdatesMs, done:$('op-long-run').dataset.batchCompleted,
                     end:$('op-file-long-run-'+(__transferCount-1))?.dataset.fileStatus,
                     percent:$('op-file-percent-long-run-'+(__transferCount-1))?.textContent})
-                """);
+                """;
+            string panel;
+            while (true)
+            {
+                panel = await view.ExecuteScriptAsync(readPanel);
+                using var frame = JsonDocument.Parse(JsonSerializer.Deserialize<string>(panel)!);
+                if ((frame.RootElement.TryGetProperty("end", out var state) && state.GetString() == "paused") ||
+                    deadline.Elapsed >= TimeSpan.FromSeconds(3)) break;
+                await Task.Delay(50);
+            }
             Console.WriteLine("TRANSFER_PANEL " + panel);
             await LogRendererAsync("after");
             using var measured = JsonDocument.Parse(JsonSerializer.Deserialize<string>(panel)!);

@@ -184,7 +184,7 @@
 
 <section id="settings-panel" class="settings-panel hidden" role="main" aria-labelledby="settings-title" aria-hidden="true">
     <div class="settings-header"><div class="settings-heading"><span class="settings-heading-icon" data-icon="settings" data-size="30"></span><div><h2 id="settings-title">Configurações</h2><p data-settings-text="settingsIntro">Personalize a interface e gerencie seus arquivos.</p></div></div></div>
-    <nav class="settings-categories" role="tablist" aria-label="Categorias de configurações"><button id="settings-tab-appearance" class="settings-category active" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-appearance" tabindex="0" data-settings-category="appearance"><span data-icon="palette" data-size="18"></span><span data-settings-text="appearance"></span></button><button id="settings-tab-performance" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-performance" tabindex="-1" data-settings-category="performance"><span data-icon="speed" data-size="18"></span><span data-settings-text="performance"></span></button><button id="settings-tab-previews" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-previews" tabindex="-1" data-settings-category="previews"><span data-icon="photo_library" data-size="18"></span><span data-settings-text="previews"></span></button><button id="settings-tab-uploads" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-uploads" tabindex="-1" data-settings-category="uploads"><span data-icon="upload" data-size="18"></span><span data-settings-text="uploads"></span></button><button id="settings-tab-downloads" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-downloads" tabindex="-1" data-settings-category="downloads"><span data-icon="download" data-size="18"></span><span data-settings-text="downloads"></span></button><button id="settings-tab-protection" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-protection" tabindex="-1" data-settings-category="protection"><span data-icon="shield" data-size="18"></span><span data-settings-text="encryptionTab"></span></button><button id="settings-tab-connection" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-connection" tabindex="-1" data-settings-category="connection"><span data-icon="lan" data-size="18"></span><span data-settings-text="connection"></span></button><button id="settings-tab-application" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-application" tabindex="-1" data-settings-category="application"><span data-icon="desktop_windows" data-size="18"></span><span data-settings-text="settingsApplication"></span></button></nav>
+    <nav class="settings-categories" role="tablist" aria-label="Categorias de configurações"><button id="settings-tab-appearance" class="settings-category active" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-appearance" tabindex="0" data-settings-category="appearance"><span data-icon="palette" data-size="18"></span><span data-settings-text="appearance"></span></button><button id="settings-tab-performance" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-performance" tabindex="-1" data-settings-category="performance"><span data-icon="speed" data-size="18"></span><span data-settings-text="performance"></span></button><button id="settings-tab-previews" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-previews" tabindex="-1" data-settings-category="previews"><span data-icon="photo_library" data-size="18"></span><span data-settings-text="previews"></span></button><button id="settings-tab-uploads" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-uploads" tabindex="-1" data-settings-category="uploads"><span data-icon="upload" data-size="18"></span><span data-settings-text="uploads"></span></button><button id="settings-tab-downloads" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-downloads" tabindex="-1" data-settings-category="downloads"><span data-icon="download" data-size="18"></span><span data-settings-text="downloads"></span></button><button id="settings-tab-protection" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-protection" tabindex="-1" data-settings-category="protection"><span data-icon="shield" data-size="18"></span><span data-settings-text="encryptionTab"></span></button><button id="settings-tab-connection" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-connection" tabindex="-1" data-settings-category="connection"><span data-icon="lan" data-size="18"></span><span data-settings-text="connection"></span></button><button id="settings-tab-application" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-application" tabindex="-1" data-settings-category="application"><span data-icon="desktop_windows" data-size="18"></span><span data-settings-text="settingsApplication"></span></button><button id="settings-tab-about" class="settings-category" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-about" tabindex="-1" data-settings-category="about"><span data-icon="info" data-size="18"></span><span data-settings-text="settingsAbout"></span></button></nav>
     <div class="settings-body"><div id="settings-pane-appearance" class="settings-category-pane" role="tabpanel" aria-labelledby="settings-tab-appearance" data-settings-pane="appearance"><section class="settings-section">
             <div class="settings-section-heading"><span class="settings-section-icon" data-icon="palette" data-size="22"></span><div><h3 id="settings-appearance-title">Aparência</h3><p data-settings-text="settingsDescAppearance"></p></div></div>
             <div class="setting-row">
@@ -451,7 +451,36 @@
                 <small>Registra falhas e tempos de resposta, sem conteúdo dos arquivos ou credenciais.</small>
                 <code id="diagnostic-directory" style="overflow-wrap:anywhere;user-select:text"></code>
             </div>
-        </section></div></div>
+        </section></div>
+        <div id="settings-pane-about" class="settings-category-pane settings-about hidden" role="tabpanel" aria-labelledby="settings-tab-about" data-settings-pane="about">
+            <div class="about-identity">
+                <span class="brand-symbol about-logo" aria-hidden="true"></span>
+                <h3>Organessônium</h3>
+                <div class="about-version">
+                    <p id="about-version"></p>
+                    <p id="about-build"></p>
+                </div>
+            </div>
+            <div class="about-links">
+                <a class="about-link" href="https://organessonium.matehfields.com.br/policy.html">
+                    <span class="about-link-icon" data-icon="privacy_tip" data-size="22" aria-hidden="true"></span>
+                    <span class="about-link-label"><span data-settings-text="aboutPrivacy"></span><small>organessonium.matehfields.com.br</small></span>
+                    <span data-icon="open_in_new" data-size="19" aria-hidden="true"></span>
+                </a>
+                <a class="about-link" href="https://github.com/Matehfields/Organessonium-desktop">
+                    <span class="about-github-mark about-link-icon" aria-hidden="true"></span>
+                    <span class="about-link-label"><span data-settings-text="aboutRepository"></span><small>Matehfields/Organessonium-desktop</small></span>
+                    <span data-icon="open_in_new" data-size="19" aria-hidden="true"></span>
+                </a>
+            </div>
+            <footer class="about-footer">
+                <p>Made by <strong>Matehfields</strong></p>
+                <a id="about-profile" class="about-profile" href="https://github.com/Matehfields" aria-label="Perfil de Matehfields no GitHub">
+                    <span class="about-github-mark" aria-hidden="true"></span>
+                </a>
+            </footer>
+        </div>
+    </div>
 </section>
 
         <div class="statusbar" role="status" aria-live="polite">

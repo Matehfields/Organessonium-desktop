@@ -30,7 +30,8 @@ public sealed partial class AppRegistry
         var reportLock = new object();
         var timer = Stopwatch.StartNew();
         var names = await ReadAuditMessagesAsync(_settings.NamesChannelId, token);
-        var legacy = names.Envelopes.Select(_metadata.ToAppEntry).OfType<AppEntry>().ToArray();
+        var legacy = names.Envelopes.Select(_metadata.ToAppEntry).OfType<AppEntry>()
+            .Where(entry => !IsLibraryRootEntry(entry)).ToArray();
         foreach (var entry in legacy) found.Add(EntryIdentity(entry));
         report = report with { ItemsFound = found.Count };
         var duplicatedThreads = targets.GroupBy(mapping => mapping.ThreadId, StringComparer.Ordinal)
@@ -52,6 +53,7 @@ public sealed partial class AppRegistry
                         throw IndexDestinationMismatch();
 
                     var entries = _metadata.ToFolderEntries(messages.Envelopes, mapping.FolderId, "/", mappings)
+                        .Where(entry => !IsLibraryRootEntry(entry))
                         .GroupBy(EntryIdentity, StringComparer.OrdinalIgnoreCase)
                         .Select(group => group.MaxBy(entry => Snowflake(entry.MetadataMessageId))!).ToList();
                     folder = new AuditedFolder(mapping, headers[0], messages.LatestId, entries);
@@ -191,6 +193,7 @@ public sealed partial class AppRegistry
         {
             foreach (var child in previous.Children)
             {
+                if (child.IsFolder && IsLibraryRootId(child.Id)) continue;
                 var key = (child.IsFolder ? "folder:" : "file:") + child.Id;
                 if (remaining.Contains(key)) continue;
                 if (entriesByIdentity.TryGetValue(key, out var moved) &&

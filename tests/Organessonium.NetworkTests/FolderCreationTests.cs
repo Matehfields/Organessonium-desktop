@@ -135,6 +135,7 @@ internal static partial class Program
             await OpenPageAsync("?restart=1");
             await controller.HandleJsonMessageAsync("""{"method":"loadApps","args":[]}""");
             await WaitForAsync("pendingLibraryChanges.length===0&&allApps.some(entry=>entry.name==='Pasta em teste'&&entry.metadataMessageId&&!entry.pendingCreation)");
+            await WaitForAsync("libraryAuditProgress?.phase==='done'");
             await view.ExecuteScriptAsync("[...document.querySelectorAll('.folder-card')].find(card=>card.textContent.includes('Pasta em teste')).click()");
             await WaitForAsync("currentPath==='/Pasta em teste'&&[...document.querySelectorAll('.folder-card')].some(card=>card.textContent.includes('Subpasta em teste'))");
             var mappings = reopenedStore.LoadFolderIndexMappings();
@@ -148,6 +149,8 @@ internal static partial class Program
                 h.Server.PublishedTitles.Count(title => title == pending[0].FolderCreation!.PostTitle) == 1 &&
                 statistics is { FileCount: files, FolderCount: 2, TotalBytes: files * 1024 },
                 "a retomada duplicou o índice, perdeu o vínculo ou publicou totais incorretos");
+            RequireSync(!reopenedStore.LoadCachedEntriesForFolder("root").Any(entry => entry.FolderId == AppRegistry.SynchronizedRootFolderId),
+                "a auditoria registrou a raiz técnica da sincronização como pasta da biblioteca");
             await view.ExecuteScriptAsync("document.querySelector('[data-type-filter=images]').click()");
             await WaitForAsync("$('reset-empty-filters').getBoundingClientRect().height>0&&$('empty-title').textContent===t('noMatches')");
             await view.ExecuteScriptAsync("$('reset-empty-filters').click()");

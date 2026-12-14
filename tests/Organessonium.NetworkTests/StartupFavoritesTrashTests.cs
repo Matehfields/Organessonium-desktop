@@ -51,7 +51,14 @@ internal static partial class Program
             var view = browser.CoreWebView2;
             view.SetVirtualHostNameToFolderMapping("organessonium.local", web.FullName, CoreWebView2HostResourceAccessKind.Allow);
             using var dummy = new WebView2();
-            var bridge = new WebMessageBridge(dummy, script => view.ExecuteScriptAsync(script));
+            var metadataReadsBeforeAudit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bridge = new WebMessageBridge(dummy, script =>
+            {
+                if (script.Contains("_onLibraryAuditProgress") && script.Contains("\"phase\":\"reading\""))
+                    metadataReadsBeforeAudit.TrySetResult(gate.IndexReads.GetValueOrDefault("photos-thread") +
+                        gate.IndexReads.GetValueOrDefault("archive-thread") + gate.IndexReads.GetValueOrDefault("other-thread"));
+                return view.ExecuteScriptAsync(script);
+            });
             controller = new AppController(new System.Windows.Window(), store, bridge, _ => Task.CompletedTask);
             var session = new DiscordSession();
             typeof(DiscordSession).GetProperty(nameof(DiscordSession.Api))!.SetValue(session, api);
@@ -97,14 +104,15 @@ internal static partial class Program
                 "a biblioteca não apareceu com a presença ainda pendente");
             RequireSync(!presenceCancelled.Task.IsCompleted, "a biblioteca esperou a presença terminar");
             await gate.StatisticsStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            RequireSync(await view.ExecuteScriptAsync("storageDisp.textContent==='…'&&serverItemCount.textContent==='…'") == "true",
-                "a interface mostrou uma biblioteca vazia antes de conhecer os totais");
+            RequireSync(await metadataReadsBeforeAudit.Task.WaitAsync(TimeSpan.FromSeconds(5)) == 0 &&
+                await view.ExecuteScriptAsync("libraryTotalBytes===null&&libraryFileCount===null") == "true",
+                "a leitura dos seriais consultou os índices das subpastas ou publicou um total incompleto");
             gate.ReleaseStatistics.TrySetResult();
             await Wait("libraryTotalBytes===8492&&libraryFileCount===3&&libraryFolderCount===3&&document.getElementById('server-read-status').classList.contains('hidden')",
                 "a abertura sem cache não publicou os totais na interface");
             RequireSync(gate.IndexReads.GetValueOrDefault("photos-thread") > 0 &&
-                gate.IndexReads.GetValueOrDefault("archive-thread") == 0 && gate.IndexReads.GetValueOrDefault("other-thread") == 0,
-                "a soma dos totais consultou índices que ainda tinham serial válido");
+                gate.IndexReads.GetValueOrDefault("archive-thread") > 0 && gate.IndexReads.GetValueOrDefault("other-thread") > 0,
+                "a auditoria de fundo não conferiu os metadados das subpastas");
 
             // Reproduce a mapped Favorites serial that used to reinsert its own stale folder.
             var folder = (await registry.LoadCachedFolderAsync("root", "/")).Single(entry => entry.FolderId == "photos");

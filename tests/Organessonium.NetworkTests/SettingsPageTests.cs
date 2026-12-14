@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Web.WebView2.Core;
@@ -45,10 +46,13 @@ internal static partial class Program
             using var control = new WebView2();
             var bridge = new WebMessageBridge(control, async script => { await view.ExecuteScriptAsync(script); });
             await using var app = new AppController(new System.Windows.Window(), store, bridge, _ => Task.CompletedTask);
+            var externalLinks = new List<string>();
             view.WebMessageReceived += async (_, args) =>
             {
                 using var json = JsonDocument.Parse(args.WebMessageAsJson);
-                if (json.RootElement.GetProperty("method").GetString() is "saveSettings" or "configureCustomEncryption" or "setEncryptionMode")
+                var method = json.RootElement.GetProperty("method").GetString();
+                if (method == "openExternalLink") externalLinks.Add(json.RootElement.GetProperty("args")[0].GetString()!);
+                if (method is "saveSettings" or "configureCustomEncryption" or "setEncryptionMode")
                     await app.HandleJsonMessageAsync(args.WebMessageAsJson);
             };
             await bridge.SetSettingsAsync(store.Load());
@@ -95,7 +99,21 @@ internal static partial class Program
                 await Capture(category + "-dark");
             }
             await Check("window.__settingsTransitions.includes('settings-pane-performance')", "uma troca real deixou de animar");
-            await view.ExecuteScriptAsync("$('settings-tab-application').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}));");
+            await view.ExecuteScriptAsync("$('settings-tab-application').dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));");
+            var version = Version.Parse(assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()!.Version);
+            var versionLabel = JsonSerializer.Serialize("Versão " + version.ToString(3));
+            var buildLabel = JsonSerializer.Serialize("Build " + version.Revision);
+            await Check("document.activeElement.id==='settings-tab-about'&&$('settings-pane-about').offsetHeight>0&&$('about-version').textContent===" +
+                versionLabel + "&&$('about-build').textContent===" + buildLabel, "a categoria Sobre não exibiu os metadados do executável");
+            await Capture("about-dark");
+            await view.ExecuteScriptAsync("document.querySelectorAll('#settings-pane-about a').forEach(link=>link.click());");
+            for (var attempt = 0; attempt < 50 && externalLinks.Count < 3; attempt++) await Task.Delay(40);
+            RequireSync(externalLinks.SequenceEqual([
+                "https://organessonium.matehfields.com.br/policy.html",
+                "https://github.com/Matehfields/Organessonium-desktop",
+                "https://github.com/Matehfields"
+            ]), "Sobre não encaminhou os três destinos pelo navegador externo");
+            await view.ExecuteScriptAsync("$('settings-tab-about').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}));");
             await Check("document.activeElement.id==='settings-tab-appearance'&&$('settings-pane-appearance').offsetHeight>0", "a navegação por teclado não selecionou a categoria");
             await view.ExecuteScriptAsync("document.querySelector('[data-theme-value=light]').click();$('settings-tab-performance').click();$('setting-animations').click();$('settings-tab-downloads').click();$('setting-threads').value=7;$('setting-threads').dispatchEvent(new Event('input',{bubbles:true}));$('btn-back').click();");
             await WaitFor("JSON.parse(window.bridge.getSettings()).downloadThreads===7", "o ajuste de download não foi salvo ao sair");

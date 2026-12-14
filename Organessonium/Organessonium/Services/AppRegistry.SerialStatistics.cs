@@ -17,6 +17,13 @@ public sealed partial class AppRegistry
     private static bool IsLibraryFolderIndex(FolderIndexMapping mapping) =>
         mapping.FolderId is not (StorageJournalFolderId or SerialIndexService.FavoritesSerialId);
 
+    private static bool IsLibraryRootId(string folderId) =>
+        string.Equals(folderId, RootFolderId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(folderId, TrashFolderId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(folderId, SynchronizedRootFolderId, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsLibraryRootEntry(AppEntry entry) => entry.Type == "folder" && IsLibraryRootId(entry.FolderId);
+
     internal async Task<LibraryStatistics?> ReadLibrarySerialStatisticsAsync(bool localOnly,
         Action<LibrarySerialProgress>? progress, CancellationToken token)
     {
@@ -46,10 +53,12 @@ public sealed partial class AppRegistry
                 if (serial?.Kind != FolderSerialKind.Folder) return false;
             }
             files += serial.Children.Count(child => !child.IsFolder);
-            folders += serial.Children.Count(child => child.IsFolder);
             bytes = checked(bytes + Math.Max(0, serial.Aggregate.TotalBytes));
-            foreach (var child in serial.Children.Where(child => child.IsFolder))
+            foreach (var child in serial.Children.Where(child => child.IsFolder && !IsLibraryRootId(child.Id)))
+            {
+                folders++;
                 if (!await SumTreeAsync(child.Id)) return false;
+            }
             return true;
         }
 
@@ -82,7 +91,7 @@ public sealed partial class AppRegistry
                 if (serial != null)
                 {
                     snapshots[serial.FolderId] = serial;
-                    items += serial.Children.Count;
+                    items += serial.Children.Count(child => !child.IsFolder || !IsLibraryRootId(child.Id));
                     bytes = checked(bytes + Math.Max(0, serial.Aggregate.TotalBytes));
                 }
                 if (completed == ids.Count || timer.ElapsedMilliseconds >= 50)

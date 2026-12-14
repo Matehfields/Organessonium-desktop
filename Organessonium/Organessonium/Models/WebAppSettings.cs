@@ -1,14 +1,25 @@
+using System.Reflection;
 using System.Text.Json.Serialization;
 using Organessonium.Services;
 
 namespace Organessonium.Models;
 
 /// <summary>
-/// Dados de configuração publicados na interface WebView2. Credenciais nunca
+/// Dados de configuração publicados na interface desktop. Credenciais nunca
 /// fazem parte deste contrato; a interface recebe apenas indicadores de presença.
 /// </summary>
 public sealed class WebAppSettings
 {
+    private static readonly Version? ExecutableVersion = Version.TryParse(
+        typeof(WebAppSettings).Assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version,
+        out var version) ? version : null;
+
+    [JsonPropertyName("appVersion")]
+    public string? AppVersion => ExecutableVersion?.ToString(3);
+
+    [JsonPropertyName("appBuild")]
+    public int? AppBuild => ExecutableVersion?.Revision;
+
     [JsonPropertyName("startWithWindows")]
     public bool StartWithWindows { get; set; }
 
