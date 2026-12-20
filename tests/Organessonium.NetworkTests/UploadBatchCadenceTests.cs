@@ -73,6 +73,7 @@ internal static partial class Program
     {
         using var h = new SharedHarness();
         await h.Registry.RefreshMappingsAsync();
+        await h.Registry.LoadFolderSerialAsync("root", "/");
         var journal = await h.Registry.GetStorageJournalIndexAsync(default);
         using var transport = new UploadCadenceHandler(h.Server, journal.ThreadId, latency);
         using var api = new DiscordApiClient(h.Settings.BotToken, new HttpClient(transport, false));
@@ -107,6 +108,7 @@ internal static partial class Program
         typeof(AppController).GetField("_registry", flags)!.SetValue(controller, registry);
         var paths = Enumerable.Range(0, count).Select(index => Path.Combine(h.Directory.FullName, $"cadence-{index:D3}.bin")).ToArray();
         foreach (var path in paths) await File.WriteAllBytesAsync(path, new byte[4096]);
+        var rootPagesBeforeUpload = h.Server.MessagePages.GetValueOrDefault("root-thread");
         transport.Clock.Start();
         await ((Task)typeof(AppController).GetMethod("UploadPathsAsync", flags)!.Invoke(controller, [paths])!)
             .WaitAsync(TimeSpan.FromMinutes(3));
@@ -123,7 +125,9 @@ internal static partial class Program
             batches.Sum(message => message.Attachments.Count) == count,
             "o lote criou posts por arquivo ou fragmentou os anexos");
         RequireSync(transport.SerialWrites == 1 && transport.FilesAtFirstSerial == count,
-            "o serial foi publicado antes do último metadata do lote");
+            $"o serial deve ser publicado uma vez após os {count} metadados (gravações: {transport.SerialWrites}, metadados: {transport.FilesAtFirstSerial})");
+        RequireSync(h.Server.MessagePages.GetValueOrDefault("root-thread") == rootPagesBeforeUpload,
+            "o upload paginou o índice da pasta apesar de ter um serial confirmado");
         RequireSync(maximumActiveRows <= 16 && maximumActiveRows > 0 && activeRows.Count == 0,
             "o painel excedeu dezesseis uploads simultâneos ou reteve operações concluídas");
         RequireSync(transport.FilesBeforePoolCreation.SequenceEqual(poolSizes.Select((_, index) => index * 256)),

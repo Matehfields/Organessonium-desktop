@@ -438,7 +438,8 @@ internal static partial class Program
             var path = request.RequestUri!.AbsolutePath;
             if (request.Method != HttpMethod.Get && request.Method != HttpMethod.Head) Interlocked.Increment(ref Writes);
             if (request.Method == HttpMethod.Get && path.EndsWith("/channels/names/messages")) Interlocked.Increment(ref NamesPages);
-            if (request.Method == HttpMethod.Get && server.DeletedChannels.Any(thread => path.EndsWith("/channels/" + thread)))
+            if ((request.Method == HttpMethod.Get || request.Method == HttpMethod.Patch) &&
+                server.DeletedChannels.Any(thread => path.EndsWith("/channels/" + thread, StringComparison.Ordinal)))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{}") });
             if (request.Method == HttpMethod.Get && Journal != null && path.EndsWith("/channels/" + Journal + "/messages"))
                 Interlocked.Increment(ref JournalPages);

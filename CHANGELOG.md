@@ -10,6 +10,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.2] - 2026-12-19
 
+### Build 32
+
+- A suíte rápida valida a publicação dos seriais com uma base confirmada e cobre a retomada quando a abertura de uma thread apagada retorna 404.
+
 ### Build 31
 
 - A edição Electron no Windows guarda o perfil Chromium em `OrganessoniumData\WebView\Electron` e reaproveita a preferência de aceleração gráfica do perfil anterior.

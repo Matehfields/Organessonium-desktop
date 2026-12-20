@@ -26,6 +26,7 @@ internal static partial class Program
             using var api = new DiscordApiClient(settings.BotToken, new HttpClient(server, false));
             var registry = new AppRegistry(api, store, settings);
             await registry.RefreshMappingsAsync();
+            await registry.LoadFolderSerialAsync("root", "/");
             var owner = new System.Windows.Window();
             using var web = new WebView2(); // Never initialized or shown. UI validation is the separate hidden-browser test.
             await using var controller = new AppController(owner, store, new WebMessageBridge(web), _ => Task.CompletedTask);
