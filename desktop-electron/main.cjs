@@ -1,5 +1,5 @@
 const { spawn } = require('node:child_process');
-const { readFileSync } = require('node:fs');
+const { mkdirSync, readFileSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -39,11 +39,27 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   app.setName(product);
   app.setAppUserModelId('com.matehfields.organessonium.electron');
   if (process.platform === 'linux') app.setDesktopName(desktopName);
-  const profile = app.getPath('userData');
+  const previousProfile = app.getPath('userData');
+  let profile = previousProfile;
+  if (process.platform === 'win32') {
+    const dataDirectory = isolatedData || path.join(app.getPath('appData'), 'OrganessoniumData');
+    profile = path.join(dataDirectory, 'WebView', 'Electron');
+    mkdirSync(profile, { recursive: true });
+    app.setPath('userData', profile);
+    app.setPath('sessionData', profile);
+  }
   const preferencesPath = path.join(profile, 'window-preferences.json');
-  try {
-    if (JSON.parse(readFileSync(preferencesPath, 'utf8')).hardwareAcceleration === false) app.disableHardwareAcceleration();
-  } catch { /* The default is hardware acceleration. */ }
+  const preferenceSources = [preferencesPath];
+  if (!isolatedData && profile !== previousProfile)
+    preferenceSources.push(path.join(previousProfile, 'window-preferences.json'));
+  for (const source of preferenceSources) {
+    try {
+      const { hardwareAcceleration } = JSON.parse(readFileSync(source, 'utf8'));
+      if (typeof hardwareAcceleration !== 'boolean') continue;
+      if (!hardwareAcceleration) app.disableHardwareAcceleration();
+      break;
+    } catch { /* Try the remaining preference source, if available. */ }
+  }
   if (!app.requestSingleInstanceLock()) { app.quit(); return null; }
 
   await app.whenReady();

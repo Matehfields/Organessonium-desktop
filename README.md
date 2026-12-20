@@ -49,6 +49,8 @@ npm --prefix desktop-electron start
 
 No Windows a instância ativa mantém a exclusividade sobre o mesmo banco, caches, checkpoints e identidade de sincronização. Abrir a outra edição encaminha o foco para a que já está em uso. Nos demais sistemas, as credenciais salvas e os caches criptografados usam uma chave local protegida pelo chaveiro. A inicialização no Linux exige um chaveiro compatível desbloqueado. A escolha de outra pasta de dados usa `OrganessoniumData.path` ao lado da pasta padrão. A pasta padrão de downloads vem do sistema.
 
+No Windows, a edição Electron guarda o perfil Chromium em `%APPDATA%\OrganessoniumData\WebView\Electron`, inclusive quando o banco estiver em uma pasta personalizada. Na primeira abertura após a mudança, o Electron pode ler a preferência de aceleração gráfica do perfil anterior. Os arquivos desse perfil são preservados no local antigo.
+
 Cada dispositivo vincula uma pasta sincronizada ao caminho local selecionado. As revisões remotas usam caminhos relativos com `/` e os mesmos IDs, seriais e políticas de conflito em todas as edições. A varredura bloqueia a propagação de exclusões quando encontra um nome incompatível ou caminhos que colidem entre sistemas. A opção de iniciar ao entrar no sistema usa a entrada de inicialização no Windows, XDG Autostart no Linux e um LaunchAgent da conta no macOS.
 
 ## Testes

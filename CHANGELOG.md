@@ -10,6 +10,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.2] - 2026-12-19
 
+### Build 31
+
+- A edição Electron no Windows guarda o perfil Chromium em `OrganessoniumData\WebView\Electron` e reaproveita a preferência de aceleração gráfica do perfil anterior.
+
 ### Build 30
 
 - A edição WebView2 oculta o endereço que aparecia no rodapé ao passar o mouse sobre links.

@@ -28,6 +28,12 @@ async function waitFor(contents, expression) {
 async function smoke() {
   const isolatedData = path.join(base, 'OrganessoniumData');
   const { browser, backend } = await start({ isolatedData, background: true });
+  if (process.platform === 'win32') {
+    const expectedProfile = path.join(isolatedData, 'WebView', 'Electron');
+    assert.equal(app.getPath('userData'), expectedProfile);
+    assert.equal(app.getPath('sessionData'), expectedProfile);
+    assert.ok(browser.webContents.session.storagePath?.startsWith(expectedProfile + path.sep));
+  }
   const contents = browser.webContents;
   if (contents.isLoading()) await once(contents, 'did-finish-load');
   await waitFor(contents, `window.__organessoniumSettings?.dataPath && document.querySelector('#inp-token')`);
