@@ -72,8 +72,8 @@ internal static partial class Program
             var thumbnailJson = JsonSerializer.Serialize(ThumbnailCache.Get("media-test"));
             await view.ExecuteScriptAsync("window.__organessoniumSettings={previewEnabled:true,theme:'dark',animationsEnabled:false,language:'pt-BR'};window.onBridgeReady();window.bridge.requestPreview=()=>{};window.__media={name:'gameplay.mkv',threadId:'media-test',fileId:'media-ui',type:'file',mimeType:'video/x-matroska',path:'/',parentFolderId:'root',sizeBytes:10000};window._onAppsLoaded([window.__media]);window._thumbs={'media-test':" + thumbnailJson + "};window._onThumb('media-test');");
             await Task.Delay(200);
-            RequireSync(await view.ExecuteScriptAsync("(()=>{const i=document.querySelector('[data-thumb=\"media-test\"] img');return !!i&&i.complete&&i.naturalWidth===200&&i.naturalHeight===200})()") == "true",
-                "a miniatura gerada não apareceu no card");
+            RequireSync(await view.ExecuteScriptAsync("(()=>{const i=document.querySelector('[data-thumb=\"media-test\"] img');if(!i?.complete)return false;const s=getComputedStyle(i);return i.naturalWidth===356&&i.naturalHeight===200&&s.objectFit==='cover'&&s.objectPosition==='50% 50%'})()") == "true",
+                "o card não exibiu a miniatura proporcional com enquadramento central");
             await view.ExecuteScriptAsync("openPreview(window.__media);window._onPreviewReady('video','gameplay.mkv'," + JsonSerializer.Serialize(mediaInfo) + ");");
             var ready = false;
             for (var attempt = 0; attempt < 40 && !ready; attempt++)

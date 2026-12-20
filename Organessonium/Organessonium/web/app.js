@@ -31,7 +31,7 @@ let uploadConflictState = null;
 let settings = {
     accentColorMode:'system', accentColor:'#0078D4',
     cardSize:'medium', downloadThreads:4, uploadThreads:4, forceUploadParallelism:false, previewThreads:4, maxParallelUploads:3, theme:'system', downloadPath:'', dataPath:'',
-    previewEnabled:true, generateVideoPreviews:true, videoPreviewQuality:'low', videoPrefetchChunks:1, language:'system',
+    previewEnabled:true, generateVideoPreviews:false, videoPreviewQuality:'original', videoPrefetchChunks:1, language:'system',
     animationsEnabled:true, hardwareAcceleration:true, encryptionMode:'standard', customKeyAvailable:false,
     proxy:{ proxyMode:'automatic', proxyHost:'', proxyPort:0, proxyProtocol:'auto', proxyAuthenticationEnabled:false, proxyUsername:'', proxyPassword:'' }
 };
@@ -6865,7 +6865,7 @@ function loadSettings() {
     try { const s=JSON.parse(window.bridge.getSettings()); settings={...settings,...s}; } catch(e){}
     settings.language = ['system', 'pt-BR', 'en'].includes(settings.language) ? settings.language : 'system';
     settings.theme = ['system', 'dark', 'light'].includes(settings.theme) ? settings.theme : 'system';
-    settings.videoPreviewQuality = settings.videoPreviewQuality === 'original' ? 'original' : 'low';
+    settings.videoPreviewQuality = settings.videoPreviewQuality === 'low' ? 'low' : 'original';
     settings.cardSize = CARD_SIZES[settings.cardSize] ? settings.cardSize : 'medium';
     settings.uploadThreads = Math.max(1, Math.min(16, Number(settings.uploadThreads) || 4));
     settings.forceUploadParallelism = settings.forceUploadParallelism === true;
@@ -6885,14 +6885,14 @@ function loadSettings() {
     $('setting-video-prefetch').value=settings.videoPrefetchChunks; $('video-prefetch-val').textContent=settings.videoPrefetchChunks;
     $('setting-dlpath').value=settings.downloadPath||''; $('setting-datapath').value=settings.dataPath||'';
     $('setting-preview').checked=settings.previewEnabled!==false;
-    $('setting-generate-video-previews').checked=settings.generateVideoPreviews!==false;
+    $('setting-generate-video-previews').checked=settings.generateVideoPreviews===true;
     $('setting-animations').checked=settings.animationsEnabled!==false;
     $('setting-hardware').checked=settings.hardwareAcceleration!==false;
     loadProxySettings();
     syncEncryptionSettings();
     document.querySelectorAll('.theme-btn[data-theme-value]').forEach(b=>b.classList.toggle('active',b.dataset.themeValue===settings.theme));
     document.querySelectorAll('.card-size-btn[data-size]').forEach(b=>b.classList.toggle('active',b.dataset.size===(settings.cardSize||'medium')));
-    document.querySelectorAll('.video-quality-btn').forEach(b=>b.classList.toggle('active',b.dataset.videoQuality===(settings.videoPreviewQuality||'low')));
+    document.querySelectorAll('.video-quality-btn').forEach(b=>b.classList.toggle('active',b.dataset.videoQuality===settings.videoPreviewQuality));
     syncMotionPreference();
     applyI18n();
     syncAccentControls();
@@ -7008,7 +7008,7 @@ function saveSettings(showStatus = true) {
         settings.language||'system',
         settings.animationsEnabled!==false,
         settings.hardwareAcceleration!==false,
-        settings.videoPreviewQuality === 'original' ? 'original' : 'low',
+        settings.videoPreviewQuality === 'low' ? 'low' : 'original',
         settings.dataPath || '',
         settings.uploadThreads,
         settings.maxParallelUploads,
@@ -7024,7 +7024,7 @@ function saveSettings(showStatus = true) {
         settings.forceUploadParallelism === true,
         settings.accentColorMode,
         settings.accentColor,
-        settings.generateVideoPreviews !== false,
+        settings.generateVideoPreviews === true,
         settings.forceDownloadParallelism === true
     );
     settingsProxyPasswordDirty = false;

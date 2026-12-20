@@ -17,7 +17,7 @@ internal static class WebMessagePolicy
     // S: texto, N: número, B: booleano, X: texto ou nulo. Minúsculas são opcionais.
     private static readonly Dictionary<string, string> Signatures = new(StringComparer.Ordinal)
     {
-        ["retryStartupConnect"] = "", ["openSetup"] = "", ["setTitleBarDragRegion"] = "rectangles",
+        ["retryStartupConnect"] = "", ["openSetup"] = "", ["setTitleBarDragRegion"] = "rectangles", ["windowsCaptionCommand"] = "Snn",
         ["setPreviewVisible"] = "B", ["openExternalLink"] = "S", ["resolveAppClose"] = "B",
         ["loadSyncState"] = "", ["discoverSyncFolders"] = "", ["chooseSyncFolder"] = "", ["openSyncFolder"] = "S",
         ["addSyncFolder"] = "SB", ["updateSyncFolder"] = "S", ["removeSyncFolder"] = "S", ["syncNow"] = "S",

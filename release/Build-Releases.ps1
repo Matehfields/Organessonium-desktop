@@ -731,7 +731,7 @@ foreach ($architecture in $architectures) {
     $msiPublishedExecutables[$architecture.Name] = $publishedExe
 }
 
-Write-Step 'Verificando e gerando o código-fonte público'
+Write-Step 'Gerando o ZIP interno para verificar a compilação do código-fonte'
 $trackedFiles = @(& git -C $repoRoot ls-files -- 'Organessonium/Organessonium.slnx' 'Organessonium/Organessonium/**' 'README.md' 'CHANGELOG.md' 'Version.props' 'Directory.Build.props' 'global.json' 'NuGet.config' 'git.md' 'AGENTS.md' 'CONTRIBUTING.md' 'SECURITY.md' 'docs/**')
 if ($LASTEXITCODE -ne 0 -or $trackedFiles.Count -eq 0) {
     throw 'Git não conseguiu enumerar os arquivos necessários do código-fonte.'
@@ -745,7 +745,7 @@ foreach ($mediaInput in $mediaInputs) {
     $trackedFiles += 'Organessonium/Organessonium/media/' + $mediaInput.Replace('\', '/')
 }
 $trackedFiles = @($trackedFiles | Sort-Object -Unique)
-$sourceZip = Join-Path $outputDirectory 'Organessonium-windows-source.zip'
+$sourceZip = Join-Path $workRoot 'Organessonium-windows-source.zip'
 New-PortableSourceZip -RelativePaths $trackedFiles -Root $repoRoot -Destination $sourceZip
 Test-SourceZip -Path $sourceZip
 $ffmpegSourceZip = New-FfmpegSourcePackage -Root $mediaRoot -Directory $outputDirectory
@@ -960,7 +960,7 @@ if ($RunWack) {
 }
 
 Write-Step 'Gerando hashes SHA-256'
-$releaseFiles = @($msiPaths.Values) + @($sourceZip, $ffmpegSourceZip, $buildInfoPath) + $portablePaths
+$releaseFiles = @($msiPaths.Values) + @($ffmpegSourceZip, $buildInfoPath) + $portablePaths
 if (-not $SkipStorePackages) {
     $releaseFiles += @($msixPaths.Values) + @($bundlePath)
 }

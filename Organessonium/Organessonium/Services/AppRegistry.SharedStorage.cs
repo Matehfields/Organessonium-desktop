@@ -7,7 +7,10 @@ public sealed partial class AppRegistry
     internal const string StorageJournalFolderId = "storage-v2";
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> StorageJournalGates = new(StringComparer.Ordinal);
 
-    internal async Task<FolderIndexMapping> GetStorageJournalIndexAsync(CancellationToken token)
+    internal Task<FolderIndexMapping> GetStorageJournalIndexAsync(CancellationToken token) =>
+        GetStorageJournalIndexAsync(token, uploadOnly: false);
+
+    private async Task<FolderIndexMapping> GetStorageJournalIndexAsync(CancellationToken token, bool uploadOnly)
     {
         var gate = StorageJournalGates.GetOrAdd(_settings.NamesChannelId + ":" + _settings.FoldersForumId,
             _ => new SemaphoreSlim(1, 1));
@@ -15,16 +18,21 @@ public sealed partial class AppRegistry
         try
         {
             // Establish root first, preserving the existing empty-account initialization contract.
-            await GetMappingAsync(RootFolderId, token);
+            if (uploadOnly) GetCachedUploadMapping(RootFolderId);
+            else await GetMappingAsync(RootFolderId, token);
             if (_mappings.TryGetValue(StorageJournalFolderId, out var cached))
             {
-                await VerifyFolderDestinationAsync(cached, StorageJournalFolderId, token);
+                await VerifyFolderDestinationAsync(cached, StorageJournalFolderId, token, uploadOnly);
                 return cached;
             }
-            await RefreshMappingsAsync(token);
+            if (uploadOnly)
+            {
+                if (!_mappingsRefreshed) return GetCachedUploadMapping(StorageJournalFolderId);
+            }
+            else await RefreshMappingsAsync(token);
             if (_mappings.TryGetValue(StorageJournalFolderId, out var existing))
             {
-                await VerifyFolderDestinationAsync(existing, StorageJournalFolderId, token);
+                await VerifyFolderDestinationAsync(existing, StorageJournalFolderId, token, uploadOnly);
                 return existing;
             }
             // No folder entry is published in root: this is an internal index, not a library card.

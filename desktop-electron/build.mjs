@@ -49,7 +49,10 @@ const config = {
     { from: 'icon.png', to: 'icon.png' }
   ],
   win: { icon: 'icon.png' },
-  nsis: { shortcutName: 'Organessônium', artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}-setup.\${ext}` },
+  nsis: { oneClick: false, allowToChangeInstallationDirectory: true, runAfterFinish: true,
+    createDesktopShortcut: false, createStartMenuShortcut: false,
+    include: path.join(project, 'installer.nsh'), shortcutName: 'Organessônium',
+    artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}-setup.\${ext}` },
   linux: { icon: 'icon.png', syncDesktopName: true, category: 'Utility', synopsis: 'Biblioteca de arquivos do Organessônium',
     maintainer: 'Organessônium Desktop <noreply@github.com>' },
   deb: { fpm: ['--conflicts', 'organessonium-electron', '--replaces', 'organessonium-electron'],

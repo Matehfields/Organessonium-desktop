@@ -129,22 +129,12 @@ public static class ThumbnailCache
         }
     }
 
-    public static byte[] CreateSquareJpeg(byte[] bytes)
+    internal static byte[] CreateThumbnailJpeg(byte[] bytes)
     {
         using var input = new MemoryStream(bytes);
         var decoder = BitmapDecoder.Create(input, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var frame = decoder.Frames[0];
-        var side = Math.Max(1, Math.Min(frame.PixelWidth, frame.PixelHeight));
-        var crop = new CroppedBitmap(
-            frame,
-            new System.Windows.Int32Rect(
-                Math.Max(0, (frame.PixelWidth - side) / 2),
-                Math.Max(0, (frame.PixelHeight - side) / 2),
-                side,
-                side));
-        crop.Freeze();
-
-        return Encode(crop, 200.0 / side, new JpegBitmapEncoder { QualityLevel = 88 });
+        return Encode(frame, ImageScale(frame.PixelWidth, frame.PixelHeight), new JpegBitmapEncoder { QualityLevel = 88 });
     }
 
     internal static byte[] CreateImagePng(BitmapSource frame) =>

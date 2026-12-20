@@ -25,7 +25,6 @@ $expected = @(
     'Organessonium-x86.exe',
     'Organessonium-x64.exe',
     'Organessonium-arm64.exe',
-    'Organessonium-windows-source.zip',
     'ffmpeg-corresponding-source.zip',
     'build-info.json',
     'SHA256SUMS.txt'

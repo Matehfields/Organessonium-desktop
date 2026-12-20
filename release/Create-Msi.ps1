@@ -202,7 +202,6 @@ $componentRows = [System.Collections.Generic.List[object[]]]::new()
 $fileRows = [System.Collections.Generic.List[object[]]]::new()
 $featureComponentRows = [System.Collections.Generic.List[object[]]]::new()
 $cabinetRows = [System.Collections.Generic.List[string]]::new()
-$mainComponentId = $null
 $mainFileId = $null
 $sequence = 0
 foreach ($file in $files) {
@@ -227,25 +226,38 @@ foreach ($file in $files) {
     $shortBaseName = if ($isMainExe) { 'ORGNSNM' } else { 'F{0:D7}' -f $sequence }
     $shortName = if ([string]::IsNullOrEmpty($shortExtension)) { $shortBaseName } else { $shortBaseName + '.' + $shortExtension }
     $msiFileName = if ($shortName -eq $file.Name) { $shortName } else { $shortName + '|' + $file.Name }
-    $fileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName).FileVersion
-    if ($isMainExe -and [string]::IsNullOrWhiteSpace($fileVersion)) {
-        $fileVersion = $Version
-    }
-    if ([string]::IsNullOrWhiteSpace($fileVersion)) {
-        $fileVersion = ''
-    }
+    $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName)
+    $fileVersion = if (-not [string]::IsNullOrWhiteSpace($versionInfo.FileVersion)) {
+        '{0}.{1}.{2}.{3}' -f $versionInfo.FileMajorPart, $versionInfo.FileMinorPart, $versionInfo.FileBuildPart, $versionInfo.FilePrivatePart
+    } elseif ($isMainExe) { $Version } else { '' }
 
     $componentRows.Add(@($componentId, $componentCode, $directoryIds[$relativeDirectory], $architectureSettings.ComponentAttributes, '', $fileId))
     $fileRows.Add(@($fileId, $componentId, $msiFileName, $file.Length, $fileVersion, '', '512', $sequence))
     $featureComponentRows.Add(@('Complete', $componentId))
     $cabinetRows.Add(('"{0}" "{1}"' -f $file.FullName, $fileId))
     if ($isMainExe) {
-        $mainComponentId = $componentId
         $mainFileId = $fileId
     }
 }
 if ($null -eq $mainFileId) {
     throw 'Organessonium.exe não foi encontrado entre os arquivos publicados.'
+}
+
+$registryKey = 'Software\Organessonium\WebView2\' + $Architecture
+$shortcutOptions = @(
+    @{ Id = 'StartMenuShortcut'; Directory = 'ProgramMenuFolder'; Property = 'STARTMENUSHORTCUT' },
+    @{ Id = 'DesktopShortcut'; Directory = 'DesktopFolder'; Property = 'DESKTOPSHORTCUT' }
+)
+$registryRows = [System.Collections.Generic.List[object[]]]::new()
+$registryRows.Add(@('InstallPath', '1', $registryKey, 'InstallLocation', '[INSTALLFOLDER]', 'ApplicationFiles'))
+$shortcutRows = foreach ($shortcut in $shortcutOptions) {
+    $id = $shortcut.Id
+    $guid = New-DeterministicGuid -Value ('Organessonium.Shortcut.' + $Architecture + '.' + $id)
+    $componentRows.Add(@($id, $guid, $shortcut.Directory, '4', ($shortcut.Property + ' = "1"'), $id))
+    $featureComponentRows.Add(@('Complete', $id))
+    $registryRows.Add(@($id, '1', $registryKey, $id, '#1', $id))
+    ,@($id, $shortcut.Directory, ('ORGNSNM|' + $productDisplayName), $id, ('[#' + $mainFileId + ']'), '',
+        ('Abrir ' + $productDisplayName), '', 'OrganessoniumIcon', '0', '1', 'INSTALLFOLDER', '', '', '', '')
 }
 
 Write-Idt -Name 'Property' -Columns @('Property', 'Value') -Types @('s72', 'l0') -PrimaryKeys @('Property') -Directory $idtDirectory -Rows @(
@@ -257,7 +269,11 @@ Write-Idt -Name 'Property' -Columns @('Property', 'Value') -Types @('s72', 'l0')
     @('UpgradeCode', $upgradeCode),
     @('ARPNOMODIFY', '1'),
     @('ARPNOREPAIR', '1'),
-    @('ARPPRODUCTICON', 'OrganessoniumIcon')
+    @('ARPPRODUCTICON', 'OrganessoniumIcon'),
+    @('DESKTOPSHORTCUT', '1'),
+    @('STARTMENUSHORTCUT', '1'),
+    @('DefaultUIFont', 'InstallerFont'),
+    @('SecureCustomProperties', 'INSTALLFOLDER;DESKTOPSHORTCUT;STARTMENUSHORTCUT;OLDPRODUCTS;NEWERPRODUCTFOUND')
 )
 
 Write-Idt -Name 'Directory' -Columns @('Directory', 'Directory_Parent', 'DefaultDir') -Types @('s72', 'S72', 'l255') -PrimaryKeys @('Directory') -Directory $idtDirectory -Rows $directoryRows.ToArray()
@@ -276,9 +292,19 @@ Write-Idt -Name 'Media' -Columns @('DiskId', 'LastSequence', 'DiskPrompt', 'Cabi
     @('1', $sequence, '', '#app.cab', '', '')
 )
 
-Write-Idt -Name 'Shortcut' -Columns @('Shortcut', 'Directory_', 'Name', 'Component_', 'Target', 'Arguments', 'Description', 'Hotkey', 'Icon_', 'IconIndex', 'ShowCmd', 'WkDir', 'DisplayResourceDLL', 'DisplayResourceId', 'DescriptionResourceDLL', 'DescriptionResourceId') -Types @('s72', 's72', 'l128', 's72', 's72', 'S255', 'L255', 'I2', 'S72', 'I2', 'I2', 'S72', 'S255', 'I2', 'S255', 'I2') -PrimaryKeys @('Shortcut') -Directory $idtDirectory -Rows @(
-    @('StartMenuShortcut', 'ProgramMenuFolder', ('ORGNSNM|' + $productDisplayName), $mainComponentId, ('[#' + $mainFileId + ']'), '', ('Abrir ' + $productDisplayName), '', 'OrganessoniumIcon', '0', '1', 'INSTALLFOLDER', '', '', '', ''),
-    @('DesktopShortcut', 'DesktopFolder', ('ORGNSNM|' + $productDisplayName), $mainComponentId, ('[#' + $mainFileId + ']'), '', ('Abrir ' + $productDisplayName), '', 'OrganessoniumIcon', '0', '1', 'INSTALLFOLDER', '', '', '', '')
+Write-Idt -Name 'Shortcut' -Columns @('Shortcut', 'Directory_', 'Name', 'Component_', 'Target', 'Arguments', 'Description', 'Hotkey', 'Icon_', 'IconIndex', 'ShowCmd', 'WkDir', 'DisplayResourceDLL', 'DisplayResourceId', 'DescriptionResourceDLL', 'DescriptionResourceId') -Types @('s72', 's72', 'l128', 's72', 's72', 'S255', 'L255', 'I2', 'S72', 'I2', 'I2', 'S72', 'S255', 'I2', 'S255', 'I2') -PrimaryKeys @('Shortcut') -Directory $idtDirectory -Rows $shortcutRows
+
+Write-Idt -Name 'Registry' -Columns @('Registry', 'Root', 'Key', 'Name', 'Value', 'Component_') -Types @('s72', 'i2', 'l255', 'L255', 'L0', 's72') -PrimaryKeys @('Registry') -Directory $idtDirectory -Rows $registryRows.ToArray()
+$registrySearchType = if ($Architecture -eq 'x86') { '2' } else { '18' }
+Write-Idt -Name 'RegLocator' -Columns @('Signature_', 'Root', 'Key', 'Name', 'Type') -Types @('s72', 'i2', 's255', 'S255', 'I2') -PrimaryKeys @('Signature_') -Directory $idtDirectory -Rows @(
+    @('PreviousInstallPath', '1', $registryKey, 'InstallLocation', $registrySearchType)
+)
+Write-Idt -Name 'AppSearch' -Columns @('Property', 'Signature_') -Types @('s72', 's72') -PrimaryKeys @('Property', 'Signature_') -Directory $idtDirectory -Rows @(
+    @('PREVIOUSINSTALLPATH', 'PreviousInstallPath')
+)
+Write-Idt -Name 'Signature' -Columns @('Signature', 'FileName', 'MinVersion', 'MaxVersion', 'MinSize', 'MaxSize', 'MinDate', 'MaxDate', 'Languages') -Types @('s72', 's255', 'S20', 'S20', 'I4', 'I4', 'I4', 'I4', 'S255') -PrimaryKeys @('Signature') -Directory $idtDirectory -Rows @()
+Write-Idt -Name 'CustomAction' -Columns @('Action', 'Type', 'Source', 'Target', 'ExtendedType') -Types @('s72', 'i2', 'S72', 'S255', 'I4') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
+    @('UsePreviousInstallPath', '51', 'INSTALLFOLDER', '[PREVIOUSINSTALLPATH]', '')
 )
 
 Write-Idt -Name 'Icon' -Columns @('Name', 'Data') -Types @('s72', 'v0') -PrimaryKeys @('Name') -Directory $idtDirectory -Rows @()
@@ -296,25 +322,31 @@ Write-Idt -Name 'LaunchCondition' -Columns @('Condition', 'Description') -Types 
 Write-Idt -Name 'InstallExecuteSequence' -Columns @('Action', 'Condition', 'Sequence') -Types @('s72', 'S255', 'I2') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
     @('FindRelatedProducts', '', '25'),
     @('LaunchConditions', '', '100'),
+    @('AppSearch', '', '400'),
+    @('UsePreviousInstallPath', 'PREVIOUSINSTALLPATH AND NOT INSTALLFOLDER', '410'),
     @('ValidateProductID', '', '700'),
     @('CostInitialize', '', '800'),
     @('FileCost', '', '900'),
     @('CostFinalize', '', '1000'),
     @('InstallValidate', '', '1400'),
     @('InstallInitialize', '', '1500'),
+    @('RemoveExistingProducts', 'OLDPRODUCTS', '1510'),
     @('ProcessComponents', '', '1600'),
     @('UnpublishFeatures', '', '1800'),
+    @('RemoveRegistryValues', '', '2600'),
     @('RemoveShortcuts', '', '3200'),
     @('RemoveFiles', '', '3500'),
     @('InstallFiles', '', '4000'),
+    @('WriteRegistryValues', '', '5000'),
     @('RegisterUser', '', '6000'),
     @('RegisterProduct', '', '6100'),
     @('PublishFeatures', '', '6300'),
     @('PublishProduct', '', '6400'),
     @('CreateShortcuts', '', '6500'),
-    @('InstallFinalize', '', '6600'),
-    @('RemoveExistingProducts', 'OLDPRODUCTS', '6700')
+    @('InstallFinalize', '', '6600')
 )
+
+. (Join-Path $PSScriptRoot 'Msi-Dialogs.ps1')
 
 Write-Idt -Name 'AdminExecuteSequence' -Columns @('Action', 'Condition', 'Sequence') -Types @('s72', 'S255', 'I2') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
     @('CostInitialize', '', '800'),
@@ -370,7 +402,9 @@ $record = $null
 try {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($outputPath, 3)
-    foreach ($table in @('Property', 'Directory', 'Feature', 'Component', 'File', 'FeatureComponents', 'Media', 'Shortcut', 'Icon', 'Upgrade', 'LaunchCondition', 'InstallExecuteSequence', 'AdminExecuteSequence')) {
+    $tables = @('Property', 'Directory', 'Feature', 'Component', 'File', 'FeatureComponents', 'Media', 'Shortcut', 'Registry',
+        'RegLocator', 'AppSearch', 'Signature', 'CustomAction', 'Icon', 'Upgrade', 'LaunchCondition', 'InstallExecuteSequence', 'AdminExecuteSequence')
+    foreach ($table in $tables + $dialogTables) {
         try {
             $database.Import($idtDirectory, $table + '.idt')
         }

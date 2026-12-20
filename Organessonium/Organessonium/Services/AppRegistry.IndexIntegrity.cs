@@ -89,7 +89,8 @@ public sealed partial class AppRegistry
         return true;
     }
 
-    private async Task VerifyFolderDestinationAsync(FolderIndexMapping mapping, string? expectedFolderId, CancellationToken token)
+    private async Task VerifyFolderDestinationAsync(FolderIndexMapping mapping, string? expectedFolderId, CancellationToken token,
+        bool uploadOnly = false)
     {
         var expected = NormalizeFolderId(expectedFolderId);
         if (string.IsNullOrWhiteSpace(mapping.ThreadId) ||
@@ -101,6 +102,11 @@ public sealed partial class AppRegistry
 
         if (!_verifiedIndexFolders.TryGetValue(mapping.ThreadId, out var actual))
         {
+            if (uploadOnly)
+            {
+                if (string.IsNullOrEmpty(mapping.NamesMessageId)) throw IndexDestinationMismatch();
+                return;
+            }
             actual = (await ReadFolderIndexHeaderAsync(mapping.ThreadId, token))?.FolderId ?? "";
             if (actual.Length > 0) _verifiedIndexFolders.TryAdd(mapping.ThreadId, actual);
         }
@@ -136,16 +142,16 @@ public sealed partial class AppRegistry
 
     private async Task<string> SendFolderEntryAsync(FolderIndexMapping mapping, AppEntry entry,
         CancellationToken token, Func<TimeSpan, Task>? onRateLimitWait = null, bool replayUnknownResult = true,
-        string? nonce = null)
+        string? nonce = null, bool uploadOnly = false)
     {
-        await VerifyFolderDestinationAsync(mapping, entry.ParentFolderId, token);
+        await VerifyFolderDestinationAsync(mapping, entry.ParentFolderId, token, uploadOnly);
         return await _metadata.SendEntryAsync(_discord, mapping.ThreadId, entry, token, onRateLimitWait, replayUnknownResult, nonce);
     }
 
     private async Task<string> UpsertFolderEntryAsync(FolderIndexMapping mapping, AppEntry entry,
-        CancellationToken token, Func<TimeSpan, Task>? onRateLimitWait = null)
+        CancellationToken token, Func<TimeSpan, Task>? onRateLimitWait = null, bool uploadOnly = false)
     {
-        await VerifyFolderDestinationAsync(mapping, entry.ParentFolderId, token);
+        await VerifyFolderDestinationAsync(mapping, entry.ParentFolderId, token, uploadOnly);
         return await _metadata.UpsertEntryAsync(_discord, mapping.ThreadId, entry, token, onRateLimitWait);
     }
 }

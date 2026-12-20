@@ -39,6 +39,8 @@ internal sealed partial class SharedStorageManager
             foreach (var row in snapshot.CatalogLocators)
                 if (_catalog.TryGetValue(row.Key, out var catalog))
                 { catalog.CatalogChannelId = row.Value.Channel; catalog.CatalogMessageId = row.Value.Message; }
+            foreach (var row in _confirmedUploadPools)
+                _catalog[row.Key] = row.Value;
             _frontier = snapshot.Frontier; _initialized = true;
         }
         catch (OperationCanceledException) { _snapshotAttempted = false; throw; }

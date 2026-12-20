@@ -159,6 +159,9 @@ internal static partial class Program
                     return pause.width===pause.height&&pause.width===cancel.width;
                 })()
                 """, "o botão de pausa não é circular como o de cancelar");
+            await view.ExecuteScriptAsync("window._opsUploadFileProgress('pause-ui',0,'finalizing',99,'Verificando a versão no servidor...');");
+            await Check("document.querySelector('#op-file-pause-ui-0').dataset.fileStatus==='finalizing'&&$('op-file-detail-pause-ui-0').textContent==='Verificando a versão no servidor...'",
+                "o painel deve mostrar a conferência da versão depois do envio");
             await view.ExecuteScriptAsync("$('btn-sidebar-new').click()");
             await Check("['sidebar-new-text','sidebar-new-folder-text','sidebar-new-markdown-text','sidebar-upload-files-text','sidebar-upload-folder-text'].map(id=>$(id).textContent).join('|')==='Novo|Pasta|Arquivo de texto (.md)|Upload de arquivos|Upload de pastas'", "o menu Novo não exibiu os nomes solicitados");
             await view.ExecuteScriptAsync("closeSidebarNewMenu();$('preview-overlay').classList.remove('hidden')");

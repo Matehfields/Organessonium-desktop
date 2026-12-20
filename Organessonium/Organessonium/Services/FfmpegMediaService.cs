@@ -138,9 +138,9 @@ internal static class FfmpegMediaService
         if (thumbnail)
         {
             var image = ThumbnailCache.IsImage(source.Name);
-            var scale = FormattableString.Invariant($"min(1,min({ThumbnailCache.ImageShortEdge}/min(iw,ih),{ThumbnailCache.ImageMaxEdge}/max(iw,ih)))");
-            var filter = image ? $"scale=w='max(1,round(iw*{scale}))':h='max(1,round(ih*{scale}))',setsar=1"
-                : "scale=200:200:force_original_aspect_ratio=increase,crop=200:200,setsar=1";
+            var width = image ? "iw" : "(iw*if(gt(sar,0),sar,1))";
+            var scale = FormattableString.Invariant($"min(1,min({ThumbnailCache.ImageShortEdge}/min({width},ih),{ThumbnailCache.ImageMaxEdge}/max({width},ih)))");
+            var filter = $"scale=w='max(1,round({width}*{scale}))':h='max(1,round(ih*{scale}))',setsar=1";
             args.AddRange(["-vf", filter, "-frames:v", "1", "-threads", "1", "-c:v", image ? "png" : "mjpeg",
                 "-f", "image2pipe", "pipe:1"]);
         }

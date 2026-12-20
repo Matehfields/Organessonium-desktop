@@ -8,11 +8,11 @@ internal sealed partial class SharedStorageManager
     private readonly ConcurrentDictionary<string, ulong> _journalOrigins = new(StringComparer.Ordinal);
     private ulong JournalOrder(DiscordMessageDto message) => _journalOrigins.GetValueOrDefault(message.Id, Snowflake(message.Id));
 
-    private async Task<string> GetJournalThreadAsync(CancellationToken token)
+    private async Task<string> GetJournalThreadAsync(CancellationToken token, bool uploadOnly = false)
     {
         if (_journalThreadId != null) return _journalThreadId;
         await _journalIndexGate.WaitAsync(token);
-        try { return _journalThreadId ??= (await _journalIndex(token)).ThreadId; }
+        try { return _journalThreadId ??= (await (uploadOnly ? _uploadJournalIndex : _journalIndex)(token)).ThreadId; }
         finally { _journalIndexGate.Release(); }
     }
 

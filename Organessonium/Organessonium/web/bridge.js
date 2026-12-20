@@ -6,6 +6,80 @@
         else window.chrome?.webview?.postMessage(payload);
     };
 
+    let captionButtons;
+    let captionDragRegions = [];
+    function wireWindowsCaptionGestures() {
+        let origin;
+        const inCaption = event => {
+            if (captionButtons.hidden || !event.isTrusted ||
+                event.target.closest('button, input, select, textarea, a, [contenteditable]')) return false;
+            const { clientX: x, clientY: y } = event;
+            if (location.pathname === '/setup.html') {
+                const bounds = captionButtons.getBoundingClientRect();
+                return x >= 0 && x < bounds.left && y >= 0 && y < bounds.bottom;
+            }
+            return captionDragRegions.some(rect => x >= rect.x && y >= rect.y &&
+                x < rect.x + rect.width && y < rect.y + rect.height);
+        };
+        const start = event => {
+            origin = event.button === 0 && inCaption(event)
+                ? { x: event.clientX, y: event.clientY, pointer: event.pointerId } : undefined;
+        };
+        const clear = () => { origin = undefined; };
+        document.addEventListener('pointerdown', start);
+        document.addEventListener('pointerup', clear);
+        document.addEventListener('pointercancel', clear);
+        window.addEventListener('blur', clear);
+        document.addEventListener('pointermove', event => {
+            if (!origin || origin.pointer !== event.pointerId || !event.isTrusted) return;
+            if (!(event.buttons & 1)) { clear(); return; }
+            if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) < 4) return;
+            send('windowsCaptionCommand', ['drag', origin.x, origin.y]);
+            clear();
+        });
+        document.addEventListener('dblclick', event => {
+            if (event.button === 0 && inCaption(event))
+                send('windowsCaptionCommand', ['maximize', event.clientX, event.clientY]);
+        });
+        document.addEventListener('contextmenu', event => {
+            if (!inCaption(event)) return;
+            event.preventDefault();
+            send('windowsCaptionCommand', ['menu', event.clientX, event.clientY]);
+        });
+    }
+
+    window._onWindowsCaptionButtons = (visible, maximized) => {
+        if (visible && !captionButtons) {
+            captionButtons = document.createElement('div');
+            captionButtons.className = 'windows-caption-buttons';
+            captionButtons.setAttribute('role', 'group');
+            for (const command of ['minimize', 'maximize', 'close']) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.dataset.windowCommand = command;
+                button.addEventListener('click', event => {
+                    if (event.isTrusted) send('windowsCaptionCommand', [command]);
+                });
+                captionButtons.append(button);
+            }
+            document.body.append(captionButtons);
+            wireWindowsCaptionGestures();
+        }
+        if (!captionButtons) return;
+        captionButtons.hidden = !visible;
+        const english = document.documentElement.lang.toLowerCase().startsWith('en');
+        const labels = english
+            ? ['Minimize', maximized ? 'Restore' : 'Maximize', 'Close']
+            : ['Minimizar', maximized ? 'Restaurar' : 'Maximizar', 'Fechar'];
+        const icons = ['\uE921', maximized ? '\uE923' : '\uE922', '\uE8BB'];
+        captionButtons.setAttribute('aria-label', english ? 'Window controls' : 'Controles da janela');
+        for (const [index, button] of Array.from(captionButtons.children).entries()) {
+            button.textContent = icons[index];
+            button.title = labels[index];
+            button.setAttribute('aria-label', labels[index]);
+        }
+    };
+
     if (electron) {
         window.addEventListener('dragover', event => {
             if (!event.isTrusted || !event.dataTransfer?.types.includes('Files')) return;
@@ -60,7 +134,7 @@
             language: args[6],
             animationsEnabled: args[7],
             hardwareAcceleration: args[8],
-            videoPreviewQuality: args[9],
+            videoPreviewQuality: args[9] ?? current.videoPreviewQuality ?? 'original',
 dataPath: args[10],
             uploadThreads: args[11],
             maxParallelUploads: args[12],
@@ -69,7 +143,7 @@ dataPath: args[10],
             forceUploadParallelism: args[22] === true,
             accentColorMode: args[23] ?? current.accentColorMode,
             accentColor: args[24] ?? current.accentColor,
-            generateVideoPreviews: args[25] ?? current.generateVideoPreviews ?? true,
+            generateVideoPreviews: args[25] ?? current.generateVideoPreviews ?? false,
             proxy: {
                 proxyMode: args[13],
                 proxyHost: args[14],
@@ -168,7 +242,14 @@ dataPath: args[10],
         applyWindowTheme: function () { send('applyWindowTheme', arguments); },
         setHostFullscreen: function () { send('setHostFullscreen', arguments); },
         setPreviewVisible: function () { send('setPreviewVisible', arguments); },
-        setTitleBarDragRegion: function () { send('setTitleBarDragRegion', arguments); },
+        setTitleBarDragRegion: function (...values) {
+            captionDragRegions = [];
+            for (let i = 0; i + 3 < values.length; i += 4) {
+                const [x, y, width, height] = values.slice(i, i + 4);
+                captionDragRegions.push({ x, y, width, height });
+            }
+            send('setTitleBarDragRegion', values);
+        },
         testProxy: function () { send('testProxy', arguments); },
         saveSettings: function () {
             const args = Array.from(arguments);

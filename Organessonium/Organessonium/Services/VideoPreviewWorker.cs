@@ -141,7 +141,12 @@ public static class VideoPreviewWorker
                     var clip = await MediaClip.CreateFromFileAsync(source);
                     var composition = new MediaComposition();
                     composition.Clips.Add(clip);
-                    using var thumbnail = await composition.GetThumbnailAsync(TimeSpan.Zero, 512, 288, VideoFramePrecision.NearestFrame);
+                    var properties = clip.GetVideoEncodingProperties();
+                    var landscape = properties.Width >= properties.Height;
+                    // One target dimension lets MediaComposition preserve the aspect ratio.
+                    var edge = (int)Math.Clamp(Math.Max(properties.Width, properties.Height), 1u, 512u);
+                    using var thumbnail = await composition.GetThumbnailAsync(TimeSpan.Zero, landscape ? edge : 0,
+                        landscape ? 0 : edge, VideoFramePrecision.NearestFrame);
                     image = await ThumbnailBytesAsync(thumbnail);
                 }
                 catch (Exception) { } // The Shell fallback remains available for unsupported media.
@@ -152,10 +157,17 @@ public static class VideoPreviewWorker
                     image = await ThumbnailBytesAsync(thumbnail);
                 }
                 if (image == null) throw new IOException("Miniatura indisponível.");
-                var square = ThumbnailCache.CreateSquareJpeg(image);
-                await output.WriteAsync(square);
-                CryptographicOperations.ZeroMemory(image);
-                CryptographicOperations.ZeroMemory(square);
+                byte[]? jpeg = null;
+                try
+                {
+                    jpeg = ThumbnailCache.CreateThumbnailJpeg(image);
+                    await output.WriteAsync(jpeg);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(image);
+                    if (jpeg != null) CryptographicOperations.ZeroMemory(jpeg);
+                }
             }
             else if (arguments[1] == "480p")
             {

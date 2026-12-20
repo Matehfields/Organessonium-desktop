@@ -14,6 +14,42 @@ namespace Organessonium.NetworkTests;
 
 internal static partial class Program
 {
+    private static Task<TestOutcome> UploadSerialTotalsFromLocalBaseAsync()
+    {
+        var uploadedAt = "2026-01-01T12:00:00Z";
+        var old = AppEntry.File("original.bin", "220", uploadedAt, 300, "/");
+        old.FileId = Guid.NewGuid().ToString("N");
+        old.VersionId = Guid.NewGuid().ToString("N");
+        old.MetadataMessageId = "200";
+        old.ChunkMessageIds = ["220"];
+        old.Encryption = new EncryptionMetadata { Salt = "AAECAwQFBgcICQoLDA0ODw" };
+        var codec = new FolderSerialCodec();
+        var published = codec.DecodeFolder(codec.EncodeFolder(new FolderSerial
+        {
+            FolderId = "root",
+            FolderName = "root",
+            Aggregate = new FolderSerialAggregate { TotalItems = 1, FileCount = 1, TotalBytes = old.SizeBytes },
+            Children = [new FolderSerialEntry
+            {
+                Id = old.FileId, ThreadId = old.ThreadId, Name = old.Name, NamesMessageId = old.MetadataMessageId,
+                Encryption = old.Encryption, SizeBytes = old.SizeBytes, UploadedAt = DateTimeOffset.Parse(uploadedAt)
+            }]
+        }, FolderSerialCodec.PublishedVersion));
+        RequireSync(published.Children.Single().SizeBytes == 0, "o teste não exercitou o serial sem tamanhos individuais");
+        var extra = AppEntry.File("extra.bin", "222", uploadedAt, 40, "/");
+        extra.FileId = Guid.NewGuid().ToString("N");
+        extra.ChunkMessageIds = ["222"];
+        var replacement = AppEntry.File(old.Name, "221", uploadedAt, 50, "/");
+        replacement.FileId = old.FileId;
+        replacement.ChunkMessageIds = ["221"];
+        FileVersioning.PreservePrevious(old, replacement, uploadedAt);
+        RequireSync(AppRegistry.TotalAfterUploads(published, [replacement, extra]) == 390,
+            "o serial deve acrescentar os bytes novos e conservar o total da versão arquivada");
+        RequireSync(AppRegistry.TotalAfterUploads(published, [extra]) == null,
+            "uma lista local incompleta não deve substituir o serial existente");
+        return Task.FromResult(TestOutcome.Pass());
+    }
+
     private static async Task<TestOutcome> UploadChecksumOverlapsNetworkAndResumesAsync()
     {
         using var h = new SharedHarness();

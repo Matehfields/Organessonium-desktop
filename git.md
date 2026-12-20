@@ -297,9 +297,11 @@ Somente com autorização:
 ```
 
 O script valida fontes de mídia, gera publicações self-contained e framework-dependent,
-MSIs, ZIP de código-fonte, fontes FFmpeg, `build-info.json` e `SHA256SUMS.txt` em
+MSIs, fontes FFmpeg, `build-info.json` e `SHA256SUMS.txt` em
 `artifacts/releases/<versao>-build.<n>`. Sem `-SkipStorePackages`, também gera os três
 MSIX e o MSIXBundle. O WACK só se aplica quando o MSIXBundle é gerado.
+O ZIP de verificação do código e da mídia fica em `artifacts/release-work`.
+O código para distribuição fica disponível na tag da release.
 
 ### 6.5 Limpeza do workspace
 

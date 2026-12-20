@@ -62,6 +62,53 @@ public sealed partial class AppRegistry
         return total;
     }
 
+    private async Task<long?> ResolveUploadSerialStorageBytesAsync(FolderIndexMapping mapping,
+        IReadOnlyList<AppEntry> entries, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(mapping.SerialMessageId))
+            return _deferredFolderSerials.ContainsKey(mapping.FolderId) ||
+                _reconciledFolderMappings.TryGetValue(mapping.FolderId, out var reconciled) && reconciled == mapping
+                ? TotalAfterUploads(null, entries) : null;
+        if (string.IsNullOrEmpty(mapping.SerialSha256) || !await _serials.HasMatchingCacheAsync(mapping, token)) return null;
+        var previous = await _serials.LoadCachedFolderAsync(mapping.FolderId, token);
+        return previous == null ? null : TotalAfterUploads(previous, entries);
+    }
+
+    internal static long? TotalAfterUploads(FolderSerial? previous, IReadOnlyList<AppEntry> entries)
+    {
+        var current = entries.ToDictionary(EntryIdentity, StringComparer.OrdinalIgnoreCase);
+        var known = new Dictionary<string, FolderSerialEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var child in previous?.Children ?? [])
+        {
+            var identity = (child.IsFolder ? "folder:" : "file:") + child.Id;
+            if (!current.ContainsKey(identity) || !known.TryAdd(identity, child)) return null;
+        }
+
+        var total = previous?.Aggregate.TotalBytes ?? 0;
+        foreach (var entry in entries.Where(entry => entry.Type == "file"))
+        {
+            if (!known.TryGetValue(EntryIdentity(entry), out var child))
+            {
+                if (entry.LogicalChunkCount == 0) return null;
+                total = checked(total + FileVersioning.StorageBytes(entry));
+                continue;
+            }
+            if (entry.ThreadId == child.ThreadId && entry.Encryption?.Salt == child.Encryption?.Salt &&
+                entry.PreviewMessageId == child.PreviewMessageId) continue;
+
+            // Prior payloads are retained in the replacement metadata. Add only the bytes
+            // that came after the version already counted in the authenticated serial.
+            var baseline = entry.Versions.FindLastIndex(version => version.Payload.ThreadId == child.ThreadId &&
+                !string.IsNullOrEmpty(child.Encryption?.Salt) &&
+                version.Payload.Encryption?.Salt == child.Encryption.Salt);
+            if (baseline < 0) return null;
+            total = checked(total + FileVersioning.CurrentStorageBytes(entry));
+            foreach (var version in entry.Versions.Skip(baseline + 1))
+                total = checked(total + version.Payload.SizeBytes + (version.Payload.Preview?.Video480p?.SizeBytes ?? 0));
+        }
+        return total;
+    }
+
     internal IAsyncDisposable BeginSerialBatch()
     {
         lock (_serialBatchSync)
@@ -72,12 +119,12 @@ public sealed partial class AppRegistry
         }
     }
 
-    private bool DeferFolderSerial(string folderId)
+    private bool DeferFolderSerial(string folderId, bool uploadOnly)
     {
         lock (_serialBatchSync)
         {
             if (_serialBatch == null) return false;
-            _serialBatch.Folders[NormalizeFolderId(folderId)] = 0;
+            _serialBatch.Folders.AddOrUpdate(NormalizeFolderId(folderId), uploadOnly, (_, queued) => queued && uploadOnly);
             return true;
         }
     }
@@ -102,7 +149,8 @@ public sealed partial class AppRegistry
             if (--batch.Users > 0) return;
             _serialBatch = null;
         }
-        await SynchronizeFolderSerialsAsync(batch.Folders.Keys, CancellationToken.None);
+        foreach (var group in batch.Folders.GroupBy(folder => folder.Value))
+            await SynchronizeFolderSerialsAsync(group.Select(folder => folder.Key), CancellationToken.None, group.Key);
         if (batch.Favorites)
         {
             var current = batch.Folders.Keys.SelectMany(_store.LoadCachedEntriesForFolder)
@@ -116,7 +164,7 @@ public sealed partial class AppRegistry
     {
         internal int Users;
         internal bool Favorites;
-        internal readonly ConcurrentDictionary<string, byte> Folders = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly ConcurrentDictionary<string, bool> Folders = new(StringComparer.OrdinalIgnoreCase);
         internal readonly ConcurrentDictionary<string, AppEntry> Additional = new(StringComparer.OrdinalIgnoreCase);
     }
 

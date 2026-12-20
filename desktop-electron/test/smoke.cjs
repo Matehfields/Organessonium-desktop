@@ -86,6 +86,13 @@ async function smoke() {
     }
     console.log('MEMORIA_PSS_KIB', JSON.stringify(totals));
   }
+  if (process.platform !== 'linux') {
+    // The Linux smoke runner uses Xvfb without a window manager.
+    const maximized = once(browser, 'maximize');
+    app.emit('activate');
+    if (!browser.isMaximized()) await maximized;
+    assert.equal(browser.isVisible() && browser.isMaximized(), true);
+  }
   const childClosed = once(backend, 'close');
   browser.close();
   const [status] = await childClosed;

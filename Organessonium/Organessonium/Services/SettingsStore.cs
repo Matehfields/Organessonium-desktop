@@ -1656,7 +1656,7 @@ public sealed class SettingsStore : IEncryptionSecretStore
 
     private static string NormalizeVideoPreviewQuality(string value)
     {
-        return value.Equals("original", StringComparison.OrdinalIgnoreCase) ? "original" : "low";
+        return string.Equals(value, "low", StringComparison.OrdinalIgnoreCase) ? "low" : "original";
     }
 
     internal static string ProxyModeLabel(ProxyMode mode)

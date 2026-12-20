@@ -73,10 +73,10 @@ public sealed class AppSettings
     public bool PreviewEnabled { get; set; } = true;
 
     [JsonPropertyName("generateVideoPreviews")]
-    public bool GenerateVideoPreviews { get; set; } = true;
+    public bool GenerateVideoPreviews { get; set; }
 
     [JsonPropertyName("videoPreviewQuality")]
-    public string VideoPreviewQuality { get; set; } = "low";
+    public string VideoPreviewQuality { get; set; } = "original";
 
     [JsonPropertyName("animationsEnabled")]
     public bool AnimationsEnabled { get; set; } = true;

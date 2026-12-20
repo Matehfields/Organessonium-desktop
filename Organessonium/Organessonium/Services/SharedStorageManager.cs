@@ -22,12 +22,14 @@ internal sealed partial class SharedStorageManager
     private readonly SemaphoreSlim _gate;
     private readonly MaintenancePriority _maintenance;
     private readonly Dictionary<string, StorageThreadRecord> _catalog = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, StorageThreadRecord> _confirmedUploadPools = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StorageReferenceRecord> _references = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StorageCleanupRecord> _cleanups = new(StringComparer.Ordinal);
     private readonly HashSet<string> _appliedCleanups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StorageBatchPlan> _plans = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _legacyCatalogIds = new(StringComparer.Ordinal);
     private readonly Func<CancellationToken, Task<FolderIndexMapping>> _journalIndex;
+    private readonly Func<CancellationToken, Task<FolderIndexMapping>> _uploadJournalIndex;
     private readonly SemaphoreSlim _journalIndexGate = new(1, 1);
     private string? _journalThreadId;
     private ulong _frontier;
@@ -36,11 +38,13 @@ internal sealed partial class SharedStorageManager
     internal SharedPayloadBatcher Batcher { get; }
 
     internal SharedStorageManager(DiscordApiClient api, SettingsStore store, AppSettings settings, string? ownerId = null,
-        Func<CancellationToken, Task<FolderIndexMapping>>? journalIndex = null)
+        Func<CancellationToken, Task<FolderIndexMapping>>? journalIndex = null,
+        Func<CancellationToken, Task<FolderIndexMapping>>? uploadJournalIndex = null)
     {
         _api = api; _store = store; _settings = settings.Clone();
         _metadata = new MetadataService(MetadataCodec.ForStore(store), api.DownloadAttachmentBytesAsync);
         _journalIndex = journalIndex ?? (token => new AppRegistry(api, store, settings).GetStorageJournalIndexAsync(token));
+        _uploadJournalIndex = uploadJournalIndex ?? _journalIndex;
         OwnerId = ownerId ?? ResolveOwner(store);
         var ownerKey = OwnerId + ":" + settings.NamesChannelId + ":" + settings.AppsForumId;
         _gate = OwnerGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
@@ -73,26 +77,32 @@ internal sealed partial class SharedStorageManager
     }
 
     internal async Task<IReadOnlyDictionary<string, SharedStorageReservation>> ReserveManyAsync(
-        IReadOnlyList<(string FileId, string VersionId)> files, CancellationToken token, bool onePoolOnly = false)
+        IReadOnlyList<(string FileId, string VersionId)> files, CancellationToken token, bool onePoolOnly = false,
+        bool uploadOnly = false)
     {
         if (files.Count == 0) return new Dictionary<string, SharedStorageReservation>();
         await _gate.WaitAsync(token);
         try
         {
-            await LoadJournalSnapshotAsync(token);
-            if (!_initialized) UseReservationHints();
-            await RecoverCreationsAsync(token);
+            if (!uploadOnly)
+            {
+                await LoadJournalSnapshotAsync(token);
+                if (!_initialized) UseReservationHints();
+                await RecoverCreationsAsync(token);
+            }
             var result = new Dictionary<string, SharedStorageReservation>(StringComparer.Ordinal);
             var remaining = files.Distinct().ToList();
             while (remaining.Count > 0)
             {
                 var first = remaining[0];
-                var selected = _catalog.Values.FirstOrDefault(row => row.OwnerId == OwnerId && row.State == "open" && row.Members.Any(member => member.FileId == first.FileId))
-                    ?? _catalog.Values.FirstOrDefault(row => row.OwnerId == OwnerId && row.State == "open" && row.Members.Count < DiscordLimits.MaxFilesPerSharedThread);
+                var available = _catalog.Values.Where(row => row.OwnerId == OwnerId && row.State == "open" &&
+                    (!uploadOnly || ReferenceEquals(_confirmedUploadPools.GetValueOrDefault(row.StorageId), row)));
+                var selected = available.FirstOrDefault(row => row.Members.Any(member => member.FileId == first.FileId))
+                    ?? available.FirstOrDefault(row => row.Members.Count < DiscordLimits.MaxFilesPerSharedThread);
                 try
                 {
                     if (selected == null) selected = await CreateStorageAsync(token);
-                    else
+                    else if (!uploadOnly)
                     {
                         await _api.GetChannelAsync(selected.ThreadId, token);
                         selected = await ReloadCatalogAsync(selected, token);
@@ -122,6 +132,7 @@ internal sealed partial class SharedStorageManager
                         new StorageLayout { StorageId = selected.StorageId });
                 }
                 await SaveCatalogAsync(selected, token);
+                if (uploadOnly) _confirmedUploadPools[selected.StorageId] = selected;
                 foreach (var assignedFile in assigned) remaining.Remove(assignedFile);
                 if (onePoolOnly) break;
             }
@@ -130,8 +141,9 @@ internal sealed partial class SharedStorageManager
         finally { _gate.Release(); }
     }
 
-    internal async Task<SharedStorageReservation> ReserveAsync(string fileId, string versionId, CancellationToken token) =>
-        (await ReserveManyAsync([(fileId, versionId)], token))[versionId];
+    internal async Task<SharedStorageReservation> ReserveAsync(string fileId, string versionId, CancellationToken token,
+        bool uploadOnly = false) =>
+        (await ReserveManyAsync([(fileId, versionId)], token, uploadOnly: uploadOnly))[versionId];
 
     internal async Task<bool> ValidateUploadPoolAsync(IReadOnlyList<TransferState> transfers, CancellationToken token)
     {
@@ -142,17 +154,19 @@ internal sealed partial class SharedStorageManager
             await LoadJournalSnapshotAsync(token);
             if (!_catalog.ContainsKey(first.Storage!.StorageId!)) UseReservationHints();
             _catalog.TryGetValue(first.Storage.StorageId!, out var row);
-            var missingThread = false;
-            try { await _api.GetChannelAsync(first.ThreadId, token); }
-            catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound) { missingThread = true; }
             if (row != null && (row.ThreadId != first.ThreadId || row.OwnerId != OwnerId))
                 throw new IOException("A identidade do destino remoto mudou; o checkpoint foi preservado.");
+            if (row != null && ReferenceEquals(_confirmedUploadPools.GetValueOrDefault(row.StorageId), row) &&
+                transfers.All(state => row.Members.Any(member => member.FileId == state.FileId))) return true;
+            var missingThread = false;
+            try { await _api.UnarchiveThreadAsync(first.ThreadId, token); }
+            catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound) { missingThread = true; }
             if (!missingThread)
             {
-                row = row != null ? await ReloadCatalogAsync(row, token)
-                    : await FindRecentUploadCatalogAsync(first.Storage.StorageId!, first.ThreadId, token);
+                if (row != null) row = await ReloadCatalogAsync(row, token, allowHistoryLookup: false);
                 if (row == null || row.OwnerId != OwnerId || transfers.Any(state => !row.Members.Any(member => member.FileId == state.FileId)))
                     throw new IOException("A reserva remota mudou; nenhuma identidade foi substituída.");
+                _confirmedUploadPools[row.StorageId] = row;
                 return true;
             }
             if (transfers.Any(state => state.UploadedChunks.Count > 0 || state.ThumbnailRef != null || state.VideoPreview480pChunkRefs is { Count: > 0 }))
@@ -172,9 +186,9 @@ internal sealed partial class SharedStorageManager
     }
 
     internal async Task<IAsyncDisposable> HoldJournalWriteAsync(CancellationToken token) =>
-        await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token), token);
+        await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token, uploadOnly: true), token, withoutRead: true);
 
-    internal async Task VerifyReservationAsync(SharedStorageReservation reservation, CancellationToken token)
+    internal async Task VerifyReservationAsync(SharedStorageReservation reservation, CancellationToken token, bool uploadOnly = false)
     {
         await _gate.WaitAsync(token);
         try
@@ -182,8 +196,8 @@ internal sealed partial class SharedStorageManager
             await LoadJournalSnapshotAsync(token);
             if (!_catalog.ContainsKey(reservation.Layout.StorageId!)) UseReservationHints();
             var record = _catalog.TryGetValue(reservation.Layout.StorageId!, out var stored)
-                ? await ReloadCatalogAsync(stored, token)
-                : await FindRecentUploadCatalogAsync(reservation.Layout.StorageId!, reservation.ThreadId, token);
+                ? await ReloadCatalogAsync(stored, token, allowHistoryLookup: !uploadOnly)
+                : uploadOnly ? null : await FindRecentUploadCatalogAsync(reservation.Layout.StorageId!, reservation.ThreadId, token);
             if (record == null || record.OwnerId != OwnerId || !record.Members.Any(member => member.FileId == reservation.FileId))
                 throw new IOException("Essa transferência deve ser retomada pela instalação que reservou o armazenamento.");
         }
@@ -207,12 +221,12 @@ internal sealed partial class SharedStorageManager
         return row;
     }
 
-    private async Task<StorageThreadRecord> ReloadCatalogAsync(StorageThreadRecord row, CancellationToken token)
+    private async Task<StorageThreadRecord> ReloadCatalogAsync(StorageThreadRecord row, CancellationToken token, bool allowHistoryLookup = true)
     {
         var channel = string.IsNullOrEmpty(row.CatalogChannelId) ? await GetJournalThreadAsync(token) : row.CatalogChannelId;
         DiscordMessageDto message;
         try { message = await _api.GetMessageAsync(channel, row.CatalogMessageId, token); }
-        catch (DiscordApiException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        catch (DiscordApiException error) when (allowHistoryLookup && error.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             return await FindRecentUploadCatalogAsync(row.StorageId, row.ThreadId, token)
                 ?? throw new IOException("O localizador do pool não está mais disponível. Os checkpoints foram preservados.", error);
@@ -259,6 +273,7 @@ internal sealed partial class SharedStorageManager
 
     private async Task SaveCatalogAsync(StorageThreadRecord row, CancellationToken token)
     {
+        _confirmedUploadPools.Remove(row.StorageId);
         ValidateCatalog(row);
         row.Revision++;
         var updated = await WriteRecordAsync(row,
@@ -429,13 +444,17 @@ internal sealed partial class SharedStorageManager
         {
             foreach (var pool in pools)
             {
-                if (!_catalog.TryGetValue(pool.Key, out var known) || known.OwnerId != OwnerId) continue;
-                var row = await ReloadCatalogAsync(known, token);
+                if (!_catalog.TryGetValue(pool.Key, out var row) ||
+                    !ReferenceEquals(_confirmedUploadPools.GetValueOrDefault(pool.Key), row)) continue;
                 var published = pool.Select(entry => (entry.FileId, entry.VersionId)).ToHashSet();
                 var changed = false;
                 foreach (var member in row.Members)
                     changed |= member.PendingVersions.RemoveAll(version => published.Contains((member.FileId, version))) > 0;
-                if (changed) await SaveCatalogAsync(row, token);
+                if (changed)
+                {
+                    await SaveCatalogAsync(row, token);
+                    _confirmedUploadPools[row.StorageId] = row;
+                }
             }
         }
         finally { _gate.Release(); }

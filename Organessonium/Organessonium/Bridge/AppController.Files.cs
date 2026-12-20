@@ -41,17 +41,10 @@ public sealed partial class AppController
         AppEntry next, CancellationToken token = default, Func<TimeSpan, Task>? onWait = null)
     {
         var previous = FileVersioning.ReadBase(replacement, new MetadataService());
-        var authoritative = await registry.LoadFileDetailsAsync(previous, token, forceRefresh: true);
-        // An acknowledged metadata update may have been followed by a failed serial/checkpoint write.
-        // Retrying that transfer must not archive the same payload a second time.
-        if (authoritative.VersionId == next.VersionId) return authoritative;
-        if (authoritative.VersionId != previous.VersionId || authoritative.BatchId != previous.BatchId ||
-            authoritative.LogicalChunkCount != previous.LogicalChunkCount)
-            throw new IOException("O arquivo recebeu outra versão durante o envio. As versões existentes foram preservadas.");
-        FileVersioning.PreservePrevious(authoritative, next, next.VersionUploadedAt);
-        await registry.UpdateEntryAsync(next, token, onWait, MetadataService.CreateFileMetadata(authoritative));
+        FileVersioning.PreservePrevious(previous, next, next.VersionUploadedAt);
+        await registry.UpdateEntryAsync(next, token, onWait, replacement.Metadata, uploadPublication: true);
         ClosePreview(next.RequestId);
-        ThumbnailCache.Remove(authoritative.ThumbnailCacheKey);
+        ThumbnailCache.Remove(previous.ThumbnailCacheKey);
         _store.RemoveFilePreviewCache(next.RequestId);
         await _bridge.CallAsync("_onFileVersionPublished", next.RequestId);
         return next;

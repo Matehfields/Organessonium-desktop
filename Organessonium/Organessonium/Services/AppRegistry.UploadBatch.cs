@@ -12,7 +12,7 @@ public sealed partial class AppRegistry
     {
         entry.Normalize();
         entry.ParentFolderId = NormalizeFolderId(entry.ParentFolderId);
-        var parent = await GetMappingAsync(entry.ParentFolderId, token);
+        var parent = initialUpload ? GetCachedUploadMapping(entry.ParentFolderId) : await GetMappingAsync(entry.ParentFolderId, token);
         await _entryMutationGate.WaitAsync(token);
         try
         {
@@ -28,7 +28,8 @@ public sealed partial class AppRegistry
             await OpenEntryIndexAsync(parent.ThreadId, false, token, onRateLimitWait);
             // Preserve the publication/cache ordering used by folder reconciliation.
             // The journal's independent confirmations do not need this index gate.
-            await SendFolderEntryAsync(parent, entry, token, onRateLimitWait, nonce: initialUpload ? entry.VersionId[..24] : null);
+            await SendFolderEntryAsync(parent, entry, token, onRateLimitWait, nonce: initialUpload ? entry.VersionId[..24] : null,
+                uploadOnly: initialUpload);
             _store.CacheUploadedEntry(entry);
         }
         finally { _entryMutationGate.Release(); }
@@ -42,7 +43,7 @@ public sealed partial class AppRegistry
     private async Task<AppEntry?> FindPublishedUploadAsync(FolderIndexMapping parent, AppEntry entry,
         ulong? previousPayloadId, string? knownMetadataId, CancellationToken token)
     {
-        await VerifyFolderDestinationAsync(parent, entry.ParentFolderId, token);
+        await VerifyFolderDestinationAsync(parent, entry.ParentFolderId, token, uploadOnly: true);
         var cached = _store.LoadCachedFileByRequestId(entry.FileId);
         if (cached != null && NormalizeFolderId(cached.ParentFolderId) != parent.FolderId)
             throw new IOException("O arquivo deste upload já consta em outra pasta. A transferência foi preservada.");

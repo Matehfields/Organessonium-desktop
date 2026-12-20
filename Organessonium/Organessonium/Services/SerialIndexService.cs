@@ -48,6 +48,8 @@ public sealed class SerialIndexService
         return ReadCachedFolderAsync(folderId, cancellationToken, retainInMemory);
     }
 
+    internal string? KnownSerialMessageId(string folderId) => _verifiedRemoteSerialIds.GetValueOrDefault(folderId);
+
     public async Task<string?> CachedSerialSha256Async(string serialId, CancellationToken cancellationToken = default)
     {
         var file = CacheFile(serialId);
@@ -221,6 +223,7 @@ public sealed class SerialIndexService
 
                 await WriteCachedAsync(normalizedId, bytes, cancellationToken);
                 _loadedFolders[normalizedId] = serial;
+                _verifiedRemoteSerialIds[normalizedId] = message.Id;
                 return serial;
             }
             catch (OperationCanceledException)
@@ -305,6 +308,7 @@ public sealed class SerialIndexService
 
         if (bytes != null) await WriteCachedAsync(serial.FolderId, bytes, cancellationToken);
         _loadedFolders[serial.FolderId] = _codec.DecodeFolder(rawBytes);
+        _verifiedRemoteSerialIds[serial.FolderId] = preservedMessageId;
         if (!preserveRemoteSerials)
             foreach (var duplicate in existing.Where(message => message.Id != preservedMessageId))
                 await TryDeleteRemoteSerialAsync(duplicate.Id, preservedMessageId, cancellationToken);
@@ -365,10 +369,12 @@ public sealed class SerialIndexService
         FolderSerial serial,
         FolderIndexMapping mapping,
         CancellationToken cancellationToken = default,
-        bool preserveRemoteSerials = false)
+        bool preserveRemoteSerials = false,
+        bool uploadOnly = false)
     {
         var previous = await ReadCachedFolderAsync(serial.FolderId, cancellationToken);
-        var remoteMissing = await RequiresRemoteUploadAsync(mapping, cancellationToken);
+        var remoteMissing = uploadOnly ? string.IsNullOrEmpty(mapping.SerialMessageId)
+            : await RequiresRemoteUploadAsync(mapping, cancellationToken);
         var bytes = _codec.EncodeFolder(serial, FolderSerialCodec.PublishedVersion);
         var requiresRemoteUpload = remoteMissing ||
             previous == null ||
@@ -395,9 +401,20 @@ public sealed class SerialIndexService
         try
         {
             var envelope = SerialMessageEnvelope.EncodeNamed(serial.FolderId, serial.FolderName, hash);
-            var message = remoteMissing || preserveRemoteSerials
-                ? await _discord.SendFileMessageAsync(_settings.SerialChannelId, envelope, temporary, cancellationToken)
-                : await _discord.ReplaceFileMessageAsync(_settings.SerialChannelId, mapping.SerialMessageId, envelope, temporary, cancellationToken);
+            DiscordMessageDto message;
+            if (remoteMissing || preserveRemoteSerials)
+                message = await _discord.SendFileMessageAsync(_settings.SerialChannelId, envelope, temporary, cancellationToken);
+            else
+            {
+                try
+                {
+                    message = await _discord.ReplaceFileMessageAsync(_settings.SerialChannelId, mapping.SerialMessageId, envelope, temporary, cancellationToken);
+                }
+                catch (DiscordApiException error) when (uploadOnly && (int)error.StatusCode == 404)
+                {
+                    message = await _discord.SendFileMessageAsync(_settings.SerialChannelId, envelope, temporary, cancellationToken);
+                }
+            }
             _verifiedRemoteSerialIds[serial.FolderId] = message.Id;
             await WriteCachedAsync(serial.FolderId, bytes, cancellationToken);
             _loadedFolders[serial.FolderId] = serialForCache;

@@ -4,3 +4,14 @@
 
 :root{--app-font:'Segoe UI',Selawik,sans-serif;}
 .brand-symbol{display:inline-block;background:currentColor;mask:url('brand-symbol.png') center/contain no-repeat;}
+
+.windows-caption-buttons{position:fixed;top:0;right:0;z-index:3300;display:flex;
+    height:48px;color:var(--text-primary,var(--setup-text,#f2f2f2));}
+.windows-caption-buttons[hidden]{display:none;}
+body:has(#preview-overlay:not(.hidden)) .windows-caption-buttons{color:#f2f2f2;}
+.windows-caption-buttons>button{width:48px;height:100%;padding:0;border:0;border-radius:0;
+    background:transparent;color:inherit;font:10px "Segoe MDL2 Assets";cursor:default;}
+.windows-caption-buttons>button:hover{background:rgba(127,127,127,.15);}
+.windows-caption-buttons>button:active{background:rgba(127,127,127,.25);}
+.windows-caption-buttons>button[data-window-command="close"]:hover{background:#c42b1c;color:white;}
+.windows-caption-buttons>button:focus-visible{outline:1px solid currentColor;outline-offset:-3px;}

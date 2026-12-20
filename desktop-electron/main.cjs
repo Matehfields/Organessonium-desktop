@@ -116,10 +116,15 @@ async function start({ isolatedData, background = process.argv.includes('--backg
     });
   }
 
+  let firstShow = true;
   function show() {
     opening = true;
     if (!browser || browser.isDestroyed()) return;
     if (browser.isMinimized()) browser.restore();
+    if (firstShow) {
+      firstShow = false;
+      browser.maximize();
+    }
     browser.show();
     browser.focus();
     if (process.platform === 'darwin') app.dock?.show().catch(() => {});

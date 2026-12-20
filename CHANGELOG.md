@@ -8,6 +8,30 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+## [1.1.2] - 2026-12-19
+
+### Build 30
+
+- A edição WebView2 oculta o endereço que aparecia no rodapé ao passar o mouse sobre links.
+
+### Builds 26 a 29
+
+- Na primeira abertura sem o WebView2 Runtime, o app baixa o instalador Evergreen, verifica a assinatura da Microsoft e exibe o progresso da instalação. A configuração do token abre quando o runtime fica disponível.
+- A moldura WPF no Windows 10 integra os controles da janela ao tema do app, incluindo a configuração inicial.
+
+### Builds 24 e 25
+
+- Uploads da biblioteca dispensam a leitura do histórico do diário técnico. A conferência de duplicatas usa a base local e consulta o registro específico ao confirmar uma substituição ou retomada.
+- Os seriais de pastas somam os bytes confirmados à base local. Quando a base está incompleta, a atualização fica pendente no índice local.
+
+### Builds 22 e 23
+
+- Miniaturas de imagens e vídeos preservam o enquadramento inteiro e a proporção da fonte. Os cards continuam exibindo o centro.
+- Os instaladores MSI e Electron para Windows permitem escolher a pasta, os atalhos e a abertura ao concluir.
+- O Electron abre com a janela maximizada.
+- Novas configurações reproduzem vídeos na qualidade original e deixam desligada a geração de prévias 480p.
+- O ZIP Windows Source passa a ser usado apenas na verificação interna da build. As fontes correspondentes do FFmpeg continuam na distribuição.
+
 ## [1.1.1] - 2026-12-13
 
 ### Build 21

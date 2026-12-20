@@ -6,7 +6,7 @@ namespace Organessonium.Services;
 internal sealed partial class SharedStorageManager
 {
     private readonly Dictionary<string, (string FileId, string OwnerId, bool Pending, ulong ClaimId)> _mutations = new(StringComparer.Ordinal);
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ActiveMetadataMutations = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Library, string FileId, bool Upload)> ActiveMetadataMutations = new(StringComparer.Ordinal);
     private readonly HashSet<string> _deletionFences = new(StringComparer.Ordinal);
     private const string MutationConflictMessage = "Há uma reserva remota de edição para este registro no Discord. Isso não é um bloqueio de leitura do arquivo local. Use Manter ambos para enviar um item independente, ou finalize a edição pendente.";
     internal sealed class MetadataMutationConflictException() : IOException(MutationConflictMessage);
@@ -27,18 +27,41 @@ internal sealed partial class SharedStorageManager
     }
 
     internal async Task<MetadataMutationLease?> AcquireMetadataMutationAsync(AppEntry entry, CancellationToken token,
-        string? pendingOperation = null)
+        string? pendingOperation = null, bool uploadPublication = false)
     {
         if (entry.Type != "file" || !Payloads(MetadataService.CreateFileMetadata(entry)).Any(payload => payload.Storage?.Shared == true)) return null;
         var operation = pendingOperation ?? Guid.NewGuid().ToString("N");
-        var journalWrite = await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token), token);
+        var journalWrite = await _api.AcquireThreadWriteAsync(await GetJournalThreadAsync(token, uploadPublication), token,
+            withoutRead: uploadPublication);
+        var registered = false;
+        var announced = false;
         try
         {
-            ActiveMetadataMutations[operation] = 0;
-            if (pendingOperation == null) await WriteMutationAsync(operation, entry.FileId, true, token);
+            var library = _settings.NamesChannelId;
+            lock (ActiveMetadataMutations)
+            {
+                if (ActiveMetadataMutations.Values.Any(active => active.Library == library &&
+                        active.FileId == entry.FileId && (uploadPublication || active.Upload)) ||
+                    !ActiveMetadataMutations.TryAdd(operation, (library, entry.FileId, uploadPublication)))
+                    throw new MetadataMutationConflictException();
+                registered = true;
+            }
+            if (pendingOperation == null)
+            {
+                announced = true;
+                await WriteMutationAsync(operation, entry.FileId, true, token);
+            }
             await _gate.WaitAsync(token);
             try
             {
+                if (uploadPublication)
+                {
+                    // The publisher checks the selected duplicate before editing its message.
+                    if (_deletionFences.Contains(entry.FileId))
+                        throw new IOException("Há uma exclusão definitiva pendente para esse arquivo; seus dados foram preservados.");
+                    return new MetadataMutationLease(this, operation, entry.FileId, journalWrite, durable: false);
+                }
+
                 await RefreshJournalAsync(token);
                 await RecoverOwnedMutationsAsync(token, entry.FileId);
                 if (_deletionFences.Contains(entry.FileId))
@@ -62,8 +85,8 @@ internal sealed partial class SharedStorageManager
         {
             try
             {
-                if (pendingOperation == null) await CompleteMutationAsync(operation, entry.FileId);
-                else ActiveMetadataMutations.TryRemove(operation, out _);
+                if (announced) await CompleteMutationAsync(operation, entry.FileId);
+                else if (registered) ActiveMetadataMutations.TryRemove(operation, out _);
             }
             catch (Exception error) { AppLogger.Error("SharedStorage.ReleaseMutation", error); }
             finally { await journalWrite.DisposeAsync(); }

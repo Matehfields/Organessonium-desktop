@@ -79,6 +79,8 @@ internal static partial class Program
             }
 
             await Check("isSettingsOpen()&&$('settings-panel').closest('.app-workspace')&&!$('settings-overlay')&&$('sidebar-settings').getAttribute('aria-current')==='page'&&$('sidebar-files').offsetWidth>0&&document.querySelector('.topbar').offsetHeight>0&&$('main-area').classList.contains('hidden')", "Configurações não abriu dentro da navegação lateral");
+            await Check("!$('setting-generate-video-previews').checked&&document.querySelector('.video-quality-btn.active')?.dataset.videoQuality==='original'",
+                "as preferências iniciais devem abrir vídeos no original e deixar a geração 480p desligada");
             await Check("!$('settings-close')&&document.querySelectorAll('[data-settings-pane]:not(.hidden)').length===1&&$('settings-pane-appearance').offsetHeight>0", "o cabeçalho ainda tem a seta interna ou mistura categorias");
             await Capture("appearance-dark");
             await view.ExecuteScriptAsync("window.__settingsTransitions=[];$('settings-panel').addEventListener('animationstart',e=>{if(e.target.matches('[data-settings-pane]'))window.__settingsTransitions.push(e.target.id)});$('settings-tab-appearance').click();");

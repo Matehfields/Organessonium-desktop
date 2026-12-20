@@ -112,7 +112,7 @@ Depois de publicar a release de mídia:
 1. Abra **Actions → Full Build (manual) → Run workflow**.
 2. Selecione a branch `main`.
 3. Deixe `include_store_packages` desmarcado para compilar apenas os executáveis
-   portáteis, os MSIs, as fontes e os metadados.
+   portáteis, os MSIs, as fontes correspondentes do FFmpeg e os metadados.
 4. Execute e aguarde. O workflow baixa a mídia, compila, valida os artefatos e publica o
    artifact; os testes rápidos rodam depois do upload.
 5. Baixe o artifact `organessonium-<versão>-build.<n>` ao final. Se os testes falharem,

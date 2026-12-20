@@ -130,6 +130,7 @@ internal static partial class Program
         ("individualUploadCancellationAndVisibility", IndividualUploadCancellationAndVisibilityAsync),
         ("smallUploadBatchIndicesAndRefresh", SmallUploadBatchIndicesAndRefreshAsync),
         ("uploadCardsHiddenBrowser", UploadCardsHiddenBrowserAsync),
+        ("uploadSerialTotalsFromLocalBase", UploadSerialTotalsFromLocalBaseAsync),
         ("thumbnailWaitsForMemoryAndCancels", ThumbnailWaitsForMemoryAndCancelsAsync),
         ("generatedMediaHiddenBrowser", GeneratedMediaHiddenBrowserAsync),
         ("webViewVirtualVideoPlayback", WebViewVirtualVideoPlaybackAsync),

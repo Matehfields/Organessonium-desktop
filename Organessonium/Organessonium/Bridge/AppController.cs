@@ -2162,13 +2162,13 @@ public sealed partial class AppController : IAsyncDisposable
         }
         catch (OperationCanceledException) when (preparationId != null && preparationToken.IsCancellationRequested)
         {
-            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None, uploadOnly: true);
             await OpsUpdateAsync(preparationId, "cancelled", "Cancelado");
             return;
         }
         catch (Exception error) when (preparationId != null)
         {
-            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+            if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None, uploadOnly: true);
             await OpsUpdateAsync(preparationId, "error", error.Message);
             throw;
         }
@@ -2181,7 +2181,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             if (folderCount > 0)
             {
-                await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
+                await registry.SynchronizeFolderSerialsAsync(serialFolderIds, uploadOnly: true);
                 await serialBatch.DisposeAsync();
                 await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
                 await _bridge.CallAsync("_onStatus", "OK Pasta criada sem arquivos para enviar.", false);
@@ -2200,7 +2200,7 @@ public sealed partial class AppController : IAsyncDisposable
         var confirmed = new List<AppEntry>(all);
         foreach (var (path, id) in destinations)
         {
-            if (id != null) confirmed.AddRange(await registry.LoadCachedFolderAsync(id, path));
+            if (id != null) confirmed.AddRange(await registry.LoadCachedFolderAsync(id, path, checkingUploadDuplicates: true));
         }
         var journal = (await _transferManager.RecoverableAsync())
             .Where(state => state.TransferType == TransferTypes.Upload && state.SyncFolderId == null && !string.IsNullOrEmpty(state.SourcePath))
@@ -2221,7 +2221,7 @@ public sealed partial class AppController : IAsyncDisposable
 
         if (tasks.Count == 0)
         {
-            await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
+            await registry.SynchronizeFolderSerialsAsync(serialFolderIds, uploadOnly: true);
             await serialBatch.DisposeAsync();
             await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
             await _bridge.CallAsync("_onStatus", alreadyQueued > 0
@@ -2254,7 +2254,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             try
             {
-                if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+                if (!_closing) await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None, uploadOnly: true);
                 await serialBatch.DisposeAsync();
                 if (!_closing) await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
             }
@@ -2460,6 +2460,7 @@ public sealed partial class AppController : IAsyncDisposable
         using var smallOriginals = new SemaphoreSlim(DiscordLimits.MaxActiveSharedOriginalFiles, DiscordLimits.MaxActiveSharedOriginalFiles);
         using var pendingFiles = new SemaphoreSlim(DiscordLimits.MaxPendingUploadFiles, DiscordLimits.MaxPendingUploadFiles);
         await using var journalWrite = tasks.Any(task => task.PreparedTransfer is { SharedAllocationPending: true } or { Storage.Shared: true })
+            || tasks.Any(task => task.Replacement != null || task.PreparedTransfer?.Replacement != null)
             ? await registry.SharedStorage.HoldJournalWriteAsync(cancellationToken) : null;
         var uploadWorkers = settings.EffectiveUploadThreads;
         var partsPerFile = UploadConcurrencyPlanner.PartsPerFile(uploadWorkers, fileParallelism, settings.ForceUploadParallelism);
@@ -2564,7 +2565,6 @@ public sealed partial class AppController : IAsyncDisposable
                             Interlocked.Read(ref transmittedBytes));
                     },
                     transferActivity: transferActivity,
-                    deferSerialSynchronization: true,
                     replacement: task.Replacement,
                     onPreviewSize: size => Interlocked.Add(ref totalBytes, size), scheduledTransfer: task.PreparedTransfer != null && !task.Resuming,
                     reservationVerified: task.PreparedTransfer?.Storage?.Shared == true,
@@ -2715,6 +2715,9 @@ public sealed partial class AppController : IAsyncDisposable
 
     private static string FriendlyUploadError(Exception ex)
     {
+        if (ex is SharedStorageManager.MetadataMutationConflictException)
+            return "Outra edição está em andamento. O upload foi preservado para retomar.";
+
         if (ex is DiscordApiException api)
         {
             if ((int)api.StatusCode == 429)
@@ -2755,7 +2758,6 @@ public sealed partial class AppController : IAsyncDisposable
         bool useBatchUi = false,
         Func<long, long, Task>? onBytesUploaded = null,
         TransferActivityClock? transferActivity = null,
-        bool deferSerialSynchronization = false,
         FileReplacement? replacement = null,
         Action<long>? onPreviewSize = null,
         bool scheduledTransfer = false,
@@ -2818,13 +2820,10 @@ public sealed partial class AppController : IAsyncDisposable
             ? existingTransferState.UploadedChunks.Max(chunk => ulong.TryParse(chunk.MessageId, out var id) ? id : 0)
             : (ulong?)null;
         IAsyncDisposable? payloadLease = null;
+        IAsyncDisposable? journalWrite = null;
         SharedUploadContext? sharedUpload = null;
         try
         {
-            var plannedReplacement = transferState?.Replacement ?? replacement;
-            if (plannedReplacement != null && (sourceLength <= DiscordLimits.DedicatedThreadThresholdBytes ||
-                SharedStorageManager.Payloads(plannedReplacement.Metadata).Any(payload => payload.Storage?.Shared == true)))
-                await registry.SharedStorage.EnsureMetadataAvailableAsync(plannedReplacement.Metadata.FileId, cancellationToken);
             var parentFolderId = string.IsNullOrWhiteSpace(transferState?.TargetFolderId)
                 ? FolderIdForPath(allEntries, targetPath)
                 : transferState.TargetFolderId;
@@ -2871,24 +2870,31 @@ public sealed partial class AppController : IAsyncDisposable
 
             _operationTransferStates[TransferKey(opId, fileIndex)] = transferState;
             if (!transferState.UploadChecksumPending) transferState.Checksums?.Validate(sourceLength, totalChunks);
+            if (!useBatchUi && (transferState.SharedAllocationPending || transferState.Storage?.Shared == true ||
+                                transferState.Replacement != null))
+                journalWrite = await registry.SharedStorage.HoldJournalWriteAsync(cancellationToken);
             if (transferState.SharedAllocationPending)
             {
                 await _transferManager.SaveAsync(transferState, cancellationToken);
-                var reservation = await registry.SharedStorage.ReserveAsync(transferState.FileId, transferState.TransferId, cancellationToken);
+                var reservation = await registry.SharedStorage.ReserveAsync(transferState.FileId, transferState.TransferId, cancellationToken, uploadOnly: true);
                 transferState.Storage = reservation.Layout; transferState.ThreadId = reservation.ThreadId;
                 transferState.PayloadLayoutVersion = TransferPayloadLayouts.SharedStorage; transferState.SharedAllocationPending = false;
+                reservationVerified = true;
             }
             if (transferState.Storage?.Shared == true)
             {
                 var reservation = new SharedStorageReservation(transferState.FileId, transferState.TransferId, transferState.ThreadId, transferState.Storage);
-                if (!scheduledTransfer && !reservationVerified) await registry.SharedStorage.VerifyReservationAsync(reservation, cancellationToken);
+                if (!scheduledTransfer && !reservationVerified)
+                    await registry.SharedStorage.VerifyReservationAsync(reservation, cancellationToken, uploadOnly: true);
                 sharedUpload = new SharedUploadContext(registry.SharedStorage, reservation);
-                payloadLease = await RequireApi().AcquireThreadWriteAsync(transferState.ThreadId, cancellationToken);
+                payloadLease = await RequireApi().AcquireThreadWriteAsync(transferState.ThreadId, cancellationToken, withoutRead: true);
             }
             transferState.FileName = name;
             transferState.SourcePath = originalFile.FullName;
             transferState.FastStartApplied = preparedVideo.Applied;
             await _transferManager.SaveAsync(transferState, cancellationToken);
+            // Keep the previous payloads alive during transmission. The version is checked under the
+            // metadata mutation lease at publication, when the library entry can actually change.
             if (transferState.Replacement != null)
                 await registry.SharedStorage.PublishReferenceAsync("upload:" + transferState.TransferId, transferState.FileId,
                     SharedStorageManager.Payloads(transferState.Replacement.Metadata), "", "", cancellationToken);
@@ -3149,7 +3155,7 @@ public sealed partial class AppController : IAsyncDisposable
                 fileIndex,
                 fileTotal,
                 progressTracker.Metadata(0),
-                "Finalizando upload...",
+                transferState.Replacement == null ? "Finalizando upload..." : "Verificando a versão no servidor...",
                 throttle,
                 true,
                 useBatchUi,
@@ -3178,12 +3184,17 @@ public sealed partial class AppController : IAsyncDisposable
             entry.VideoPreviewSizeBytes = previewIds.VideoPreviewSizeBytes;
             if (transferState.Replacement != null)
                 entry = await PublishFileVersionAsync(registry, transferState.Replacement, entry, cancellationToken, ReportRateLimitWaitAsync);
-            else if (entry.Storage?.Shared == true && (scheduledTransfer || reservationVerified))
+            else
+            {
+                await using var directIndexBatch = useBatchUi ? null : await registry.BeginUploadIndexBatchAsync();
                 entry = await registry.AddNewUploadEntryAsync(entry, cancellationToken, ReportRateLimitWaitAsync,
                     priorPublication, transferState.MetadataMessageId);
-            else
-                await registry.AddEntryAsync(entry, cancellationToken, ReportRateLimitWaitAsync,
-                    synchronizeSerials: !deferSerialSynchronization);
+                if (directIndexBatch != null)
+                {
+                    await registry.SynchronizeFolderSerialsAsync([entry.ParentFolderId], cancellationToken, uploadOnly: true);
+                    await registry.SharedStorage.CompletePublishedReservationsAsync([entry], cancellationToken);
+                }
+            }
             await ReportUploadItemProgressAsync(
                 opId,
                 fileIndex,
@@ -3252,6 +3263,7 @@ public sealed partial class AppController : IAsyncDisposable
                 catch (Exception error) { AppLogger.Error("Storage.UploadRelease", error); }
             }
             if (payloadLease != null) await payloadLease.DisposeAsync();
+            if (journalWrite != null) await journalWrite.DisposeAsync();
         }
     }
 
@@ -4438,7 +4450,7 @@ public sealed partial class AppController : IAsyncDisposable
         settings.Language = NormalizeLanguage(ArgString(args, 6, "system"));
         settings.AnimationsEnabled = ArgBool(args, 7, true);
         settings.HardwareAcceleration = ArgBool(args, 8, true);
-        settings.VideoPreviewQuality = NormalizeVideoPreviewQuality(ArgString(args, 9, "low"));
+        settings.VideoPreviewQuality = NormalizeVideoPreviewQuality(ArgString(args, 9, settings.VideoPreviewQuality));
         settings.DataPath = ArgString(args, 10, settings.DataPath);
         settings.UploadThreads = Math.Clamp(ArgInt(args, 11, settings.UploadThreads), 1, 16);
         settings.MaxParallelUploads = Math.Clamp(ArgInt(args, 12, settings.MaxParallelUploads), 1, DiscordLimits.MaxPendingUploadFiles);
@@ -4867,7 +4879,7 @@ public sealed partial class AppController : IAsyncDisposable
             {
                 if (_closing) return;
                 foreach (var task in uploads) await CancelUploadCheckpointAsync(task.PreparedTransfer);
-                await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None);
+                await registry.SynchronizeFolderSerialsAsync(serialFolderIds, CancellationToken.None, uploadOnly: true);
                 await serialBatch.DisposeAsync();
                 await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
                 await OpsUpdateAsync(uploadId, "cancelled", "Cancelado");
@@ -4961,7 +4973,7 @@ public sealed partial class AppController : IAsyncDisposable
             }
         }
 
-        await registry.SynchronizeFolderSerialsAsync(serialFolderIds);
+        await registry.SynchronizeFolderSerialsAsync(serialFolderIds, uploadOnly: true);
         await serialBatch.DisposeAsync();
         await PublishLocalRegistryAsync(registry, CurrentLocalEntries(), refreshStatistics: false, incremental: true);
         if (!silent)
@@ -5125,7 +5137,7 @@ public sealed partial class AppController : IAsyncDisposable
             ReplaceLocalEntry(all, existing);
             return existing;
         }
-        await registry.AddEntryAsync(folder, token, synchronizeSerials: false);
+        await registry.AddEntryAsync(folder, token, synchronizeSerials: false, uploadFolder: true);
         ReplaceLocalEntry(all, folder);
         var visibleEntries = CurrentLocalEntries();
         ReplaceLocalEntry(visibleEntries, folder);
@@ -6933,7 +6945,8 @@ private static string ClassifyConnectError(Exception ex)
 
     private static bool IsResumableUploadFailure(Exception ex)
     {
-        if (TransferMemoryPressureException.Find(ex) != null) return true;
+        if (ex is SharedStorageManager.MetadataMutationConflictException ||
+            TransferMemoryPressureException.Find(ex) != null) return true;
         if (ex is DiscordApiException api)
         {
             return (int)api.StatusCode == 429 ||
@@ -7035,7 +7048,7 @@ private static string ClassifyConnectError(Exception ex)
 
     private static string NormalizeVideoPreviewQuality(string value)
     {
-        return value.Equals("original", StringComparison.OrdinalIgnoreCase) ? "original" : "low";
+        return string.Equals(value, "low", StringComparison.OrdinalIgnoreCase) ? "low" : "original";
     }
 
     private static string NewId()

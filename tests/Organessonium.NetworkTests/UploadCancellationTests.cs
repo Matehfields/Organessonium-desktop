@@ -23,7 +23,7 @@ internal static partial class Program
                 FoldersForumId = "folders", AppsForumId = "files", SerialChannelId = "serial", MaxParallelUploads = 1,
                 UploadThreads = 2, GenerateVideoPreviews = false };
             var store = new SettingsStore(root.CreateSubdirectory("data")); store.Save(settings);
-            RequireSync(new AppSettings().GenerateVideoPreviews && !store.Load().GenerateVideoPreviews && !store.Load().Clone().GenerateVideoPreviews,
+            RequireSync(!new AppSettings().GenerateVideoPreviews && !store.Load().GenerateVideoPreviews && !store.Load().Clone().GenerateVideoPreviews,
                 "a preferência não preservou padrão/persistência");
             using var api = new DiscordApiClient(settings.BotToken, new HttpClient(blocked, false));
             var registry = new AppRegistry(api, store, settings); await registry.RefreshMappingsAsync();

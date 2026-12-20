@@ -6,8 +6,12 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shell;
+using System.Windows.Threading;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.Win32;
@@ -23,7 +27,11 @@ namespace Organessonium;
 public partial class MainWindow : Window
 {
     private const string LocalWebHost = "organessonium.local";
+    private const int CaptionControlsWidth = 144;
+    private const int CaptionControlsHeight = 48;
+    private static readonly TimeSpan WebViewStartupTimeout = TimeSpan.FromSeconds(30);
     private static readonly Lazy<DirectoryInfo> WebRootDirectory = new(ResolveWebRootDirectoryCore);
+    private readonly DispatcherTimer _startupNavigationTimeout = new() { Interval = WebViewStartupTimeout };
     private SettingsStore _store = null!;
     private WebMessageBridge? _bridge;
     private AppController? _controller;
@@ -50,7 +58,9 @@ public partial class MainWindow : Window
     private bool _closeConfirmationPending;
     private bool _transferCloseApproved;
     private AppWindowTitleBar? _nativeTitleBar;
+    private WindowChrome? _windows10Chrome;
     private bool _usesIntegratedTitleBar;
+    private bool _lastCaptionMaximized;
     private int _lastTitleBarLeftInset = -1;
     private int _lastTitleBarRightInset = -1;
     private int _lastTitleBarHeight = -1;
@@ -80,13 +90,25 @@ public partial class MainWindow : Window
     {
         _store = store!;
         InitializeComponent();
+        _startupNavigationTimeout.Tick += (_, _) =>
+            ShowWebViewStartupFailure(new TimeoutException("A interface não concluiu o carregamento."));
         ContentRendered += OnContentRendered;
         Closing += OnClosing;
         Activated += (_, _) => _ = RefreshSystemThemeAsync();
         SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
         if (_windowsColors != null) _windowsColors.ColorValuesChanged += OnSystemAccentChanged;
         SourceInitialized += OnSourceInitialized;
-        SizeChanged += (_, _) => _ = PublishNativeTitleBarMetricsAsync();
+        SizeChanged += (_, _) =>
+        {
+            UpdateWindows10WorkArea();
+            _ = PublishNativeTitleBarMetricsAsync();
+        };
+        RootHost.SizeChanged += (_, _) =>
+        {
+            if (_windows10Chrome != null &&
+                (StartupSplash.Visibility == Visibility.Visible || WebView.Source?.AbsolutePath == "/setup.html"))
+                ResetNativeTitleBarDragRegion();
+        };
         StateChanged += OnHostWindowStateChanged;
     }
 
@@ -94,46 +116,51 @@ public partial class MainWindow : Window
     {
         ApplyWindowTheme(_lastSystemTheme);
         ConfigureIntegratedTitleBar(_lastSystemTheme);
-        Dispatcher.BeginInvoke(new Action(ResetNativeTitleBarDragRegion));
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            UpdateWindows10WorkArea();
+            ResetNativeTitleBarDragRegion();
+        }));
     }
 
     private async void OnContentRendered(object? sender, EventArgs e)
     {
         ContentRendered -= OnContentRendered;
+        await StartWebViewAsync();
+    }
 
-        var startupStore = _store ?? await (Application.Current is App app
-            ? app.GetDesktopStoreAsync() : Task.Run(() => new SettingsStore()));
-        var startupState = await Task.Run(() =>
+    private async Task StartWebViewAsync()
+    {
+        ShowStartupSplash();
+        try
         {
-            var store = startupStore;
-            return (Store: store, Settings: store.Load());
-        });
-        _store = startupState.Store;
+            _store ??= await (Application.Current is App app
+                ? app.GetDesktopStoreAsync() : Task.Run(() => new SettingsStore()));
+            var settings = await Task.Run(_store.Load);
+            if (_shutdownInProgress) return;
 
-        _bridge = new WebMessageBridge(WebView);
-        _controller = new AppController(
-            this,
-            _store,
-            _bridge,
-            async _ => await Dispatcher.InvokeAsync(() => LoadLocalPage("index.html")),
-            theme => Dispatcher.Invoke(() => ApplyWindowTheme(theme)),
-            visible => Dispatcher.Invoke(() => SetStartupSplashVisible(visible)));
+            _bridge = new WebMessageBridge(WebView);
+            _controller = new AppController(
+                this,
+                _store,
+                _bridge,
+                async _ => await Dispatcher.InvokeAsync(() => LoadLocalPage("index.html")),
+                theme => Dispatcher.Invoke(() => ApplyWindowTheme(theme)),
+                visible => Dispatcher.Invoke(() => SetStartupSplashVisible(visible)));
 
-        var settings = startupState.Settings;
-        ApplyWindowTheme(settings.Theme);
-        await InitializeWebViewCoreAsync(settings);
+            ApplyWindowTheme(settings.Theme);
+            await InitializeWebViewCoreAsync(settings);
+            if (_shutdownInProgress) return;
+            WireDropSupport();
+            InstallShellDropSupport();
 
-        WireDropSupport();
-        InstallShellDropSupport();
-
-        ApplyWindowTheme(settings.Theme);
-        if (settings.IsConfigured)
-        {
-            _ = ConnectConfiguredAsync();
+            ApplyWindowTheme(settings.Theme);
+            if (settings.IsConfigured) _ = ConnectConfiguredAsync();
+            else LoadLocalPage("setup.html");
         }
-        else
+        catch (Exception ex)
         {
-            LoadLocalPage("setup.html");
+            ShowWebViewStartupFailure(ex);
         }
     }
 
@@ -150,10 +177,12 @@ public partial class MainWindow : Window
         RootHost.Background = background;
         StartupSplash.Background = background;
         SplashOmega.Foreground = new SolidColorBrush(dark ? Color.FromRgb(166, 166, 166) : Color.FromRgb(87, 96, 106));
+        StartupStatusTitle.Foreground = StartupStatusMessage.Foreground =
+            new SolidColorBrush(dark ? Color.FromRgb(242, 242, 242) : Color.FromRgb(32, 33, 36));
         WebView.DefaultBackgroundColor = dark
             ? System.Drawing.Color.FromArgb(16, 16, 16)
             : System.Drawing.Color.FromArgb(248, 248, 248);
-        if (_nativeTitleBar != null)
+        if (_nativeTitleBar != null && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
         {
             ApplyNativeTitleBarColors(_nativeTitleBar, dark);
         }
@@ -161,20 +190,27 @@ public partial class MainWindow : Window
 
     private void ConfigureIntegratedTitleBar(string? theme)
     {
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ||
-            !AppWindowTitleBar.IsCustomizationSupported())
-        {
-            return;
-        }
-
         try
         {
-            var handle = new WindowInteropHelper(this).Handle;
-            if (handle == IntPtr.Zero)
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
             {
+                var chrome = new WindowChrome
+                {
+                    GlassFrameThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(0),
+                    CaptionHeight = CaptionControlsHeight,
+                    UseAeroCaptionButtons = false
+                };
+                WindowChrome.SetWindowChrome(this, chrome);
+                _windows10Chrome = chrome;
+                _usesIntegratedTitleBar = true;
+                StartupCaptionButtons.Visibility = Visibility.Visible;
+                UpdateStartupMaximizeButton();
                 return;
             }
 
+            var handle = new WindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero || !AppWindowTitleBar.IsCustomizationSupported()) return;
             var appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(handle));
             var titleBar = appWindow.TitleBar;
             ConfigureNativeTitleBar(titleBar, WindowThemeService.IsDarkTheme(theme));
@@ -194,9 +230,12 @@ public partial class MainWindow : Window
     {
         titleBar.ExtendsContentIntoTitleBar = true;
         titleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
-        titleBar.IconShowOptions = IconShowOptions.HideIconAndSystemMenu;
 
-        ApplyNativeTitleBarColors(titleBar, dark);
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        {
+            titleBar.IconShowOptions = IconShowOptions.HideIconAndSystemMenu;
+            ApplyNativeTitleBarColors(titleBar, dark);
+        }
     }
 
     private static void ApplyNativeTitleBarColors(AppWindowTitleBar titleBar, bool dark)
@@ -214,19 +253,24 @@ public partial class MainWindow : Window
 
     private async Task PublishNativeTitleBarMetricsAsync(bool force = false)
     {
-        if (!_usesIntegratedTitleBar || _nativeTitleBar == null || _bridge == null)
+        var bridge = _bridge;
+        if (!_usesIntegratedTitleBar || bridge == null)
         {
             return;
         }
 
         var dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        var leftInset = ToTitleBarDip(_nativeTitleBar.LeftInset, dpiScale);
-        var rightInset = ToTitleBarDip(_nativeTitleBar.RightInset, dpiScale);
-        var height = ToTitleBarDip(_nativeTitleBar.Height, dpiScale);
+        var custom = _windows10Chrome != null;
+        var enabled = !custom || !_isWebViewFullscreen;
+        var maximized = WindowState == WindowState.Maximized;
+        var leftInset = custom ? 0 : ToTitleBarDip(_nativeTitleBar!.LeftInset, dpiScale);
+        var rightInset = custom ? (enabled ? CaptionControlsWidth : 0) : ToTitleBarDip(_nativeTitleBar!.RightInset, dpiScale);
+        var height = custom ? CaptionControlsHeight : ToTitleBarDip(_nativeTitleBar!.Height, dpiScale);
         if (!force &&
             leftInset == _lastTitleBarLeftInset &&
             rightInset == _lastTitleBarRightInset &&
-            height == _lastTitleBarHeight)
+            height == _lastTitleBarHeight &&
+            (!custom || maximized == _lastCaptionMaximized))
         {
             return;
         }
@@ -234,25 +278,30 @@ public partial class MainWindow : Window
         _lastTitleBarLeftInset = leftInset;
         _lastTitleBarRightInset = rightInset;
         _lastTitleBarHeight = height;
-        await _bridge.CallAsync("_onNativeTitleBarMetrics", new
+        _lastCaptionMaximized = maximized;
+        await bridge.CallAsync("_onNativeTitleBarMetrics", new
         {
-            enabled = true,
+            enabled,
             leftInset,
             rightInset,
             height
         });
+        if (custom) await bridge.CallAsync("_onWindowsCaptionButtons", enabled, maximized);
     }
 
     private void ResetNativeTitleBarDragRegion()
     {
-        if (!_usesIntegratedTitleBar || _nativeTitleBar == null)
+        if (!_usesIntegratedTitleBar || _isWebViewFullscreen)
         {
             return;
         }
 
         var dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        var width = Math.Max(0, ToTitleBarPixels(ActualWidth, dpiScale) - _nativeTitleBar.RightInset);
-        var height = Math.Max(0, _nativeTitleBar.Height);
+        var width = _windows10Chrome != null
+            ? ToTitleBarPixels(RootHost.ActualWidth - CaptionControlsWidth, dpiScale)
+            : Math.Max(0, ToTitleBarPixels(ActualWidth, dpiScale) - _nativeTitleBar!.RightInset);
+        var height = _windows10Chrome != null
+            ? ToTitleBarPixels(CaptionControlsHeight, dpiScale) : Math.Max(0, _nativeTitleBar!.Height);
         ApplyNativeTitleBarDragRectangles(width > 0 && height > 0
             ? [new RectInt32(0, 0, width, height)]
             : Array.Empty<RectInt32>());
@@ -260,7 +309,7 @@ public partial class MainWindow : Window
 
     private void ApplyNativeTitleBarDragRectangles(RectInt32[] rectangles)
     {
-        if (!_usesIntegratedTitleBar || _nativeTitleBar == null)
+        if (!_usesIntegratedTitleBar)
         {
             return;
         }
@@ -271,13 +320,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        _nativeTitleBar.SetDragRectangles(rectangles);
+        _nativeTitleBar?.SetDragRectangles(rectangles);
         _lastNativeDragRectangles = rectangles;
     }
 
     private void SetNativeTitleBarDragRegion(JsonElement message)
     {
-        if (!_usesIntegratedTitleBar || _nativeTitleBar == null ||
+        if (!_usesIntegratedTitleBar || _isWebViewFullscreen ||
             !message.TryGetProperty("args", out var args) ||
             args.ValueKind != JsonValueKind.Array)
         {
@@ -292,8 +341,10 @@ public partial class MainWindow : Window
         }
 
         var dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        var maximumWidth = ToTitleBarPixels(ActualWidth, dpiScale);
-        var maximumHeight = Math.Min(ToTitleBarPixels(ActualHeight, dpiScale), _nativeTitleBar.Height);
+        var custom = _windows10Chrome != null;
+        var maximumWidth = ToTitleBarPixels(custom ? RootHost.ActualWidth - CaptionControlsWidth : ActualWidth, dpiScale);
+        var captionHeight = custom ? ToTitleBarPixels(CaptionControlsHeight, dpiScale) : _nativeTitleBar!.Height;
+        var maximumHeight = Math.Min(ToTitleBarPixels(ActualHeight, dpiScale), captionHeight);
         var rectangles = new List<RectInt32>(values.Length / 4);
         for (var index = 0; index < values.Length; index += 4)
         {
@@ -310,6 +361,115 @@ public partial class MainWindow : Window
         ApplyNativeTitleBarDragRectangles(rectangles.ToArray());
     }
 
+    private void OnStartupCaptionClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string command }) RunCaptionCommand(command);
+    }
+
+    private void RunCaptionCommand(string? command)
+    {
+        if (_windows10Chrome == null || _isWebViewFullscreen || _shutdownInProgress) return;
+        switch (command)
+        {
+            case "minimize":
+                SystemCommands.MinimizeWindow(this);
+                break;
+            case "maximize":
+                if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
+                else SystemCommands.MaximizeWindow(this);
+                break;
+            case "close":
+                SystemCommands.CloseWindow(this);
+                break;
+        }
+    }
+
+    private void UpdateStartupMaximizeButton()
+    {
+        var maximized = WindowState == WindowState.Maximized;
+        var action = maximized ? "Restaurar" : "Maximizar";
+        StartupMaximizeButton.Content = maximized ? "\uE923" : "\uE922";
+        StartupMaximizeButton.ToolTip = action;
+        AutomationProperties.SetName(StartupMaximizeButton, action);
+    }
+
+    private void UpdateWindows10WorkArea()
+    {
+        if (_windows10Chrome == null || _shutdownInProgress) return;
+        var margin = new Thickness(0);
+        if (!_isWebViewFullscreen && WindowState == WindowState.Maximized && PresentationSource.FromVisual(this) != null)
+        {
+            // The maximized Win32 frame can extend beyond the monitor's work area.
+            var handle = new WindowInteropHelper(this).Handle;
+            var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+            var start = PointFromScreen(new Point(area.Left, area.Top));
+            var end = PointFromScreen(new Point(area.Right, area.Bottom));
+            margin = new Thickness(Math.Max(0, start.X), Math.Max(0, start.Y),
+                Math.Max(0, ActualWidth - end.X), Math.Max(0, ActualHeight - end.Y));
+        }
+        if (RootHost.Margin != margin) RootHost.Margin = margin;
+    }
+
+    private void HandleWindowsCaptionMessage(JsonElement args)
+    {
+        var command = args[0].GetString();
+        if (args.GetArrayLength() == 1)
+        {
+            RunCaptionCommand(command);
+            return;
+        }
+        if (_windows10Chrome == null || _isWebViewFullscreen || _shutdownInProgress ||
+            args.GetArrayLength() != 3 || !args[1].TryGetDouble(out var x) || !args[2].TryGetDouble(out var y)) return;
+
+        // The WebView only hands window gestures over from the empty caption area.
+        var dpi = VisualTreeHelper.GetDpi(RootHost);
+        var pixelX = x * dpi.DpiScaleX;
+        var pixelY = y * dpi.DpiScaleY;
+        if (_lastNativeDragRectangles?.Any(rect => pixelX >= rect.X && pixelY >= rect.Y &&
+            pixelX < rect.X + rect.Width && pixelY < rect.Y + rect.Height) != true) return;
+        if (command == "maximize")
+        {
+            RunCaptionCommand(command);
+            return;
+        }
+
+        const int htCaption = 2;
+        const uint wmNcLeftButtonDown = 0x00A1, wmNcRightButtonUp = 0x00A5;
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero) return;
+        if (command == "menu")
+        {
+            var point = RootHost.PointToScreen(new Point(x, y));
+            PostCaptionMessage(handle, wmNcRightButtonUp, htCaption, (int)point.X, (int)point.Y);
+        }
+        else if (command == "drag")
+        {
+            var primaryMouseButton = System.Windows.Forms.SystemInformation.MouseButtonsSwapped ? 0x02 : 0x01;
+            if ((GetAsyncKeyState(primaryMouseButton) & 0x8000) == 0) return;
+            var point = System.Windows.Forms.Cursor.Position;
+            ReleaseCapture();
+            PostCaptionMessage(handle, wmNcLeftButtonDown, htCaption, point.X, point.Y);
+        }
+    }
+
+    private static void PostCaptionMessage(IntPtr handle, uint message, int hitTest, int x, int y)
+    {
+        // Non-client mouse messages pack both signed screen coordinates in LPARAM.
+        var position = new IntPtr((x & 0xffff) | ((y & 0xffff) << 16));
+        PostMessage(handle, message, new IntPtr(hitTest), position);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
     private static int ToTitleBarDip(int pixels, double dpiScale)
     {
         return Math.Max(0, (int)Math.Round(pixels / Math.Max(1, dpiScale), MidpointRounding.AwayFromZero));
@@ -322,8 +482,43 @@ public partial class MainWindow : Window
 
     private void SetStartupSplashVisible(bool visible)
     {
+        if (!visible) _startupNavigationTimeout.Stop();
+        if (_windows10Chrome != null) _windows10Chrome.CaptionHeight = visible ? CaptionControlsHeight : 0;
         StartupSplash.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         WebView.Visibility = visible ? Visibility.Hidden : Visibility.Visible;
+    }
+
+    private void ShowStartupSplash()
+    {
+        _startupNavigationTimeout.Stop();
+        StartupStatusPanel.Visibility = Visibility.Collapsed;
+        SplashOmega.Visibility = Visibility.Visible;
+        SetStartupSplashVisible(true);
+    }
+
+    private void ShowWebViewStartupFailure(Exception error)
+    {
+        if (_shutdownInProgress) return;
+        AppLogger.Error("WebView.Startup", error);
+        _startupNavigationTimeout.Stop();
+        var runtimeFailed = error is WebView2RuntimeNotFoundException or WebViewRuntimeInstallException;
+        StartupStatusTitle.Text = runtimeFailed ? "Não foi possível instalar o WebView2" : "Não foi possível carregar a interface";
+        StartupStatusMessage.Text = error is WebViewRuntimeInstallException installation
+            ? installation.Message
+            : "Clique em Tentar novamente para recarregar a interface.";
+        StartupStatusProgress.Visibility = Visibility.Collapsed;
+        RetryWebViewButton.Visibility = Visibility.Visible;
+        SplashOmega.Visibility = Visibility.Collapsed;
+        StartupStatusPanel.Visibility = Visibility.Visible;
+        SetStartupSplashVisible(true);
+        ResetNativeTitleBarDragRegion();
+        RetryWebViewButton.Focus();
+    }
+
+    private async void OnRetryWebView(object sender, RoutedEventArgs e)
+    {
+        if (_controller == null) await StartWebViewAsync();
+        else await RecoverWebViewAsync();
     }
 
     private async Task InitializeWebViewCoreAsync(Models.AppSettings settings)
@@ -335,8 +530,10 @@ public partial class MainWindow : Window
             options.AdditionalBrowserArguments = "--disable-gpu --disable-gpu-compositing";
         }
 
-        var environment = await CoreWebView2Environment.CreateAsync(null, _store.WebViewDataDirectory.FullName, options);
-        await WebView.EnsureCoreWebView2Async(environment);
+        var environment = await CreateWebViewEnvironmentAsync(options);
+        if (_shutdownInProgress) return;
+        await WebView.EnsureCoreWebView2Async(environment).WaitAsync(WebViewStartupTimeout);
+        if (_shutdownInProgress) return;
         environment.ProcessInfosChanged += (_, _) => AppMemoryBudget.RegisterWebViewProcesses(
             environment.GetProcessInfos().Select(info => info.ProcessId));
         AppMemoryBudget.RegisterWebViewProcesses(environment.GetProcessInfos().Select(info => info.ProcessId));
@@ -345,6 +542,7 @@ public partial class MainWindow : Window
             ResolveWebRootDirectory().FullName,
             CoreWebView2HostResourceAccessKind.Allow);
         WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+        WebView.CoreWebView2.Settings.IsStatusBarEnabled = false;
 #if DEBUG
         WebView.CoreWebView2.Settings.AreDevToolsEnabled = true;
 #else
@@ -401,6 +599,8 @@ public partial class MainWindow : Window
 
         e.Cancel = true;
         _shutdownInProgress = true;
+        _webViewRuntimeLifetime.Cancel();
+        _startupNavigationTimeout.Stop();
         SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged;
         if (_windowsColors != null) _windowsColors.ColorValuesChanged -= OnSystemAccentChanged;
         RemoveShellDropSupport();
@@ -438,13 +638,21 @@ public partial class MainWindow : Window
 
     private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (_shutdownInProgress) return;
+        var view = WebView;
         if (_bridge == null)
         {
             SetStartupSplashVisible(false);
             return;
         }
 
-        if (!e.IsSuccess || !WebMessagePolicy.IsLocalDocument(WebView.CoreWebView2?.Source))
+        if (!e.IsSuccess)
+        {
+            if (StartupSplash.IsVisible && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                ShowWebViewStartupFailure(new InvalidOperationException($"Falha ao abrir a interface ({e.WebErrorStatus})."));
+            return;
+        }
+        if (!WebMessagePolicy.IsLocalDocument(WebView.CoreWebView2?.Source))
         {
             return;
         }
@@ -471,7 +679,8 @@ public partial class MainWindow : Window
         finally
         {
             await Task.Delay(50);
-            SetStartupSplashVisible(false);
+            if (!_shutdownInProgress && ReferenceEquals(view, WebView) && StartupStatusPanel.Visibility != Visibility.Visible)
+                SetStartupSplashVisible(false);
         }
     }
     private void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
@@ -524,8 +733,10 @@ public partial class MainWindow : Window
             _savedWindowBounds = RestoreBounds;
 
             _isWebViewFullscreen = true;
+            UpdateWindows10WorkArea();
             ApplyNativeTitleBarDragRectangles([]);
             if (_nativeTitleBar != null) _nativeTitleBar.ExtendsContentIntoTitleBar = false;
+            if (_windows10Chrome != null) WindowChrome.SetWindowChrome(this, null);
             WindowState = WindowState.Normal;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.CanMinimize;
@@ -536,6 +747,7 @@ public partial class MainWindow : Window
                 SetWebViewFullscreen(false);
                 _ = _bridge?.CallAsync("_onHostFullscreenEnded");
             }
+            if (_windows10Chrome != null) _ = PublishNativeTitleBarMetricsAsync(force: true);
             return;
         }
 
@@ -543,6 +755,7 @@ public partial class MainWindow : Window
         _isWebViewFullscreen = false;
         WindowStyle = _savedWindowStyle;
         ResizeMode = _savedResizeMode;
+        if (_windows10Chrome != null) WindowChrome.SetWindowChrome(this, _windows10Chrome);
         if (_nativeTitleBar != null) _nativeTitleBar.ExtendsContentIntoTitleBar = true;
         if (!_savedWindowBounds.IsEmpty)
         {
@@ -568,6 +781,11 @@ public partial class MainWindow : Window
             _maximizeAfterRestore = false;
             WindowState = WindowState.Maximized;
         }
+        if (_windows10Chrome != null)
+        {
+            UpdateWindows10WorkArea();
+            UpdateStartupMaximizeButton();
+        }
         _ = PublishNativeTitleBarMetricsAsync();
     }
 
@@ -589,7 +807,7 @@ public partial class MainWindow : Window
         }
 
         _recoveringWebView = true;
-        SetStartupSplashVisible(true);
+        ShowStartupSplash();
         try
         {
             var oldWebView = WebView;
@@ -608,12 +826,20 @@ public partial class MainWindow : Window
             _bridge = new WebMessageBridge(WebView);
             _controller?.AttachBridge(_bridge);
 
-            WireWebViewDropSupport(WebView);
-            InstallWebViewShellDropSupport(WebView);
-
             var settings = _store.Load();
             ApplyWindowTheme(settings.Theme);
             await InitializeWebViewCoreAsync(settings);
+            if (_shutdownInProgress) return;
+            if (_windowSource == null)
+            {
+                WireDropSupport();
+                InstallShellDropSupport();
+            }
+            else
+            {
+                WireWebViewDropSupport(WebView);
+                InstallWebViewShellDropSupport(WebView);
+            }
             ApplyWindowTheme(settings.Theme);
             if (settings.IsConfigured)
             {
@@ -633,7 +859,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppLogger.Error("WebView.Recover", ex);
+            ShowWebViewStartupFailure(ex);
         }
         finally
         {
@@ -762,6 +988,9 @@ public partial class MainWindow : Window
                     return true;
                 case "setTitleBarDragRegion":
                     SetNativeTitleBarDragRegion(document.RootElement);
+                    return true;
+                case "windowsCaptionCommand":
+                    HandleWindowsCaptionMessage(document.RootElement.GetProperty("args"));
                     return true;
                 case "setPreviewVisible":
                     if (document.RootElement.TryGetProperty("args", out var previewArgs) &&
@@ -959,7 +1188,13 @@ public partial class MainWindow : Window
             throw new FileNotFoundException("Arquivo web não encontrado.", localFile);
         }
 
+        if (_windows10Chrome != null && safeName == "setup.html") ResetNativeTitleBarDragRegion();
         WebView.CoreWebView2.Navigate($"https://{LocalWebHost}/{safeName}");
+        if (StartupSplash.IsVisible)
+        {
+            _startupNavigationTimeout.Stop();
+            _startupNavigationTimeout.Start();
+        }
     }
 
     private static DirectoryInfo ResolveWebRootDirectory()

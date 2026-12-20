@@ -35,6 +35,7 @@ public sealed partial class AppRegistry
     private readonly SemaphoreSlim _serialSynchronizationGate = new(1, 1);
     private readonly SemaphoreSlim _serverIndexRefreshGate = new(1, 1);
     private int _remoteSerialCleanupStarted;
+    private volatile bool _mappingsRefreshed;
     internal SharedStorageManager SharedStorage { get; }
 
     public AppRegistry(DiscordApiClient discord, SettingsStore store, AppSettings settings)
@@ -43,7 +44,9 @@ public sealed partial class AppRegistry
         _store = store;
         _settings = settings;
         _metadata = new MetadataService(MetadataCodec.ForStore(store), discord.DownloadAttachmentBytesAsync);
-        SharedStorage = new SharedStorageManager(discord, store, settings, journalIndex: GetStorageJournalIndexAsync);
+        SharedStorage = new SharedStorageManager(discord, store, settings,
+            journalIndex: GetStorageJournalIndexAsync,
+            uploadJournalIndex: token => GetStorageJournalIndexAsync(token, uploadOnly: true));
         _serials = new SerialIndexService(discord, store, settings);
         _mappings = new ConcurrentDictionary<string, FolderIndexMapping>(
             store.LoadFolderIndexMappings(),
@@ -55,14 +58,16 @@ public sealed partial class AppRegistry
     public async Task<List<AppEntry>> LoadCachedFolderAsync(
         string folderId,
         string folderPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool checkingUploadDuplicates = false)
     {
         var normalizedFolderId = NormalizeFolderId(folderId);
         var cached = _store.LoadCachedEntriesForFolder(normalizedFolderId);
         // Confirmed upload metadata can be newer than the serial until the batch ends.
         var reconciled = _reconciledFolderMappings.TryGetValue(normalizedFolderId, out var scanned) &&
             _mappings.TryGetValue(normalizedFolderId, out var current) && scanned == current;
-        var serial = reconciled || Volatile.Read(ref _uploadIndexBatches) > 0 || _publishingLibraryFolders.ContainsKey(normalizedFolderId) ||
+        var serial = reconciled || (!checkingUploadDuplicates && Volatile.Read(ref _uploadIndexBatches) > 0) ||
+            _publishingLibraryFolders.ContainsKey(normalizedFolderId) ||
             _store.HasPendingFolderSerial(normalizedFolderId) ? null
             : await _serials.LoadCachedFolderAsync(normalizedFolderId, cancellationToken);
         var entries = serial == null
@@ -103,7 +108,14 @@ public sealed partial class AppRegistry
                 "/",
                 MappingSnapshot(),
                 preserveChildParentFolderId: true)
-            .ToList();
+            .Select(entry =>
+            {
+                if (entry.Type != "file") return entry;
+                var cached = _store.LoadCachedFileEntry(entry.ParentFolderId ?? RootFolderId, entry.MetadataMessageId);
+                return cached is { Favorite: true } && cached.FileId == entry.FileId &&
+                    cached.Versions.Any(version => version.Payload.ThreadId == entry.ThreadId &&
+                        version.Payload.Encryption?.Salt == entry.Encryption?.Salt) ? cached : entry;
+            }).ToList();
         foreach (var entry in entries)
         {
             entry.Path = ResolveKnownFolderPath(entry.ParentFolderId);
@@ -191,7 +203,7 @@ public sealed partial class AppRegistry
     }
 
     public async Task<AppEntry> LoadFileDetailsAsync(AppEntry entry, CancellationToken cancellationToken = default,
-        bool forceRefresh = false, bool cacheDetails = true)
+        bool forceRefresh = false, bool cacheDetails = true, bool checkingUploadDuplicate = false)
     {
         if (entry.Type != "file" || (!forceRefresh && entry.LogicalChunkCount > 0) ||
             string.IsNullOrWhiteSpace(entry.MetadataMessageId))
@@ -224,7 +236,9 @@ public sealed partial class AppRegistry
                 var detailed = envelope == null ? null : _metadata.ToAppEntry(envelope);
                 if (detailed?.Type == "file" &&
                     detailed.FileId.Equals(entry.FileId, StringComparison.OrdinalIgnoreCase) &&
-                    detailed.ThreadId.Equals(entry.ThreadId, StringComparison.Ordinal))
+                    (checkingUploadDuplicate
+                        ? NormalizeFolderId(detailed.ParentFolderId) == NormalizeFolderId(entry.ParentFolderId)
+                        : detailed.ThreadId.Equals(entry.ThreadId, StringComparison.Ordinal)))
                 {
                     detailed.Path = entry.Path;
                     detailed.ParentFolderId = entry.ParentFolderId;
@@ -755,6 +769,7 @@ public sealed partial class AppRegistry
                     ((ICollection<KeyValuePair<string, FolderIndexMapping>>)_mappings).Remove(previous);
                 _store.ReplaceFolderIndexMappings(_mappings.Values.ToList());
             }
+            _mappingsRefreshed = true;
             _folderFileCounts.Clear();
             _libraryStatistics.Clear();
         }
@@ -874,23 +889,24 @@ public sealed partial class AppRegistry
         AppEntry entry,
         CancellationToken cancellationToken = default,
         Func<TimeSpan, Task>? onRateLimitWait = null,
-        bool synchronizeSerials = true) =>
-        PublishEntryAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials);
+        bool synchronizeSerials = true,
+        bool uploadFolder = false) =>
+        PublishEntryAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials, uploadFolder);
 
     internal async Task<AppEntry> AddNewUploadEntryAsync(AppEntry entry, CancellationToken token,
         Func<TimeSpan, Task>? onRateLimitWait, ulong? previousPayloadId = null, string? knownMetadataId = null)
     {
-        if (entry.Type != "file" || entry.Storage?.Shared != true ||
+        if (entry.Type != "file" ||
             !Guid.TryParseExact(entry.FileId, "N", out _) || !Guid.TryParseExact(entry.VersionId, "N", out _) ||
             !string.IsNullOrEmpty(entry.MetadataMessageId) || entry.Versions.Count > 0 || Volatile.Read(ref _uploadIndexBatches) == 0)
-            throw new InvalidOperationException("A publicação inicial exige uma identidade nova reservada pelo lote.");
+            throw new InvalidOperationException("A publicação inicial exige uma identidade de envio nova.");
         await using var priority = SharedStorage.PrioritizeMutations();
         return await AddUploadFileEntryAsync(entry, token, onRateLimitWait, initialUpload: true,
             previousPayloadId, knownMetadataId);
     }
 
     private async Task<string> PublishEntryAsync(AppEntry entry, CancellationToken cancellationToken,
-        Func<TimeSpan, Task>? onRateLimitWait, bool synchronizeSerials)
+        Func<TimeSpan, Task>? onRateLimitWait, bool synchronizeSerials, bool uploadFolder)
     {
         await using var priority = SharedStorage.PrioritizeMutations();
         await using var mutation = await SharedStorage.AcquireMetadataMutationAsync(entry, cancellationToken);
@@ -902,7 +918,7 @@ public sealed partial class AppRegistry
         else
         {
             await _entryMutationGate.WaitAsync(cancellationToken);
-            try { messageId = await AddEntryCoreAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials); }
+            try { messageId = await AddEntryCoreAsync(entry, cancellationToken, onRateLimitWait, synchronizeSerials, uploadFolder: uploadFolder); }
             finally { _entryMutationGate.Release(); }
         }
         if (entry.Type == "file")
@@ -912,7 +928,8 @@ public sealed partial class AppRegistry
 
     public async Task SynchronizeFolderSerialsAsync(
         IEnumerable<string?> folderIds,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool uploadOnly = false)
     {
         var distinctFolderIds = folderIds
             .Select(NormalizeFolderId)
@@ -932,7 +949,7 @@ public sealed partial class AppRegistry
             {
                 var descriptor = ResolveFolderDescriptor(folderId, "/");
                 var entries = _store.LoadCachedEntriesForFolder(folderId);
-                await SynchronizeFolderSerialAsync(folderId, descriptor.Path, entries, cancellationToken);
+                await SynchronizeFolderSerialAsync(folderId, descriptor.Path, entries, cancellationToken, uploadOnly: uploadOnly);
             }
             catch (OperationCanceledException)
             {
@@ -980,24 +997,26 @@ public sealed partial class AppRegistry
         bool synchronizeSerials,
         FolderCreationCheckpoint? creation = null,
         bool recoveringCreation = false,
-        Action? checkpoint = null)
+        Action? checkpoint = null,
+        bool uploadFolder = false)
     {
         entry.Normalize();
         var parentFolderId = NormalizeFolderId(entry.ParentFolderId);
         entry.ParentFolderId = parentFolderId;
-        var parent = await GetMappingAsync(parentFolderId, cancellationToken);
-        await VerifyFolderDestinationAsync(parent, parentFolderId, cancellationToken);
+        var parent = uploadFolder ? GetCachedUploadMapping(parentFolderId) : await GetMappingAsync(parentFolderId, cancellationToken);
+        await VerifyFolderDestinationAsync(parent, parentFolderId, cancellationToken, uploadFolder);
         await using var parentWrite = !synchronizeSerials && _uploadIndexBatches > 0
             ? null : await _discord.AcquireThreadWriteAsync(parent.ThreadId, cancellationToken);
         await OpenEntryIndexAsync(parent.ThreadId, synchronizeSerials, cancellationToken, onRateLimitWait);
         if (entry.Type == "folder")
         {
             var existing = creation == null
-                ? await FindExistingFolderAsync(entry, parentFolderId, cancellationToken)
+                ? await FindExistingFolderAsync(entry, parentFolderId, cancellationToken, uploadFolder)
                 : await FindQueuedFolderAsync(entry, parent, cancellationToken);
             if (existing != null)
             {
-                var existingMapping = await GetMappingAsync(existing.FolderId, cancellationToken);
+                var existingMapping = uploadFolder ? GetCachedUploadMapping(existing.FolderId)
+                    : await GetMappingAsync(existing.FolderId, cancellationToken);
                 entry.FolderId = existing.FolderId;
                 entry.ThreadId = existingMapping.ThreadId;
                 entry.MetadataMessageId = existing.MetadataMessageId;
@@ -1017,7 +1036,7 @@ public sealed partial class AppRegistry
         try
         {
             await SendFolderEntryAsync(parent, entry, cancellationToken, onRateLimitWait,
-                replayUnknownResult: creation == null);
+                replayUnknownResult: creation == null, uploadOnly: uploadFolder);
             var siblings = _store.LoadCachedEntriesForFolder(parentFolderId);
             ReplaceEntry(siblings, entry);
             _store.CacheFolderEntries(parentFolderId, siblings, serialChanged: true);
@@ -1042,12 +1061,13 @@ public sealed partial class AppRegistry
     private async Task<AppEntry?> FindExistingFolderAsync(
         AppEntry folder,
         string parentFolderId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool uploadFolder)
     {
         var cached = _store.LoadCachedEntriesForFolder(parentFolderId);
         var cachedExisting = cached.FirstOrDefault(candidate => IsSameFolderIdentity(candidate, folder));
         if (cachedExisting != null) return cachedExisting;
-        if (_deferredFolderSerials.ContainsKey(parentFolderId))
+        if (uploadFolder || _deferredFolderSerials.ContainsKey(parentFolderId))
         {
             // A pending write can coexist with a partially populated local folder.
             var serial = await _serials.LoadCachedFolderAsync(parentFolderId, cancellationToken);
@@ -1067,7 +1087,8 @@ public sealed partial class AppRegistry
         CancellationToken cancellationToken = default,
         Func<TimeSpan, Task>? onRateLimitWait = null,
         FileMetadata? expectedPayload = null,
-        string? pendingOperation = null)
+        string? pendingOperation = null,
+        bool uploadPublication = false)
     {
         await using var priority = SharedStorage.PrioritizeMutations();
         if (entry.Type == "file" && entry.LogicalChunkCount == 0)
@@ -1076,8 +1097,30 @@ public sealed partial class AppRegistry
             CopyFilePayload(details, entry);
         }
         entry.Normalize();
-        await using var mutation = await SharedStorage.AcquireMetadataMutationAsync(entry, cancellationToken, pendingOperation);
-        if (entry.Type == "file" && (entry.Storage?.Shared == true || expectedPayload?.Storage?.Shared == true))
+        await using var mutation = await SharedStorage.AcquireMetadataMutationAsync(entry, cancellationToken, pendingOperation, uploadPublication);
+        var alreadyPublished = false;
+        if (uploadPublication)
+        {
+            var previous = _metadata.ToAppEntry(new MetadataEnvelope(entry.MetadataMessageId, expectedPayload!))!;
+            previous.Path = entry.Path;
+            var current = await LoadFileDetailsAsync(previous, cancellationToken, forceRefresh: true,
+                cacheDetails: false, checkingUploadDuplicate: true);
+            alreadyPublished = current.VersionId == entry.VersionId;
+            if (!alreadyPublished)
+            {
+                if (current.VersionId != previous.VersionId || current.BatchId != previous.BatchId ||
+                    current.ThreadId != previous.ThreadId || current.LogicalChunkCount != previous.LogicalChunkCount)
+                    throw new SharedStorageManager.MetadataMutationConflictException();
+                FileVersioning.PreservePrevious(current, entry, entry.VersionUploadedAt);
+            }
+            else
+            {
+                CopyEntryState(current, entry);
+                entry.Trash = current.Trash;
+                entry.Sync = current.Sync;
+            }
+        }
+        else if (entry.Type == "file" && (entry.Storage?.Shared == true || expectedPayload?.Storage?.Shared == true))
         {
             var basis = expectedPayload == null ? entry : _metadata.ToAppEntry(new MetadataEnvelope(entry.MetadataMessageId, expectedPayload))!;
             basis.Path = entry.Path;
@@ -1094,11 +1137,11 @@ public sealed partial class AppRegistry
         }
         var parentFolderId = NormalizeFolderId(entry.ParentFolderId);
         entry.ParentFolderId = parentFolderId;
-        var parent = await GetMappingAsync(parentFolderId, cancellationToken);
-        await _discord.UnarchiveThreadAsync(parent.ThreadId, cancellationToken, onRateLimitWait);
+        var parent = uploadPublication ? GetCachedUploadMapping(parentFolderId) : await GetMappingAsync(parentFolderId, cancellationToken);
+        if (!alreadyPublished) await _discord.UnarchiveThreadAsync(parent.ThreadId, cancellationToken, onRateLimitWait);
         try
         {
-            await UpsertFolderEntryAsync(parent, entry, cancellationToken, onRateLimitWait);
+            if (!alreadyPublished) await UpsertFolderEntryAsync(parent, entry, cancellationToken, onRateLimitWait, uploadPublication);
             List<AppEntry> siblings;
             await _entryMutationGate.WaitAsync(cancellationToken);
             try
@@ -1111,7 +1154,7 @@ public sealed partial class AppRegistry
                 RecordDescriptors(siblings);
             }
             finally { _entryMutationGate.Release(); }
-            await SynchronizeFolderSerialAsync(parentFolderId, entry.Path, siblings, cancellationToken);
+            await SynchronizeFolderSerialAsync(parentFolderId, entry.Path, siblings, cancellationToken, uploadOnly: uploadPublication);
 
             if (entry.Type == "folder")
             {
@@ -1123,12 +1166,13 @@ public sealed partial class AppRegistry
         }
         finally
         {
-            await ArchiveFolderThreadAsync(parent.ThreadId, cancellationToken);
+            if (!alreadyPublished) await ArchiveFolderThreadAsync(parent.ThreadId, cancellationToken);
         }
 
         if (entry.Type == "file" && expectedPayload != null)
             await SharedStorage.PublishFileReferenceAsync(entry, parent.ThreadId, cancellationToken);
-        await RebuildFavoritesSerialAsync(cancellationToken);
+        if (!uploadPublication) await RebuildFavoritesSerialAsync(cancellationToken);
+        else if (entry.Favorite) await UpdateUploadedFavoriteAsync(entry, cancellationToken);
         mutation?.MarkApplied();
     }
 
@@ -1392,6 +1436,43 @@ public sealed partial class AppRegistry
             _mappings[updated.FolderId] = updated;
             _store.UpsertFolderIndexMapping(updated);
         }
+    }
+
+    private async Task UpdateUploadedFavoriteAsync(AppEntry entry, CancellationToken token)
+    {
+        await _serialSynchronizationGate.WaitAsync(token);
+        try
+        {
+            const string id = SerialIndexService.FavoritesSerialId;
+            var previous = await _serials.LoadCachedFolderAsync(id, token);
+            if (previous?.Kind != FolderSerialKind.Favorites ||
+                !previous.Children.Any(child => !child.IsFolder && child.Id == entry.FileId)) return;
+            var registered = _mappings.GetValueOrDefault(id);
+            var messageId = registered?.SerialMessageId ?? _serials.KnownSerialMessageId(id);
+            if (string.IsNullOrEmpty(messageId)) return;
+            if (registered != null && !await _serials.HasMatchingCacheAsync(registered, token)) return;
+            var mapping = registered ?? new FolderIndexMapping(id, "", "", messageId,
+                await _serials.CachedSerialSha256Async(id, token) ?? "");
+            var mappings = MappingSnapshot();
+            var entries = _serials.MaterializeEntries(previous, [], "/", mappings, preserveChildParentFolderId: true)
+                .Select(item => item.Type == "file" && item.FileId == entry.FileId ? entry : item).ToList();
+            var size = TotalAfterUploads(previous, entries);
+            if (!size.HasValue) return;
+            var built = _serials.BuildFolderSerial(id, previous.ParentFolderId, previous.FolderName, entries, mappings, size);
+            var updated = await _serials.SaveFolderAsync(new FolderSerial
+            {
+                FolderId = built.FolderId, FolderName = built.FolderName, ParentFolderId = built.ParentFolderId,
+                GeneratedAt = built.GeneratedAt, Children = built.Children, Aggregate = built.Aggregate, Kind = FolderSerialKind.Favorites
+            }, mapping, token, uploadOnly: true);
+            if (registered == null || updated == registered) return;
+            await _discord.UpdateMessageAsync(_settings.NamesChannelId, updated.NamesMessageId, _metadata.SerializeFolderIndex(updated), token);
+            lock (_mappingPublicationSync)
+            {
+                _mappings[id] = updated;
+                _store.UpsertFolderIndexMapping(updated);
+            }
+        }
+        finally { _serialSynchronizationGate.Release(); }
     }
 
     private async Task<List<AppEntry>> RefreshFolderCoreAsync(
@@ -1664,6 +1745,10 @@ public sealed partial class AppRegistry
         _store.CacheFolderEntries(sourceFolderId, sourceChildren);
     }
 
+    private FolderIndexMapping GetCachedUploadMapping(string folderId) =>
+        _mappings.TryGetValue(folderId, out var mapping) ? mapping :
+            throw new IOException("O destino do upload ainda não consta na biblioteca carregada.");
+
     private async Task<FolderIndexMapping> GetMappingAsync(string folderId, CancellationToken cancellationToken)
     {
         var normalizedFolderId = NormalizeFolderId(folderId);
@@ -1819,9 +1904,10 @@ public sealed partial class AppRegistry
         bool publishImmediately = false,
         bool preserveRemoteSerials = false,
         FolderIndexMapping? auditedMapping = null,
-        FolderDescriptor? auditedDescriptor = null)
+        FolderDescriptor? auditedDescriptor = null,
+        bool uploadOnly = false)
     {
-        if (auditedMapping == null && !publishImmediately && DeferFolderSerial(folderId)) return;
+        if (auditedMapping == null && !publishImmediately && DeferFolderSerial(folderId, uploadOnly)) return;
         await _serialSynchronizationGate.WaitAsync(cancellationToken);
         try
         {
@@ -1836,10 +1922,12 @@ public sealed partial class AppRegistry
             if (auditedMapping != null && (mapping != auditedMapping || IsFolderBusyForAudit(mapping))) return;
             var descriptor = auditedDescriptor ?? ResolveFolderDescriptor(normalizedFolderId, folderPath);
             var pending = _store.ReadPendingFolderSerial(normalizedFolderId);
+            if (uploadOnly && pending == null) return;
             if (pending != null)
             {
                 if (!string.Equals(pending.BaseSha256, mapping.SerialSha256, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (uploadOnly) return;
                     var currentEntries = await ReadChangedFolderIndexAsync(mapping, descriptor.Path, pending.Entries, cancellationToken);
                     if (!_mappings.TryGetValue(normalizedFolderId, out var current) || current != mapping ||
                         !_store.ReconcilePendingFolderSerial(normalizedFolderId, pending.Revision, mapping.SerialSha256, currentEntries))
@@ -1849,9 +1937,12 @@ public sealed partial class AppRegistry
                 else entries = pending.Entries;
             }
             var children = entries as IReadOnlyList<AppEntry> ?? entries.ToList();
-            var verifiedStorageBytes = auditedMapping == null
+            var verifiedStorageBytes = uploadOnly
+                ? await ResolveUploadSerialStorageBytesAsync(mapping, children, cancellationToken)
+                : auditedMapping == null
                 ? await ResolveSerialStorageBytesAsync(mapping, descriptor.Path, children, cancellationToken)
                 : null;
+            if (uploadOnly && !verifiedStorageBytes.HasValue) return;
             if (!_mappings.TryGetValue(normalizedFolderId, out var latest) || latest != mapping) return;
             var serial = _serials.BuildFolderSerial(
                 normalizedFolderId,
@@ -1862,7 +1953,7 @@ public sealed partial class AppRegistry
                 verifiedStorageBytes);
             // Keep the confirmed remote serial available until the audited replacement is indexed.
             var updated = await _serials.SaveFolderAsync(serial, mapping, cancellationToken,
-                preserveRemoteSerials || auditedMapping != null);
+                preserveRemoteSerials || auditedMapping != null, uploadOnly);
             if (updated == mapping)
             {
                 if (pending != null && !string.IsNullOrEmpty(mapping.SerialMessageId))

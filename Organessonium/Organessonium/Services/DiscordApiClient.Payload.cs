@@ -162,7 +162,7 @@ public sealed partial class DiscordApiClient
         finally { editGate.Release(); }
     }
 
-    internal async Task<IAsyncDisposable> AcquireThreadWriteAsync(string threadId, CancellationToken token)
+    internal async Task<IAsyncDisposable> AcquireThreadWriteAsync(string threadId, CancellationToken token, bool withoutRead = false)
     {
         var state = ThreadWriters.GetOrAdd(_storageAccountKey + ":" + threadId, _ => new ThreadWriteState());
         await state.Gate.WaitAsync(token);
@@ -170,9 +170,13 @@ public sealed partial class DiscordApiClient
         {
             if (state.Users == 0)
             {
-                var channel = await GetChannelAsync(threadId, token);
-                if (channel.ThreadMetadata?.Locked == true) throw new IOException("A thread está bloqueada; nenhum bloqueio foi removido.");
-                if (channel.ThreadMetadata?.Archived == true) await UnarchiveThreadAsync(threadId, token);
+                if (withoutRead) await UnarchiveThreadAsync(threadId, token);
+                else
+                {
+                    var channel = await GetChannelAsync(threadId, token);
+                    if (channel.ThreadMetadata?.Locked == true) throw new IOException("A thread está bloqueada; nenhum bloqueio foi removido.");
+                    if (channel.ThreadMetadata?.Archived == true) await UnarchiveThreadAsync(threadId, token);
+                }
             }
             state.Users++;
             return new ThreadWriteLease(this, threadId, state);

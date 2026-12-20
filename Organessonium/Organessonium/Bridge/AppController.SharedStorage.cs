@@ -53,7 +53,8 @@ public sealed partial class AppController
         }
         var candidates = pending.Where(index => tasks[index].PreparedTransfer?.SharedAllocationPending == true).ToArray();
         var reservations = await registry.SharedStorage.ReserveManyAsync(candidates.Select(index =>
-            (tasks[index].PreparedTransfer!.FileId, tasks[index].PreparedTransfer!.TransferId)).ToArray(), token, onePoolOnly: true);
+            (tasks[index].PreparedTransfer!.FileId, tasks[index].PreparedTransfer!.TransferId)).ToArray(), token,
+            onePoolOnly: true, uploadOnly: true);
         var allocated = candidates.Where(index => reservations.ContainsKey(tasks[index].PreparedTransfer!.TransferId)).ToList();
         await Parallel.ForEachAsync(allocated, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (index, cancellation) =>
         {
