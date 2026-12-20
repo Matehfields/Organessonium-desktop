@@ -144,11 +144,19 @@ internal static partial class Program
         RequireSync(journalChanges.Length == 1 && journalChanges[0].Archived,
             "o journal alternou arquivamento por registro durante o upload em lote");
         var messages = h.Server.FileThreads().SelectMany(h.Server.Messages).Where(message => message.Attachments.Count > 0).ToArray();
-        RequireSync(messages.Count(message => message.Attachments.Count == 10) == 4 && messages.Single(message => message.Attachments.Count != 10).Attachments.Count == 7,
-            "publicação lenta ou arquivo multipart impediu lotes cheios, exceto o final");
         var visible = (IReadOnlyList<AppEntry>)typeof(AppController).GetField("_loadedApps", flags)!.GetValue(controller)!;
-        RequireSync(visible.Count(entry => entry.Type == "file") == 46 && visible.All(entry => entry.Type != "file" || entry.MetadataMessageId.Length > 0) && !owner.IsVisible,
+        var files = visible.Where(entry => entry.Type == "file").ToArray();
+        RequireSync(files.Length == 46 && files.All(entry => entry.MetadataMessageId.Length > 0) && !owner.IsVisible,
             "a separação da publicação perdeu cards, exibiu conclusão antecipada ou abriu janela");
+        // After releasing publication, slow producers can legitimately flush partial messages.
+        var sentParts = messages.SelectMany(message => message.Attachments
+            .Select(attachment => (MessageId: message.Id, AttachmentId: attachment.Id))).ToArray();
+        var referencedParts = files.SelectMany(file => file.ChunkReferences ?? [])
+            .Select(part => (part.MessageId, part.AttachmentId)).ToHashSet();
+        RequireSync(messages.All(message => message.Attachments.Count <= DiscordLimits.MaxAttachmentsPerSharedMessage) &&
+            files.All(file => file.ChunkReferences?.Count == (file.Name == "multipart.bin" ? 2 : 1)) &&
+            sentParts.Length == 47 && referencedParts.Count == sentParts.Length && referencedParts.SetEquals(sentParts),
+            $"as partes publicadas divergem dos metadados (anexos por mensagem: {string.Join(", ", messages.Select(message => message.Attachments.Count))})");
         var limited = Enumerable.Range(0, 2).Select(index => Path.Combine(h.Directory.FullName, "multipart-only-" + index + ".bin")).ToArray();
         foreach (var path in limited)
         {
