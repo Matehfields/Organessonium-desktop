@@ -448,7 +448,7 @@ internal static partial class Program
         var state = await h.Transfers.CreateDownloadAsync(h.Entry, h.Destination);
         RamUploadBudget.SetForcedTransferMode(false);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var reservation = await RamUploadBudget.ReserveBytesAsync(400L * 1024 * 1024, timeout.Token);
+        using var reservation = await RamUploadBudget.ReserveBytesAsync(RamUploadBudget.NormalPayloadBytes - 8L * 1024 * 1024, timeout.Token);
         using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
         {
             var running = h.Run(state, cancelled.Token);

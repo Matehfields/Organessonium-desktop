@@ -655,7 +655,7 @@ internal static partial class Program
             var context = new EncryptedPayloadContext("file-security", encryption, EncryptedPayloadRoles.Original, 0);
             var original = RandomNumberGenerator.GetBytes(2048);
             var payload = cryptoA.EncryptBytes(original, context);
-            var exportPath = Path.Combine(root.FullName, "recovery.organessonium-key");
+            var exportPath = Path.Combine(root.FullName, "recovery.orgkey");
             await cryptoA.ExportCustomKeyAsync(exportPath, recoveryPassword);
 
             var exported = await File.ReadAllBytesAsync(exportPath);
@@ -670,6 +670,15 @@ internal static partial class Program
             var roundTrip = importKind == CustomKeyImportKind.PasswordProtected &&
                             CryptographicOperations.FixedTimeEquals(original, restored);
             CryptographicOperations.ZeroMemory(restored);
+
+            var oldExtension = Path.Combine(root.FullName, "previous.organessonium-key");
+            File.Copy(exportPath, oldExtension);
+            RequireSync(await cryptoB.ImportCustomKeyAsync(oldExtension, recoveryPassword) == CustomKeyImportKind.PasswordProtected,
+                "o arquivo protegido com a extensão anterior deixou de ser importado");
+            var truncatedExtension = Path.Combine(root.FullName, "previous.organessonium-ke");
+            File.Copy(exportPath, truncatedExtension);
+            RequireSync(await cryptoB.ImportCustomKeyAsync(truncatedExtension, recoveryPassword) == CustomKeyImportKind.PasswordProtected,
+                "o arquivo com a extensão truncada pelo Discord deixou de ser importado");
 
             var storeWrongPassword = new InMemoryEncryptionSecretStore();
             var wrongPasswordCrypto = new EncryptionService(new DefaultEncryptionKeyProvider(), new CustomEncryptionKeyProvider(storeWrongPassword));

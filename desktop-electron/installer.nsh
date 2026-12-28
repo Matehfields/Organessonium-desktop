@@ -7,6 +7,14 @@ Var startMenuCheckbox
 Var desktopChoice
 Var startMenuChoice
 
+!macro customInit
+  ${IfNot} ${AtLeastWin10}
+    MessageBox MB_OK|MB_ICONSTOP "O Organessônium requer Windows 10 ou posterior." /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+!macroend
+
 !macro customPageAfterChangeDir
   Page custom ShortcutOptions ShortcutOptionsLeave
   !define MUI_FINISHPAGE_RUN_NOTCHECKED

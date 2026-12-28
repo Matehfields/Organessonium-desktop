@@ -67,8 +67,8 @@ Write-Idt -Name 'EventMapping' -Columns @('Dialog_', 'Control_', 'Event', 'Attri
 
 Write-Idt -Name 'InstallUISequence' -Columns @('Action', 'Condition', 'Sequence') -Types @('s72', 'S255', 'I2') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
     @('FindRelatedProducts', '', '25'),
+    @('AppSearch', '', '50'),
     @('LaunchConditions', '', '100'),
-    @('AppSearch', '', '400'),
     @('UsePreviousInstallPath', 'PREVIOUSINSTALLPATH AND NOT INSTALLFOLDER', '410'),
     @('CostInitialize', '', '800'),
     @('FileCost', '', '900'),

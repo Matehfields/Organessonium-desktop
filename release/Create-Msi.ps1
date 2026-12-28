@@ -273,7 +273,7 @@ Write-Idt -Name 'Property' -Columns @('Property', 'Value') -Types @('s72', 'l0')
     @('DESKTOPSHORTCUT', '1'),
     @('STARTMENUSHORTCUT', '1'),
     @('DefaultUIFont', 'InstallerFont'),
-    @('SecureCustomProperties', 'INSTALLFOLDER;DESKTOPSHORTCUT;STARTMENUSHORTCUT;OLDPRODUCTS;NEWERPRODUCTFOUND')
+    @('SecureCustomProperties', 'INSTALLFOLDER;DESKTOPSHORTCUT;STARTMENUSHORTCUT;OLDPRODUCTS;NEWERPRODUCTFOUND;ORGWINDOWSBUILD')
 )
 
 Write-Idt -Name 'Directory' -Columns @('Directory', 'Directory_Parent', 'DefaultDir') -Types @('s72', 'S72', 'l255') -PrimaryKeys @('Directory') -Directory $idtDirectory -Rows $directoryRows.ToArray()
@@ -297,10 +297,12 @@ Write-Idt -Name 'Shortcut' -Columns @('Shortcut', 'Directory_', 'Name', 'Compone
 Write-Idt -Name 'Registry' -Columns @('Registry', 'Root', 'Key', 'Name', 'Value', 'Component_') -Types @('s72', 'i2', 'l255', 'L255', 'L0', 's72') -PrimaryKeys @('Registry') -Directory $idtDirectory -Rows $registryRows.ToArray()
 $registrySearchType = if ($Architecture -eq 'x86') { '2' } else { '18' }
 Write-Idt -Name 'RegLocator' -Columns @('Signature_', 'Root', 'Key', 'Name', 'Type') -Types @('s72', 'i2', 's255', 'S255', 'I2') -PrimaryKeys @('Signature_') -Directory $idtDirectory -Rows @(
-    @('PreviousInstallPath', '1', $registryKey, 'InstallLocation', $registrySearchType)
+    @('PreviousInstallPath', '1', $registryKey, 'InstallLocation', $registrySearchType),
+    @('WindowsBuildNumber', '2', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'CurrentBuildNumber', $registrySearchType)
 )
 Write-Idt -Name 'AppSearch' -Columns @('Property', 'Signature_') -Types @('s72', 's72') -PrimaryKeys @('Property', 'Signature_') -Directory $idtDirectory -Rows @(
-    @('PREVIOUSINSTALLPATH', 'PreviousInstallPath')
+    @('PREVIOUSINSTALLPATH', 'PreviousInstallPath'),
+    @('ORGWINDOWSBUILD', 'WindowsBuildNumber')
 )
 Write-Idt -Name 'Signature' -Columns @('Signature', 'FileName', 'MinVersion', 'MaxVersion', 'MinSize', 'MaxSize', 'MinDate', 'MaxDate', 'Languages') -Types @('s72', 's255', 'S20', 'S20', 'I4', 'I4', 'I4', 'I4', 'S255') -PrimaryKeys @('Signature') -Directory $idtDirectory -Rows @()
 Write-Idt -Name 'CustomAction' -Columns @('Action', 'Type', 'Source', 'Target', 'ExtendedType') -Types @('s72', 'i2', 'S72', 'S255', 'I4') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
@@ -315,14 +317,14 @@ Write-Idt -Name 'Upgrade' -Columns @('UpgradeCode', 'VersionMin', 'VersionMax', 
 )
 
 Write-Idt -Name 'LaunchCondition' -Columns @('Condition', 'Description') -Types @('s255', 'l255') -PrimaryKeys @('Condition') -Directory $idtDirectory -Rows @(
-    @('VersionNT >= 603', ('O ' + $productDisplayName + ' requer Windows 10 ou posterior.')),
+    @('Installed OR (VersionNT >= 603 AND ORGWINDOWSBUILD >= 19041)', ('O ' + $productDisplayName + ' requer Windows 10 build 19041 ou posterior.')),
     @('NOT NEWERPRODUCTFOUND', $newerVersionMessage)
 )
 
 Write-Idt -Name 'InstallExecuteSequence' -Columns @('Action', 'Condition', 'Sequence') -Types @('s72', 'S255', 'I2') -PrimaryKeys @('Action') -Directory $idtDirectory -Rows @(
     @('FindRelatedProducts', '', '25'),
+    @('AppSearch', '', '50'),
     @('LaunchConditions', '', '100'),
-    @('AppSearch', '', '400'),
     @('UsePreviousInstallPath', 'PREVIOUSINSTALLPATH AND NOT INSTALLFOLDER', '410'),
     @('ValidateProductID', '', '700'),
     @('CostInitialize', '', '800'),

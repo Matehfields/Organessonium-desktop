@@ -40,6 +40,9 @@ test('native filters preserve allowed extensions and Linux launch paths keep spa
   assert.deepEqual(filtersFromWindows('Imagem|*.jpg;*.png|Todos|*.*'), [
     { name: 'Imagem', extensions: ['jpg', 'png'] }, { name: 'Todos', extensions: ['*'] }
   ]);
+  assert.deepEqual(filtersFromWindows('Chaves|*.orgkey;*.organessonium-key;*.organessonium-ke'), [
+    { name: 'Chaves', extensions: ['orgkey', 'organessonium-key', 'organessonium-ke'] }
+  ]);
   if (process.platform !== 'win32') {
     assert.equal(startupCommand('/home/user/Organessônium 20%.AppImage'), '"/home/user/Organessônium 20%%.AppImage" --background');
     assert.throws(() => startupCommand('/home/user/new\nentry'));

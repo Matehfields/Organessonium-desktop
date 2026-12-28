@@ -1,10 +1,52 @@
 using System.Diagnostics;
+using System.Runtime.Intrinsics.X86;
+using System.Security.Cryptography;
+using Organessonium.Models;
 using Organessonium.Services;
 
 namespace Organessonium.NetworkTests;
 
 internal static partial class Program
 {
+    private static Task<TestOutcome> CompatibleHardwareDefaultsAsync()
+    {
+        const long mib = 1024 * 1024;
+        var limited = HardwareDefaults.Calculate(4, 4096 * mib, olderX86: true);
+        var modern = HardwareDefaults.Calculate(16, 32768 * mib, olderX86: false);
+        var dualCore = HardwareDefaults.Calculate(2, 8192 * mib, olderX86: false);
+        RequireSync(limited.Workers == 2 && limited.ParallelUploads == 2 && limited.PreparationWorkers == 2 && limited.TransferMemoryBytes == 384 * mib,
+            "os recursos padrão excederam o perfil de um computador com 4 GB e quatro threads sem AVX");
+        RequireSync(modern.Workers == 4 && modern.ParallelUploads == 3 && modern.PreparationWorkers == 8 && modern.TransferMemoryBytes == 512 * mib &&
+            dualCore.Workers == 2 && dualCore.TransferMemoryBytes == 512 * mib,
+            "o perfil de hardware alterou os limites normais em um computador moderno");
+
+        var settings = new AppSettings();
+        var current = HardwareDefaults.Current;
+        RequireSync(settings.UploadThreads == current.Workers && settings.DownloadThreads == current.Workers &&
+            settings.PreviewThreads == current.Workers && settings.SearchWorkers == current.Workers &&
+            settings.MaxParallelUploads == current.ParallelUploads &&
+            new WebAppSettings().NormalTransferMemoryMiB * mib == current.TransferMemoryBytes,
+            "a configuração inicial divergiu dos recursos disponíveis");
+        settings.UploadThreads = 11;
+        settings.DownloadThreads = 12;
+        RequireSync(settings.EffectiveUploadThreads == 11 && settings.EffectiveDownloadThreads == 12,
+            "a preferência já configurada foi limitada indevidamente");
+        settings.ForceDownloadParallelism = settings.ForceUploadParallelism = true;
+        RequireSync(settings.EffectiveDownloadThreads == 16 && settings.EffectiveUploadThreads == 16 &&
+            RamUploadBudget.ForcedTransferBytes == 1024 * mib, "o modo forçado foi alterado");
+
+        if (Environment.GetEnvironmentVariable("ORGANESSONIUM_TEST_RESTRICTED_CPU") == "1")
+        {
+            RequireSync(!Avx.IsSupported && !Avx2.IsSupported && !System.Runtime.Intrinsics.X86.Aes.IsSupported && !Pclmulqdq.IsSupported &&
+                !Fma.IsSupported && !Bmi1.IsSupported && !Bmi2.IsSupported && AesGcm.IsSupported,
+                "o runtime de teste não desativou as extensões ou não oferece AES-GCM");
+            RequireSync(current.Workers == 2 && current.TransferMemoryBytes == 384 * mib,
+                "o ambiente de teste restrito não reproduziu o perfil de recursos esperado");
+        }
+        Console.WriteLine($"HARDWARE_DEFAULTS cores={Environment.ProcessorCount} avx={Avx.IsSupported} managedMemory={GC.GetGCMemoryInfo().TotalAvailableMemoryBytes} workers={current.Workers} transferMiB={current.TransferMemoryBytes / mib}");
+        return Task.FromResult(TestOutcome.Pass());
+    }
+
     private static async Task<TestOutcome> TransferBudgetChangesDuringActivePartsAsync()
     {
         const long mib = 1024 * 1024;
@@ -58,9 +100,11 @@ internal static partial class Program
                 catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
             }
 
-            for (var index = 0; index < 7; index++) parts[index].Dispose();
+            var retained = (int)((RamUploadBudget.NormalPayloadBytes - 64 * mib) / partBytes);
+            var releases = parts.Count - retained;
+            for (var index = 0; index < releases - 1; index++) parts[index].Dispose();
             RequireSync(!nextPart.IsCompleted && !nextWorker.IsCompleted, "uma nova parte iniciou antes de respeitar os limites normais");
-            parts[7].Dispose();
+            parts[releases - 1].Dispose();
             using var resumedPart = await nextPart;
             for (var index = 0; index < 12; index++) workers[index].Dispose();
             RequireSync(!nextWorker.IsCompleted, "quatro workers ainda estavam ocupados após retomar o modo normal");

@@ -11,11 +11,12 @@ internal static class RamUploadBudget
     internal static readonly SemaphoreSlim Chunks = new(16 * DiscordLimits.AttachmentsPerMessage, 16 * DiscordLimits.AttachmentsPerMessage);
     internal static readonly SemaphoreSlim Preparation = new(2, 2);
     private const long ManagedAdmissionBytes = 448L * 1024 * 1024;
-    internal const long NormalTransferBytes = 512L * 1024 * 1024;
+    internal static readonly long NormalTransferBytes = HardwareDefaults.Current.TransferMemoryBytes;
     internal const long ForcedTransferBytes = 1024L * 1024 * 1024;
     private const long ScratchAndPoolBytes = 2L * DiscordLimits.AttachmentBytes + UploadChunkBufferPool.FreeBufferLimit + 16L * 1024 * 1024;
     // Leave room for deferred bodies and retries, even if forced mode is turned off while prefetched chunks are held.
-    private const long PrefetchLimit = NormalTransferBytes - ScratchAndPoolBytes - 2L * DiscordLimits.AttachmentBytes;
+    internal static long NormalPayloadBytes => NormalTransferBytes - ScratchAndPoolBytes;
+    private static readonly long PrefetchLimit = NormalPayloadBytes - 2L * DiscordLimits.AttachmentBytes;
     private static readonly object Sync = new();
     private static long _reserved;
     private static long _prefetched;

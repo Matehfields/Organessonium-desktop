@@ -90,7 +90,14 @@ jobs:
           dotnet build Organessonium/Organessonium.ElectronBackend -c Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dll = './Organessonium/Organessonium.ElectronBackend/bin/Release/net10.0/Organessonium.ElectronBackend.dll'
-          dotnet $dll --self-test
+          if ('${{ matrix.rid }}'.EndsWith('-x64')) {
+            $env:DOTNET_EnableHWIntrinsic = '0'
+            $env:DOTNET_ReadyToRun = '0'
+          }
+          try { dotnet $dll --self-test }
+          finally {
+            Remove-Item Env:DOTNET_EnableHWIntrinsic, Env:DOTNET_ReadyToRun -ErrorAction SilentlyContinue
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet $dll --verify-media-runtime
           exit $LASTEXITCODE

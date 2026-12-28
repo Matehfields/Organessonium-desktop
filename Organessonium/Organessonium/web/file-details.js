@@ -126,8 +126,9 @@ function renderFileInformation(info, loading = false) {
     const app = info.entry;
     const category = isFolderApp(app) ? 'folder' : fileType(app.name);
     const label = 'details' + category[0].toUpperCase() + category.slice(1);
+    const mimeType = info.mimeType ?? app.mimeType;
     const rows = [
-        [t('detailsType'), t(label) + (app.mimeType ? ' (' + app.mimeType + ')' : '')],
+        [t('detailsType'), t(label) + (mimeType ? ' (' + mimeType + ')' : '')],
         [t('detailsLocation'), app.path || '/'],
         [t(isFolderApp(app) ? 'detailsFolderSize' : 'detailsSize'), fmtSize(info.sizeBytes ?? app.sizeBytes)],
         [t('detailsStorage'), fmtSize(info.storageBytes)],

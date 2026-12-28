@@ -70,6 +70,9 @@ public sealed class WebAppSettings
     [JsonPropertyName("forceUploadParallelism")]
     public bool ForceUploadParallelism { get; set; }
 
+    [JsonPropertyName("normalTransferMemoryMiB")]
+    public long NormalTransferMemoryMiB => RamUploadBudget.NormalTransferBytes / (1024 * 1024);
+
     [JsonPropertyName("previewThreads")]
     public int PreviewThreads { get; set; } = 4;
 

@@ -146,7 +146,7 @@ public sealed class AppEntry
             SizeBytes = sizeBytes,
             Path = PathRules.Normalize(path),
             Type = "file",
-            MimeType = GuessMimeType(name),
+            MimeType = Services.FileMimeTypes.FromName(name),
             FileId = Guid.NewGuid().ToString("N")
         };
     }
@@ -218,29 +218,6 @@ public sealed class AppEntry
         }
     }
 
-    private static string GuessMimeType(string name)
-    {
-        if (Services.MediaFileTypes.MimeType(name) is { } mediaMime) return mediaMime;
-        return System.IO.Path.GetExtension(name).TrimStart('.').ToLowerInvariant() switch
-        {
-            "jpg" or "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "webp" => "image/webp",
-            "wbmp" => "image/vnd.wap.wbmp",
-            "mp4" or "m4v" => "video/mp4",
-            "mov" => "video/quicktime",
-            "webm" => "video/webm",
-            "mkv" => "video/x-matroska",
-            "avi" => "video/x-msvideo",
-            "3gp" => "video/3gpp",
-            "pdf" => "application/pdf",
-            "md" or "markdown" => "text/markdown",
-            "txt" => "text/plain",
-            _ => "application/octet-stream"
-        };
-    }
 }
 
 public static class PathRules

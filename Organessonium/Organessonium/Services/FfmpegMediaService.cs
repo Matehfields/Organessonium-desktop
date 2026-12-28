@@ -131,7 +131,7 @@ internal static class FfmpegMediaService
     private static IEnumerable<string> Arguments(FileInfo source, bool hardwareAcceleration, bool thumbnail, bool piped)
     {
         var args = new List<string> { "-hide_banner", "-loglevel", thumbnail ? "error" : "info", "-nostdin", "-nostats", "-progress", "pipe:2",
-            "-threads", "2", "-filter_threads", "1" };
+            "-threads", Math.Min(2, HardwareDefaults.Current.Workers).ToString(CultureInfo.InvariantCulture), "-filter_threads", "1" };
         if (hardwareAcceleration && !thumbnail) args.AddRange(["-hwaccel", "auto"]);
         args.AddRange(["-protocol_whitelist", piped ? "pipe" : "file", "-i", piped ? "pipe:0" : source.FullName,
             "-map", "0:v:0", "-sn", "-dn", "-map_metadata", "-1"]);
@@ -148,7 +148,7 @@ internal static class FfmpegMediaService
         {
             args.AddRange(["-map", "0:a:0?", "-vf",
                 "fps=30,scale=w='min(854,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
-                "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-threads", Math.Min(4, Environment.ProcessorCount).ToString(CultureInfo.InvariantCulture),
+                "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-threads", HardwareDefaults.Current.Workers.ToString(CultureInfo.InvariantCulture),
                 "-pix_fmt", "yuv420p", "-b:v", "1000k", "-maxrate", "1000k", "-bufsize", "1000k",
                 "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
                 "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",

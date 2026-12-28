@@ -8,6 +8,14 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 36
+
+- Tipos MIME conhecidos, como ZIP, RAR, 7z e documentos, são registrados nos novos uploads e identificados localmente nas informações de arquivos anteriores.
+- Chaves de recuperação passam a ser exportadas com extensão `.orgkey`, mantendo a importação da extensão anterior e o mesmo formato criptográfico.
+- Padrões de concorrência e memória consideram hardware com poucos núcleos e 4 GiB de RAM; verificações de criptografia, transferências e mídia exercitam caminhos compatíveis com CPUs antigas.
+- A receita de construção de mídia elimina os requisitos globais de AVX/SSE4a dos codecs AVS2. A correção do binário AVS2 depende de reconstrução e publicação dos ativos de mídia verificados.
+- Instaladores Windows verificam a versão mínima do sistema e o auxiliar nativo Electron utiliza baseline SSE2.
+
 ### Build 35
 
 - Downloads calculam o SHA-256 integral durante o recebimento e reutilizam os bytes da conferência de partes salvas ao retomar. A sincronização reaproveita o digest verificado.

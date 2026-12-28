@@ -24,6 +24,8 @@ internal static partial class Program
         ("embeddedMediaRuntime", EmbeddedMediaRuntimeAsync),
         ("directDownloadOutOfOrder", DirectDownloadOutOfOrderAsync),
         ("directDownloadIntegrityFromWrittenBuffers", DirectDownloadIntegrityFromWrittenBuffersAsync),
+        ("originalFileMimeTypes", OriginalFileMimeTypesAsync),
+        ("compatibleHardwareDefaults", CompatibleHardwareDefaultsAsync),
         ("directDownloadSparseRegions", DirectDownloadSparseRegionsAsync),
         ("directDownloadReusesPayloadBuffers", DirectDownloadReusesPayloadBuffersAsync),
         ("directDownloadCheckpointScheduling", DirectDownloadCheckpointSchedulingAsync),

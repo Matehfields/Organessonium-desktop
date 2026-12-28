@@ -320,7 +320,7 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
             var payload = new FileMetadata
             {
                 FileId = fileId, ThreadId = result.ThreadId, Name = transfer.FileName, SizeBytes = local.Size,
-                MimeType = transfer.MimeType, UploadedAt = DateTime.UtcNow.ToString("O"), BatchId = result.BatchId,
+                MimeType = FileMimeTypes.Resolve(transfer.FileName, transfer.MimeType), UploadedAt = DateTime.UtcNow.ToString("O"), BatchId = result.BatchId,
                 Chunks = result.HasAttachmentReferences ? null : result.ChunkMessageIds.ToList(),
                 ChunkRefs = result.ChunkReferences?.ToList(), Encryption = transfer.Encryption?.Clone(),
                 Checksums = transfer.Checksums,

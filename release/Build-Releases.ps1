@@ -207,7 +207,7 @@ function Test-MsiArtifact {
     }
 
     $expectedProductName = 'Organess' + [char]0x00F4 + 'nium'
-    $expectedLaunchDescription = 'O ' + $expectedProductName + ' requer Windows 10 ou posterior.'
+    $expectedLaunchDescription = 'O ' + $expectedProductName + ' requer Windows 10 build 19041 ou posterior.'
     $productVersion = Get-MsiScalar -Path $Path -Query "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"
     $productName = Get-MsiScalar -Path $Path -Query "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductName'"
     $allUsers = Get-MsiScalar -Path $Path -Query "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ALLUSERS'"
@@ -268,7 +268,7 @@ function Test-MsiArtifact {
     if ($cabinetStream -ne 'app.cab') {
         throw "O MSI $Architecture não contém o cabinet interno esperado."
     }
-    if ($launchCondition -ne 'VersionNT >= 603') {
+    if ($launchCondition -ne 'Installed OR (VersionNT >= 603 AND ORGWINDOWSBUILD >= 19041)') {
         throw "O MSI $Architecture não contém a condição correta para Windows 10 ou posterior."
     }
 }

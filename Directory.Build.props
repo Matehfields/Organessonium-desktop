@@ -7,6 +7,11 @@
   <Import Project="$(MSBuildThisFileDirectory)Version.props" />
 
   <PropertyGroup>
+    <!-- Keep application assemblies portable and let the JIT select CPU features.
+         Changes to AOT/ReadyToRun must include a baseline audit. -->
+    <PublishAot Condition="'$(PublishAot)' == ''">false</PublishAot>
+    <PublishReadyToRun Condition="'$(PublishReadyToRun)' == ''">false</PublishReadyToRun>
+
     <!-- SemVer público usado por pacotes e pela propriedade Version do SDK. -->
     <Version>$(OrganessoniumVersion)</Version>
     <VersionPrefix>$(OrganessoniumVersion)</VersionPrefix>

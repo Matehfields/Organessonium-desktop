@@ -7,7 +7,7 @@ namespace Organessonium.Bridge;
 public sealed partial class AppController
 {
     private Task SendVideoQualityReadyAsync(string id, string name, string quality, string url) =>
-        _bridge.CallAsync("_onVideoQualityReady", id, quality, url, quality == "480p" ? "video/mp4" : MediaMime(name),
+        _bridge.CallAsync("_onVideoQualityReady", id, quality, url, quality == "480p" ? "video/mp4" : FileMimeTypes.FromName(name),
             PreviewResourceRegistry.CachedVideoUrl(url), _previewResources.GetVideo(url)?.Length ?? 0);
 
     private Task SendVideoPlayerStatsAsync(string id, string quality)

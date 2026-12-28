@@ -35,22 +35,47 @@ internal static class EmbeddedMediaRuntime
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
             var executable = await GetExecutableAsync(timeout.Token).ConfigureAwait(false);
-            var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardError = true, RedirectStandardOutput = true };
-            foreach (var arg in new[] { "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.1", "-frames:v", "1", "-f", "null", "-" })
-                info.ArgumentList.Add(arg);
-            using var process = Process.Start(info) ?? throw new IOException("Motor de mídia indisponível.");
-            var errors = process.StandardError.ReadToEndAsync(timeout.Token);
-            var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
-            finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            await errors.ConfigureAwait(false); await output.ConfigureAwait(false);
-            return process.ExitCode == 0 ? 0 : 1;
+            await RunVerificationAsync(executable,
+                ["-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=0.1", "-frames:v", "1", "-f", "null", "-"], timeout.Token);
+            var directory = Directory.CreateTempSubdirectory("organessonium-media-check-");
+            try
+            {
+                var video = Path.Combine(directory.FullName, "software.mp4");
+                // Exercise the same essential codecs with the software paths selected.
+                await RunVerificationAsync(executable,
+                    ["-v", "error", "-cpuflags", "0", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=5:d=0.4",
+                    "-f", "lavfi", "-i", "sine=d=0.4", "-threads", "1", "-c:v", "libx264", "-x264-params", "asm=0",
+                    "-c:a", "aac", "-pix_fmt", "yuv420p", video], timeout.Token);
+                if (new FileInfo(video).Length == 0) throw new IOException("A verificação de mídia produziu um arquivo vazio.");
+                await RunVerificationAsync(executable,
+                    ["-v", "error", "-cpuflags", "0", "-hwaccel", "none", "-i", video, "-f", "null", "-"], timeout.Token);
+            }
+            finally { directory.Delete(recursive: true); }
+            return 0;
         }
         catch (Exception exception)
         {
             Console.Error.WriteLine($"Media runtime verification failed ({exception.GetType().Name}).");
             return 1;
+        }
+    }
+
+    private static async Task RunVerificationAsync(string executable, IReadOnlyList<string> arguments, CancellationToken token)
+    {
+        var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+        using var process = Process.Start(info) ?? throw new IOException("Motor de mídia indisponível.");
+        var errors = process.StandardError.ReadToEndAsync(token);
+        var output = process.StandardOutput.ReadToEndAsync(token);
+        try { await process.WaitForExitAsync(token).ConfigureAwait(false); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        var error = await errors.ConfigureAwait(false);
+        await output.ConfigureAwait(false);
+        if (process.ExitCode != 0)
+        {
+            Console.Error.WriteLine(error);
+            throw new IOException($"A verificação de mídia terminou com código {process.ExitCode}.");
         }
     }
 

@@ -1619,7 +1619,7 @@ public sealed partial class AppController : IAsyncDisposable
                 var qualities = HasVideoPreview(entry) ? new[] { "480p", "full" } : new[] { "full" };
                 await SendPreviewReadyAsync("video", name, JsonSerializer.Serialize(new
                 {
-                    src = streamUrl, mime = low ? "video/mp4" : MediaMime(name), quality = low ? "480p" : "full",
+                    src = streamUrl, mime = low ? "video/mp4" : FileMimeTypes.FromName(name), quality = low ? "480p" : "full",
                     qualities, fileId = entry.FileId, resumeSeconds = progress?.ResumeAt() ?? 0,
                     savedDuration = progress?.DurationSeconds ?? 0, preferences = _store.LoadVideoPlayerPreferences(),
                     streamBytes = _previewResources.GetVideo(streamUrl)?.Length ?? 0, originalBytes = entry.SizeBytes,
@@ -1674,7 +1674,7 @@ public sealed partial class AppController : IAsyncDisposable
                     break;
                 case "video":
                 case "audio":
-                    var url = _previewResources.Register(file, MediaMime(name));
+                    var url = _previewResources.Register(file, FileMimeTypes.FromName(name));
                     TrackPreviewUrl(threadId, type == "video" ? "full" : "default", url);
                     var qualities = type == "video" && HasVideoPreview(entry)
                         ? new[] { "480p", "full" }
@@ -1684,8 +1684,8 @@ public sealed partial class AppController : IAsyncDisposable
                         name,
                         JsonSerializer.Serialize(
                             type == "video"
-                                ? new { src = url, mime = MediaMime(name), quality = "full", qualities }
-                                : new { src = url, mime = MediaMime(name), quality = "full", qualities = new[] { "full" } },
+                                ? new { src = url, mime = FileMimeTypes.FromName(name), quality = "full", qualities }
+                                : new { src = url, mime = FileMimeTypes.FromName(name), quality = "full", qualities = new[] { "full" } },
                             JsonOptions.Web));
                     break;
             }
@@ -1775,7 +1775,14 @@ public sealed partial class AppController : IAsyncDisposable
             await _bridge.CallAsync("_onPreviewProgress", 0, "full", 0, Math.Max(0, entry.SizeBytes));
             var dir = _previewDirs.GetOrAdd(threadId, _ => CreatePreviewTempDir(threadId));
             file = await GetOrDownloadFullPreviewFileAsync(threadId, entry.Name, dir, "full");
-            var fullUrl = _previewResources.Register(file, GuessFileMime(entry.Name));
+            // Keep active document types inert in the browser preview registry.
+            var previewMime = PreviewType(entry.Name) switch
+            {
+                "image" or "video" or "audio" or "pdf" or "markdown" => FileMimeTypes.FromName(entry.Name),
+                "text" => "text/plain",
+                _ => FileMimeTypes.Unknown
+            };
+            var fullUrl = _previewResources.Register(file, previewMime);
             TrackPreviewUrl(threadId, "full", fullUrl);
         }
 
@@ -1890,7 +1897,7 @@ public sealed partial class AppController : IAsyncDisposable
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            var url = _previewResources.RegisterVideo(video, lowQuality ? "video/mp4" : MediaMime(entry.Name));
+            var url = _previewResources.RegisterVideo(video, lowQuality ? "video/mp4" : FileMimeTypes.FromName(entry.Name));
             _videoSessions[entry.RequestId + "|" + quality] = video;
             TrackPreviewUrl(entry.RequestId, quality, url);
             video.Failed += ex =>
@@ -2832,7 +2839,7 @@ public sealed partial class AppController : IAsyncDisposable
                     originalFile,
                     targetPath,
                     parentFolderId,
-                    GuessFileMime(name),
+                    FileMimeTypes.FromName(name),
                     chunkSizeBytes,
                     totalChunks,
                     cancellationToken);
@@ -2849,7 +2856,7 @@ public sealed partial class AppController : IAsyncDisposable
                 transferState.Status = TransferStatuses.Recovering;
                 transferState.SourcePath = file.FullName;
                 transferState.FileName = name;
-                transferState.MimeType = string.IsNullOrWhiteSpace(transferState.MimeType) ? GuessFileMime(name) : transferState.MimeType;
+                transferState.MimeType = FileMimeTypes.Resolve(name, transferState.MimeType);
                 transferState.SizeBytes = Math.Max(0, sourceLength);
                 transferState.TargetPath = PathRules.Normalize(string.IsNullOrWhiteSpace(transferState.TargetPath) ? targetPath : transferState.TargetPath);
                 transferState.TargetFolderId = parentFolderId;
@@ -3179,7 +3186,7 @@ public sealed partial class AppController : IAsyncDisposable
             entry.ChunkMessageIds = upload.ChunkMessageIds.ToList();
             entry.ChunkReferences = upload.ChunkReferences?.ToList();
             entry.Checksums = transferState.Checksums;
-            entry.MimeType = GuessFileMime(name);
+            entry.MimeType = FileMimeTypes.FromName(name);
             entry.PreviewMessageId = previewIds.PreviewMessageId;
             entry.VideoPreviewMessageId = previewIds.VideoPreviewMessageId;
             entry.VideoPreviewChunkMessageIds = previewIds.VideoPreviewChunkMessageIds.ToList();
@@ -4213,7 +4220,7 @@ public sealed partial class AppController : IAsyncDisposable
             throw new InvalidOperationException("Discord não retornou o anexo da imagem.");
         }
 
-        var reference = new MarkdownEncryptedImageReference(fileId, encryption, message.Id, GuessFileMime(file.Name));
+        var reference = new MarkdownEncryptedImageReference(fileId, encryption, message.Id, FileMimeTypes.FromName(file.Name));
         await _bridge.CallAsync("_onMarkdownImageReady", tabId, new { url = reference.ToUrl(), name = file.Name });
     }
 
@@ -4276,7 +4283,7 @@ public sealed partial class AppController : IAsyncDisposable
             try
             {
                 var file = await Downloader(preview: true).DownloadAndAssembleAsync(image, directory, _ => { });
-                return _previewResources.Register(file, string.IsNullOrWhiteSpace(image.MimeType) ? GuessFileMime(image.Name) : image.MimeType);
+                return _previewResources.Register(file, string.IsNullOrWhiteSpace(image.MimeType) ? FileMimeTypes.FromName(image.Name) : image.MimeType);
             }
             catch
             {
@@ -4357,7 +4364,7 @@ public sealed partial class AppController : IAsyncDisposable
         CustomEncryptionKeyProvider.ValidateRecoveryPassword(password);
 
         var selected = (await _host.PickAsync(DesktopPicker.Save, "Exportar chave de recuperação",
-            "Chave de recuperação do Organessônium|*.organessonium-key", "organessonium-recovery.organessonium-key")).FirstOrDefault();
+            "Chave de recuperação do Organessônium|*.orgkey", "organessonium-recovery.orgkey")).FirstOrDefault();
 
         if (string.IsNullOrWhiteSpace(selected))
         {
@@ -4371,7 +4378,7 @@ public sealed partial class AppController : IAsyncDisposable
     private async Task ImportCustomEncryptionKeyAsync()
     {
         var selected = (await _host.PickAsync(DesktopPicker.File, "Importar chave de recuperação",
-            "Chave de recuperação do Organessônium|*.organessonium-key")).FirstOrDefault();
+            "Chave de recuperação do Organessônium|*.orgkey;*.organessonium-key;*.organessonium-ke")).FirstOrDefault();
 
         if (string.IsNullOrWhiteSpace(selected))
         {
@@ -5239,21 +5246,6 @@ public sealed partial class AppController : IAsyncDisposable
         };
     }
 
-    private static string GuessFileMime(string name)
-    {
-        var type = PreviewType(name);
-        return type switch
-        {
-            "image" => GuessMime(name),
-            "video" or "audio" => MediaMime(name),
-            "pdf" => "application/pdf",
-            "markdown" => "text/markdown",
-            "text" => "text/plain",
-            "archive" => "application/octet-stream",
-            _ => "application/octet-stream"
-        };
-    }
-
     private static string StripExtension(string name)
     {
         var stripped = Path.GetFileNameWithoutExtension(name);
@@ -5286,27 +5278,6 @@ public sealed partial class AppController : IAsyncDisposable
     {
         var safeBase = PathRules.CleanFileName(StripExtension(name)).Replace('.', '_');
         return (string.IsNullOrWhiteSpace(safeBase) ? "preview" : safeBase) + ".mp4";
-    }
-
-    private static string MediaMime(string name)
-    {
-        if (MediaFileTypes.IsVideo(name)) return MediaFileTypes.MimeType(name)!;
-        return Path.GetExtension(name).TrimStart('.').ToLowerInvariant() switch
-        {
-            "mp4" or "m4v" => "video/mp4",
-            "webm" => "video/webm",
-            "mov" => "video/quicktime",
-            "mkv" => "video/x-matroska",
-            "avi" => "video/x-msvideo",
-            "3gp" => "video/3gpp",
-            "mp3" => "audio/mpeg",
-            "flac" => "audio/flac",
-            "wav" => "audio/wav",
-            "ogg" => "audio/ogg",
-            "aac" => "audio/aac",
-            "m4a" => "audio/mp4",
-            _ => "application/octet-stream"
-        };
     }
 
     private static Stream OpenPreviewRead(FileInfo file) =>

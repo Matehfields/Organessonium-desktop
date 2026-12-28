@@ -10,7 +10,7 @@ public sealed partial class AppController
     {
         var planned = tasks;
         var encryptionMode = _store.Load().EncryptionMode;
-        var preparation = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token };
+        var preparation = new ParallelOptions { MaxDegreeOfParallelism = HardwareDefaults.Current.PreparationWorkers, CancellationToken = token };
         await Parallel.ForEachAsync(Enumerable.Range(0, tasks.Count), preparation, async (index, cancellation) =>
         {
             var task = tasks[index];
@@ -18,7 +18,7 @@ public sealed partial class AppController
             var size = task.File.Length;
             var partBytes = Math.Min(size, EncryptionService.MaximumPlaintextPayloadBytes);
             var transfer = await _transferManager.CreateUploadAsync(task.File, task.Path, FolderIdForPath(entries, task.Path),
-                GuessFileMime(task.File.Name), partBytes, ArchiveSplitter.GetPartCount(size, EncryptionService.MaximumPlaintextPayloadBytes), cancellation, persist: false);
+                FileMimeTypes.FromName(task.File.Name), partBytes, ArchiveSplitter.GetPartCount(size, EncryptionService.MaximumPlaintextPayloadBytes), cancellation, persist: false);
             transfer.FileId = task.Replacement?.Metadata.FileId ?? Guid.NewGuid().ToString("N");
             transfer.Replacement = task.Replacement;
             transfer.Encryption = _encryption.CreateFileEncryption(encryptionMode);
@@ -56,7 +56,7 @@ public sealed partial class AppController
             (tasks[index].PreparedTransfer!.FileId, tasks[index].PreparedTransfer!.TransferId)).ToArray(), token,
             onePoolOnly: true, uploadOnly: true);
         var allocated = candidates.Where(index => reservations.ContainsKey(tasks[index].PreparedTransfer!.TransferId)).ToList();
-        await Parallel.ForEachAsync(allocated, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (index, cancellation) =>
+        await Parallel.ForEachAsync(allocated, new ParallelOptions { MaxDegreeOfParallelism = HardwareDefaults.Current.PreparationWorkers, CancellationToken = token }, async (index, cancellation) =>
         {
             var state = tasks[index].PreparedTransfer!;
             var reservation = reservations[state.TransferId];

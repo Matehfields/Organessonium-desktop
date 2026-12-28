@@ -1,3 +1,7 @@
+#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
+#error The desktop backend host must run without AVX.
+#endif
+
 #include <node_api.h>
 #include <windows.h>
 #include <cstdint>

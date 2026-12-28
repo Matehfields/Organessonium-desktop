@@ -30,7 +30,7 @@ const nonfatalMessages = [];
 let uploadConflictState = null;
 let settings = {
     accentColorMode:'system', accentColor:'#0078D4',
-    cardSize:'medium', downloadThreads:4, uploadThreads:4, forceUploadParallelism:false, previewThreads:4, maxParallelUploads:3, theme:'system', downloadPath:'', dataPath:'',
+    cardSize:'medium', downloadThreads:4, uploadThreads:4, forceUploadParallelism:false, previewThreads:4, maxParallelUploads:3, normalTransferMemoryMiB:512, theme:'system', downloadPath:'', dataPath:'',
     previewEnabled:true, generateVideoPreviews:false, videoPreviewQuality:'original', videoPrefetchChunks:1, language:'system',
     animationsEnabled:true, hardwareAcceleration:true, encryptionMode:'standard', customKeyAvailable:false,
     proxy:{ proxyMode:'automatic', proxyHost:'', proxyPort:0, proxyProtocol:'auto', proxyAuthenticationEnabled:false, proxyUsername:'', proxyPassword:'' }
@@ -209,9 +209,9 @@ const I18N = {
         recoveryPasswordRequired:'Informe a senha.', recoveryPasswordTooShort:'Use pelo menos 8 caracteres.',
         recoveryPasswordMismatch:'As senhas não coincidem.', recoveryPasswordAction:'Continuar',
         enablePreviews:'Ativar miniaturas', simultaneousPreviews:'Miniaturas simultâneas', uploads:'Uploads', simultaneousUploadFiles:'Arquivos simultâneos', simultaneousUploadParts:'Partes simultâneas',
-        forceUploadParallelism:'Forçar 16 workers (RAM até 1 GiB)', forceUploadParallelismHelp:'Aplica aos uploads em andamento e desativa o ajuste dinâmico de workers. O limite compartilhado entre uploads e downloads passa de 512 MiB para 1 GiB. Os limites do Discord continuam valendo.',
+        forceUploadParallelism:'Forçar 16 workers (RAM até 1 GiB)', forceUploadParallelismHelp:'Aplica aos uploads em andamento e desativa o ajuste dinâmico de workers. O limite compartilhado entre uploads e downloads passa de {memory} MiB para 1 GiB. Os limites do Discord continuam valendo.',
         forceDownloadParallelism:'Forçar 16 partes simultâneas',
-        forceDownloadParallelismHelp:'Aplica aos downloads em andamento e eleva o limite compartilhado de 512 MiB para 1 GiB. Ao desativar, as partes em execução terminam normalmente.',
+        forceDownloadParallelismHelp:'Aplica aos downloads em andamento e eleva o limite compartilhado de {memory} MiB para 1 GiB. Ao desativar, as partes em execução terminam normalmente.',
         uploadingItems:v => v.count === 1 ? 'Enviando 1 item' : 'Enviando ' + v.count + ' itens', startingUploads:'Iniciando uploads...', queuedUpload:'Aguardando upload', cancelUpload:'Cancelar',
         uploadsFinalizing:v => 'Finalizando uploads ' + v.done + '/' + v.total,
         uploadsComplete:v => 'Uploads concluídos ' + v.done + '/' + v.total,
@@ -405,9 +405,9 @@ const I18N = {
         recoveryPasswordRequired:'Enter the password.', recoveryPasswordTooShort:'Use at least 8 characters.',
         recoveryPasswordMismatch:'Passwords do not match.', recoveryPasswordAction:'Continue',
         enablePreviews:'Enable thumbnails', simultaneousPreviews:'Simultaneous thumbnails', uploads:'Uploads', simultaneousUploadFiles:'Simultaneous files', simultaneousUploadParts:'Simultaneous parts',
-        forceUploadParallelism:'Force 16 workers (RAM up to 1 GiB)', forceUploadParallelismHelp:'Applies to running uploads and disables dynamic worker adjustment. The shared upload and download limit rises from 512 MiB to 1 GiB. Discord limits still apply.',
+        forceUploadParallelism:'Force 16 workers (RAM up to 1 GiB)', forceUploadParallelismHelp:'Applies to running uploads and disables dynamic worker adjustment. The shared upload and download limit rises from {memory} MiB to 1 GiB. Discord limits still apply.',
         forceDownloadParallelism:'Force 16 simultaneous parts',
-        forceDownloadParallelismHelp:'Applies to running downloads and raises the shared limit from 512 MiB to 1 GiB. In-flight parts finish normally when disabled.',
+        forceDownloadParallelismHelp:'Applies to running downloads and raises the shared limit from {memory} MiB to 1 GiB. In-flight parts finish normally when disabled.',
         uploadingItems:v => v.count === 1 ? 'Uploading 1 item' : 'Uploading ' + v.count + ' items', startingUploads:'Starting uploads...', queuedUpload:'Waiting to upload', cancelUpload:'Cancel',
         uploadsFinalizing:v => 'Finalizing uploads ' + v.done + '/' + v.total,
         uploadsComplete:v => 'Uploads complete ' + v.done + '/' + v.total,
@@ -685,9 +685,9 @@ function updateFilterLabels() {
     });
 }
 
-function setText(id, key) {
+function setText(id, key, vars = {}) {
     const el = $(id);
-    if (el) el.textContent = t(key);
+    if (el) el.textContent = t(key, vars);
 }
 
 function setA11y(id, key) {
@@ -830,9 +830,9 @@ function applyI18n() {
     setText('setting-upload-files-label', 'simultaneousUploadFiles');
     setText('setting-upload-threads-label', 'simultaneousUploadParts');
     setText('setting-force-upload', 'forceUploadParallelism');
-    setText('setting-force-upload-help', 'forceUploadParallelismHelp');
+    setText('setting-force-upload-help', 'forceUploadParallelismHelp', {memory:settings.normalTransferMemoryMiB});
     setText('setting-force-download', 'forceDownloadParallelism');
-    setText('setting-force-download-help', 'forceDownloadParallelismHelp');
+    setText('setting-force-download-help', 'forceDownloadParallelismHelp', {memory:settings.normalTransferMemoryMiB});
     setText('settings-downloads-title', 'downloads');
     setText('setting-dlpath-label', 'downloadFolder');
     const windows = (window.organessoniumHost?.platform ?? 'win32') === 'win32';

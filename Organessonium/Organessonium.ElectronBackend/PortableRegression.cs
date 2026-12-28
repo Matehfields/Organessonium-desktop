@@ -50,6 +50,14 @@ internal static class PortableRegression
             }
             catch (CryptographicException) { }
 
+            var crypto = new EncryptionService(new DefaultEncryptionKeyProvider(), new CustomEncryptionKeyProvider(store));
+            var context = new EncryptedPayloadContext("portable-test", crypto.CreateFileEncryption(EncryptionModes.Standard),
+                EncryptedPayloadRoles.Original, 0, 1);
+            var sha256 = SHA256.HashData(secret);
+            var encrypted = crypto.EncryptBytes(secret, context);
+            Require(CryptographicOperations.FixedTimeEquals(SHA256.HashData(crypto.DecryptBytes(encrypted, context)), sha256),
+                "Criptografia de payload e SHA-256");
+
             if (FfmpegMediaService.Available)
             {
                 var image = "P3\n2 3\n255\n255 0 0 0 255 0\n0 0 255 255 255 255\n255 0 255 0 255 255\n"u8.ToArray();

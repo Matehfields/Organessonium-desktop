@@ -61,3 +61,18 @@ jobs:
       - name: Testes rápidos (sem mídia e sem interface)
         shell: pwsh
         run: ./tools/run-tests.ps1 -Configuration Release -SkipMedia -NoRestore -NoBuild
+
+      - name: Regressão de CPU e memória limitadas
+        shell: pwsh
+        env:
+          DOTNET_EnableHWIntrinsic: '0'
+          DOTNET_ReadyToRun: '0'
+          DOTNET_PROCESSOR_COUNT: '4'
+          DOTNET_GCHeapHardLimit: '0x100000000'
+          ORGANESSONIUM_TEST_RESTRICTED_CPU: '1'
+        run: |
+          ./tools/run-tests.ps1 -Configuration Release -SkipMedia -NoRestore -NoBuild -Filter @(
+            'compatibleHardwareDefaults', 'originalFileMimeTypes', 'metadataV1RoundTripAndErrors',
+            'encryptedPayloadTamperAndTruncation', 'customKeyRecoveryPasswordProtection',
+            'uploadSourceReadOnce', 'directDownloadIntegrityFromWrittenBuffers', 'transferBudgetChangesDuringActiveParts'
+          )

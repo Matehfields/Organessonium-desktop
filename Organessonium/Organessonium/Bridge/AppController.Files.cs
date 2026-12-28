@@ -26,7 +26,8 @@ public sealed partial class AppController
                 ? await Registry().GetFolderInformationAsync(entry.FolderId, PathRules.ChildPath(entry)) : null;
             await _bridge.CallAsync("_onFileInformation", requestId, new
             {
-                entry, sizeBytes = folder?.SizeBytes ?? entry.SizeBytes,
+                entry, mimeType = entry.Type == "file" ? FileMimeTypes.Resolve(entry.Name, entry.MimeType) : entry.MimeType,
+                sizeBytes = folder?.SizeBytes ?? entry.SizeBytes,
                 storageBytes = folder?.StorageBytes ?? FileVersioning.StorageBytes(entry),
                 fileCount = folder?.FileCount, chunkCount = entry.LogicalChunkCount
             });

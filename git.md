@@ -208,6 +208,13 @@ pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia
 Ela compila o projeto de testes, executa os testes sem interface e ignora os testes
 dependentes de mídia. É a suíte usada pela CI em pushes e pull requests.
 
+O CI também repete as regressões locais de criptografia, integridade e orçamento de
+transferências com intrínsecos gerenciados desativados, ReadyToRun desativado e
+recursos limitados. O backend Electron x64 é exercitado com a seleção de instruções
+gerenciadas restringida. A verificação do FFmpeg inclui codificação e decodificação
+por software. A matriz de homologação de Windows 10 e CPU antiga está em
+[docs/COMPATIBILIDADE-HARDWARE.md](docs/COMPATIBILIDADE-HARDWARE.md).
+
 ### 5.2 Testes de interface
 
 Alguns testes abrem janelas WebView2 ocultas ou visíveis:

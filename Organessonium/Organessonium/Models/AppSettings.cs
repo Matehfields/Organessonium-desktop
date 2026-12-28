@@ -43,12 +43,12 @@ public sealed class AppSettings
     public string Language { get; set; } = "system";
 
     [JsonPropertyName("downloadThreads")]
-    public int DownloadThreads { get; set; } = 4;
+    public int DownloadThreads { get; set; } = HardwareDefaults.Current.Workers;
     public bool ForceDownloadParallelism { get; set; }
     public int EffectiveDownloadThreads => ForceDownloadParallelism ? 16 : Math.Clamp(DownloadThreads, 1, 16);
 
     [JsonPropertyName("uploadThreads")]
-    public int UploadThreads { get; set; } = 4;
+    public int UploadThreads { get; set; } = HardwareDefaults.Current.Workers;
 
     [JsonPropertyName("forceUploadParallelism")]
     public bool ForceUploadParallelism { get; set; }
@@ -57,7 +57,7 @@ public sealed class AppSettings
     public int EffectiveUploadThreads => ForceUploadParallelism ? 16 : Math.Clamp(UploadThreads, 1, 16);
 
     [JsonPropertyName("previewThreads")]
-    public int PreviewThreads { get; set; } = 4;
+    public int PreviewThreads { get; set; } = HardwareDefaults.Current.Workers;
     internal const int MaximumPreviewThreads = 16;
 
     [JsonPropertyName("videoPrefetchChunks")]
@@ -94,13 +94,13 @@ public sealed class AppSettings
     public bool CleanupTempOnCancel { get; set; } = true;
 
     [JsonPropertyName("maxParallelUploads")]
-    public int MaxParallelUploads { get; set; } = 3;
+    public int MaxParallelUploads { get; set; } = HardwareDefaults.Current.ParallelUploads;
 
 [JsonPropertyName("maxParallelDownloads")]
     public int MaxParallelDownloads { get; set; } = 4;
 
     [JsonPropertyName("searchWorkers")]
-    public int SearchWorkers { get; set; } = 4;
+    public int SearchWorkers { get; set; } = HardwareDefaults.Current.Workers;
 
     [JsonPropertyName("encryptionMode")]
     public string EncryptionMode { get; set; } = EncryptionModes.Standard;
