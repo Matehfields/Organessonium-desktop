@@ -42,7 +42,8 @@ internal static partial class Program
         await h.Transfers.MarkDownloadChunkAsync(download, 0, corruptPart.FullName, chunkBytes);
         var stages = new List<string>();
         var output = await h.Downloader.DownloadAndAssembleAsync(cached, destination, download, h.Transfers, stages.Add);
-        RequireSync((await File.ReadAllBytesAsync(output.FullName)).SequenceEqual(bytes) && stages.Any(stage => stage.Contains("integridade")),
+        RequireSync((await File.ReadAllBytesAsync(output.FullName)).SequenceEqual(bytes) && download.DownloadSha256 == entry.Checksums!.Sha256 &&
+            !stages.Any(stage => stage.Contains("Verificando integridade")),
             "a retomada reutilizou uma parte adulterada ou não validou o arquivo");
         using (var video = await h.Downloader.OpenVideoChunksAsync(remote, false))
             RequireSync((await video.DownloadAsync(1, default)).SequenceEqual(bytes.Skip(chunkBytes).Take(chunkBytes)),

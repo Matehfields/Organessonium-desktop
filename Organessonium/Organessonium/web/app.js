@@ -73,22 +73,16 @@ let requestedFolderStatistics = new Map();
 let activeImgWrap = null; // referência ao wrap do zoom atual
 let activeVideoPlayer = null;
 let autoPlayNextVideoId = null;
-let pdfPreviewState = null;
-let pdfJsModulePromise = null;
-const pdfJsSelectableLayers = new Map();
-let pdfJsSelectionEventsBound = false;
-let pdfJsSelectionPointerDown = false;
-let pdfJsPreviousSelectionRange = null;
 let pendingVideoQualitySwitch = null;
 const transferRateStates = new Map();
 const uploadBatches = new Map();
+let uploadGroupCleanup = 0;
 const uploadTerminalStates = new Set(['done','error','cancelled']);
 const uploadFileStates = new Set(['queued','active','processing','finalizing','waiting','paused','done','error','cancelled']);
 const uploadRowHeight = 54;
 const uploadRowOverscan = 3;
 let uploadRowsFrame = 0;
 
-const PDF_DEFAULT_BATCH_SIZE = 10;
 
 const CARD_SIZES = { small:'180px', medium:'240px', large:'320px' };
 const DEFAULT_FOLDER_COLOR = '#C4C7C5';
@@ -1617,7 +1611,6 @@ function scheduleVisibleThumbnails() {
 window._onPreviewLoading = () => {
     stopVideoPlayback();
     disposeActiveImage();
-    resetPdfPreviewState();
     $('preview-zoom-controls').classList.add('hidden');
     pendingVideoQualitySwitch = null;
     if (fileType(previewAppRef?.name || '') === 'video') {
@@ -1643,7 +1636,6 @@ window._onPreviewReady = (type, name, data, requestId) => {
     if (requestId && (!previewAppRef || fileRequestId(previewAppRef) !== requestId)) return;
     if (type === 'markdown' && finishMarkdownEditor(name, data)) return;
     disposeActiveImage();
-    resetPdfPreviewState();
     const body = $('preview-body');
     body.innerHTML = '';
     $('preview-zoom-controls').classList.toggle('hidden', type !== 'image');
@@ -1768,37 +1760,21 @@ window._onPreviewReady = (type, name, data, requestId) => {
         else player.dispatchEvent(new Event('error'));
 
     } else if (type === 'pdf') {
-        const pdf = document.createElement('div');
-        pdf.className = 'preview-pdf-doc';
-        const meta = safeParseJson(data, {});
+        const meta = safeParseJson(data, {}) || {};
         const threadId = meta.threadId || fileRequestId(previewAppRef);
         if (!previewAppRef || (threadId && fileRequestId(previewAppRef) !== threadId)) return;
-        if (meta.directUrl) {
-            renderPdfJsPreview(pdf, meta, name, threadId);
-            body.appendChild(pdf);
+        if (!/^https:\/\/media\.organessonium\.local\/pdf\/[a-f0-9]{32}$/.test(meta.directUrl || '')) {
+            window._onPreviewError(t('previewErrorTitle'));
             return;
         }
-        pdf.dataset.threadId = threadId;
-        const pages = document.createElement('div');
-        pages.className = 'pdf-pages';
-        const progress = document.createElement('div');
-        progress.className = 'pdf-progress';
-        progress.textContent = meta.totalPages ? t('pdfLoaded', { current:0, total:meta.totalPages }) : t('pdfLoading');
-        pdf.appendChild(pages);
-        pdf.appendChild(progress);
+        const pdf = document.createElement('div');
+        pdf.className = 'preview-pdf-doc';
+        const viewer = document.createElement('iframe');
+        viewer.className = 'preview-pdf-frame';
+        viewer.title = name;
+        viewer.src = meta.directUrl;
+        pdf.appendChild(viewer);
         body.appendChild(pdf);
-        setupPdfScroll(pdf);
-        pdfPreviewState = {
-            threadId,
-            total: Number(meta.totalPages) || 0,
-            batchSize: Number(meta.batchSize) || PDF_DEFAULT_BATCH_SIZE,
-            nextPage: 1,
-            loaded: 0,
-            loading: false,
-            done: false
-        };
-        pdf.addEventListener('scroll', maybeLoadMorePdfPages, { passive:true });
-        requestNextPdfBatch();
 
     } else if (type === 'archive') {
         body.appendChild(renderArchivePreview(data, name));
@@ -1957,595 +1933,6 @@ window._onPreviewNotSupported = () => {
         if (previewAppRef) window.bridge.startDownload(fileRequestId(previewAppRef), previewAppRef.name);
     });
 };
-
-window._onPdfPage = (threadId, page, total, src, textLayer = []) => {
-    if (!pdfPreviewState || pdfPreviewState.threadId !== threadId) return;
-    const pdf = getActivePdfDoc(threadId);
-    if (!pdf) return;
-    const pages = pdf.querySelector('.pdf-pages');
-    if (!pages || pages.querySelector('[data-page="' + page + '"]')) return;
-    const section = document.createElement('section');
-    section.className = 'pdf-page';
-    section.dataset.page = page;
-    const img = document.createElement('img');
-    img.className = 'pdf-page-img';
-    img.alt = 'PDF page ' + page;
-    img.draggable = false;
-    img.onload = () => {
-        layoutPdfTextLayer(section);
-        maybeLoadMorePdfPages();
-    };
-    img.src = src;
-    section.appendChild(img);
-    section.appendChild(renderPdfTextLayer(textLayer));
-    const next = Array.from(pages.children).find(el => Number(el.dataset.page) > page);
-    pages.insertBefore(section, next || null);
-    pdfPreviewState.loaded = Math.max(pdfPreviewState.loaded, page);
-    updatePdfProgress();
-    layoutPdfTextLayer(section);
-};
-
-window._onPdfBatchDone = (threadId, startPage, endPage, total) => {
-    if (!pdfPreviewState || pdfPreviewState.threadId !== threadId) return;
-    pdfPreviewState.total = Number(total) || pdfPreviewState.total;
-    pdfPreviewState.loading = false;
-    pdfPreviewState.nextPage = Math.max(pdfPreviewState.nextPage, Number(endPage) + 1);
-    pdfPreviewState.done = pdfPreviewState.total > 0 && pdfPreviewState.nextPage > pdfPreviewState.total;
-    updatePdfProgress();
-    maybeLoadMorePdfPages();
-};
-
-window._onPdfBatchError = (threadId, msg) => {
-    if (!pdfPreviewState || pdfPreviewState.threadId !== threadId) return;
-    pdfPreviewState.loading = false;
-    const progress = getActivePdfDoc(threadId)?.querySelector('.pdf-progress');
-    if (progress) progress.textContent = msg || t('previewErrorTitle');
-};
-
-function resetPdfPreviewState() {
-    if (pdfPreviewState && pdfPreviewState.mode === 'pdfjs') {
-        unregisterPdfJsSelectableLayers(pdfPreviewState.pdf);
-        try { pdfPreviewState.observer?.disconnect(); } catch (_) {}
-        try { pdfPreviewState.thumbObserver?.disconnect(); } catch (_) {}
-        try { pdfPreviewState.loadingTask?.destroy(); } catch (_) {}
-        if (pdfPreviewState.scrollFrame) cancelAnimationFrame(pdfPreviewState.scrollFrame);
-    }
-    pdfPreviewState = null;
-}
-
-function getActivePdfDoc(threadId = null) {
-    const pdf = $('preview-body').querySelector('.preview-pdf-doc');
-    if (!pdf) return null;
-    if (threadId && pdf.dataset.threadId !== threadId) return null;
-    return pdf;
-}
-
-function setupPdfScroll(pdf) {
-    // Keep native Chromium/WebView2 wheel behavior; loading more pages uses the scroll event below.
-}
-
-async function ensurePdfJs() {
-    if (!pdfJsModulePromise) {
-        const baseUrl = getAppScriptBaseUrl();
-        pdfJsModulePromise = import(new URL('vendor/pdfjs/pdf.min.mjs', baseUrl).href).then(pdfjs => {
-            pdfjs.GlobalWorkerOptions.workerSrc = new URL('vendor/pdfjs/pdf.worker.min.mjs', baseUrl).href;
-            return pdfjs;
-        });
-    }
-    return pdfJsModulePromise;
-}
-
-function getAppScriptBaseUrl() {
-    const scripts = Array.from(document.scripts || []);
-    const appScript = scripts.find(script => /(^|\/)app\.js(?:[?#].*)?$/i.test(script.src || ''));
-    const source = appScript && appScript.src ? appScript.src : window.location.href;
-    return new URL('.', source).href;
-}
-
-function renderPdfJsPreview(pdf, meta, name, threadId) {
-    pdf.classList.add('preview-pdf-custom');
-    pdf.dataset.threadId = threadId;
-    pdf.innerHTML = `<aside class="pdf-sidebar" data-pdf-sidebar>
-        <div class="pdf-sidebar-head">
-            <span>${icon('view_list',16)}<strong>Páginas</strong></span>
-            <button data-pdf-sidebar-close title="${esc(t('close'))}">${icon('close',14)}</button>
-        </div>
-        <div class="pdf-thumbs" data-pdf-thumbs></div>
-    </aside>
-    <section class="pdf-main">
-        <div class="pdf-toolbar">
-            <button data-pdf-toggle-sidebar title="Páginas">${icon('view_list',16)}</button>
-            <div class="pdf-toolbar-divider"></div>
-            <button data-pdf-zoom-out title="${esc(t('zoomOut'))}">${icon('remove',16)}</button>
-            <button data-pdf-zoom-in title="${esc(t('zoomIn'))}">${icon('add',16)}</button>
-            <button data-pdf-fit title="${esc(t('fitToScreen'))}">${icon('fit_screen',16)}</button>
-            <span class="pdf-zoom-value" data-pdf-zoom>100%</span>
-            <div class="pdf-toolbar-divider"></div>
-            <label class="pdf-page-jump"><input data-pdf-page-input type="number" min="1" value="1"><span data-pdf-total>de 0</span></label>
-            <button data-pdf-rotate title="Girar">${icon('refresh',16)}</button>
-        </div>
-        <div class="pdf-viewer-scroll" data-pdf-scroll>
-            <div class="pdf-pages" data-pdf-pages></div>
-            <div class="pdf-progress" data-pdf-progress>${esc(t('pdfLoading'))}</div>
-        </div>
-    </section>`;
-
-    const state = {
-        mode:'pdfjs',
-        threadId,
-        name,
-        url:meta.directUrl,
-        pdf,
-        doc:null,
-        loadingTask:null,
-        total:0,
-        zoom:1,
-        rotation:0,
-        currentPage:1,
-        renderEpoch:0,
-        rendering:new Set(),
-        rendered:new Set(),
-        thumbRendering:new Set(),
-        thumbRendered:new Set(),
-        observer:null,
-        thumbObserver:null,
-        scrollFrame:0,
-        pagesEl:pdf.querySelector('[data-pdf-pages]'),
-        thumbsEl:pdf.querySelector('[data-pdf-thumbs]'),
-        scrollEl:pdf.querySelector('[data-pdf-scroll]'),
-        progressEl:pdf.querySelector('[data-pdf-progress]'),
-        pageInput:pdf.querySelector('[data-pdf-page-input]'),
-        totalEl:pdf.querySelector('[data-pdf-total]'),
-        zoomEl:pdf.querySelector('[data-pdf-zoom]')
-    };
-    pdfPreviewState = state;
-    setupPdfJsControls(state);
-    loadPdfJsDocument(state).catch(err => {
-        if (pdfPreviewState !== state) return;
-        if (state.progressEl) state.progressEl.textContent = err && err.message ? err.message : t('previewErrorTitle');
-    });
-}
-
-function setupPdfJsControls(state) {
-    const bind = (selector, handler) => state.pdf.querySelector(selector)?.addEventListener('click', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        handler();
-    });
-    bind('[data-pdf-toggle-sidebar]', () => state.pdf.classList.toggle('sidebar-collapsed'));
-    bind('[data-pdf-sidebar-close]', () => state.pdf.classList.add('sidebar-collapsed'));
-    bind('[data-pdf-zoom-out]', () => setPdfJsZoom(state, state.zoom - 0.12));
-    bind('[data-pdf-zoom-in]', () => setPdfJsZoom(state, state.zoom + 0.12));
-    bind('[data-pdf-fit]', () => setPdfJsZoom(state, 1));
-    bind('[data-pdf-rotate]', () => {
-        state.rotation = (state.rotation + 90) % 360;
-        rerenderPdfJsPages(state);
-    });
-    state.pageInput?.addEventListener('keydown', e => {
-        if (e.key !== 'Enter') return;
-        e.preventDefault();
-        scrollToPdfJsPage(state, Number(state.pageInput.value) || 1);
-    });
-    state.scrollEl?.addEventListener('scroll', () => {
-        if (state.scrollFrame) return;
-        state.scrollFrame = requestAnimationFrame(() => {
-            state.scrollFrame = 0;
-            updatePdfJsCurrentPage(state);
-        });
-    }, { passive:true });
-}
-
-async function loadPdfJsDocument(state) {
-    const pdfjs = await ensurePdfJs();
-    if (pdfPreviewState !== state) return;
-    state.loadingTask = pdfjs.getDocument({ url:state.url });
-    state.doc = await state.loadingTask.promise;
-    if (pdfPreviewState !== state) return;
-    state.total = state.doc.numPages || 0;
-    if (state.totalEl) state.totalEl.textContent = 'de ' + state.total;
-    if (state.pageInput) state.pageInput.max = String(state.total || 1);
-    if (state.progressEl) state.progressEl.textContent = t('pdfLoaded', { current:0, total:state.total });
-    buildPdfJsPageShells(state);
-    updatePdfJsToolbar(state);
-    observePdfJsPages(state);
-    renderPdfJsPage(state, 1);
-    renderPdfJsThumb(state, 1);
-}
-
-function buildPdfJsPageShells(state) {
-    state.pagesEl.innerHTML = '';
-    state.thumbsEl.innerHTML = '';
-    for (let page = 1; page <= state.total; page++) {
-        const section = document.createElement('section');
-        section.className = 'pdf-page pdf-page-shell';
-        section.dataset.page = page;
-        section.innerHTML = `<div class="pdf-page-loading">${icon('picture_as_pdf',28,TYPE_COLOR.pdf)}<span>${page}</span></div>`;
-        state.pagesEl.appendChild(section);
-
-        const thumb = document.createElement('button');
-        thumb.className = 'pdf-thumb';
-        thumb.dataset.page = page;
-        thumb.innerHTML = `<div class="pdf-thumb-canvas-wrap"></div><span>${page}</span>`;
-        thumb.addEventListener('click', e => {
-            e.preventDefault();
-            scrollToPdfJsPage(state, page);
-        });
-        state.thumbsEl.appendChild(thumb);
-    }
-}
-
-function observePdfJsPages(state) {
-    state.observer?.disconnect();
-    state.thumbObserver?.disconnect();
-    state.observer = new IntersectionObserver(entries => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) renderPdfJsPage(state, Number(entry.target.dataset.page));
-        });
-        updatePdfJsCurrentPage(state);
-    }, { root:state.scrollEl, rootMargin:'900px 0px', threshold:[0, .35, .7] });
-    state.pagesEl.querySelectorAll('[data-page]').forEach(page => state.observer.observe(page));
-
-    state.thumbObserver = new IntersectionObserver(entries => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) renderPdfJsThumb(state, Number(entry.target.dataset.page));
-        });
-    }, { root:state.thumbsEl, rootMargin:'700px 0px', threshold:.01 });
-    state.thumbsEl.querySelectorAll('[data-page]').forEach(thumb => state.thumbObserver.observe(thumb));
-}
-
-async function renderPdfJsPage(state, pageNumber) {
-    if (!state.doc || !pageNumber || state.rendered.has(pageNumber) || state.rendering.has(pageNumber)) return;
-    const epoch = state.renderEpoch || 0;
-    state.rendering.add(pageNumber);
-    try {
-        const page = await state.doc.getPage(pageNumber);
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0)) return;
-        const shell = state.pagesEl.querySelector('[data-page="' + pageNumber + '"]');
-        if (!shell) return;
-        const base = page.getViewport({ scale:1, rotation:state.rotation });
-        const available = Math.max(320, state.scrollEl.clientWidth - 72);
-        const scale = Math.max(0.35, Math.min(3.6, available / base.width * state.zoom));
-        const viewport = page.getViewport({ scale, rotation:state.rotation });
-        const canvas = document.createElement('canvas');
-        canvas.className = 'pdf-page-canvas';
-        await paintPdfPageToCanvas(canvas, page, viewport);
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0)) return;
-        const textLayer = document.createElement('div');
-        textLayer.className = 'pdfjs-text-layer textLayer';
-        textLayer.dataset.page = String(pageNumber);
-        unregisterPdfJsSelectableLayers(shell);
-        shell.innerHTML = '';
-        shell.style.width = viewport.width + 'px';
-        shell.style.minHeight = viewport.height + 'px';
-        shell.appendChild(canvas);
-        shell.appendChild(textLayer);
-        shell.classList.add('rendered');
-        state.rendered.add(pageNumber);
-        if (state.progressEl) state.progressEl.textContent = t('pdfLoaded', { current:Math.min(state.rendered.size, state.total), total:state.total });
-        renderPdfJsSelectableText(state, page, viewport, textLayer, epoch);
-    } catch (err) {
-        const shell = state.pagesEl.querySelector('[data-page="' + pageNumber + '"]');
-        if (shell) shell.innerHTML = `<div class="pdf-page-error">${esc(err && err.message ? err.message : t('previewErrorTitle'))}</div>`;
-    } finally {
-        state.rendering.delete(pageNumber);
-    }
-}
-
-async function renderPdfJsSelectableText(state, page, viewport, container, epoch) {
-    try {
-        const pdfjs = await ensurePdfJs();
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0) || !container.isConnected) return;
-        const textContentSource = await page.getTextContent({ includeMarkedContent:true, disableNormalization:true });
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0) || !container.isConnected) return;
-        const layer = new pdfjs.TextLayer({ textContentSource, container, viewport });
-        container._pdfTextLayer = layer;
-        await layer.render();
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0) || !container.isConnected) {
-            try { layer.cancel(); } catch (_) {}
-            return;
-        }
-        bindPdfJsSelectableLayer(container);
-        container.classList.add('ready');
-    } catch (err) {
-        console.warn('PDF text layer unavailable', err);
-        container.classList.add('unavailable');
-    }
-}
-
-function bindPdfJsSelectableLayer(layer) {
-    if (!layer || pdfJsSelectableLayers.has(layer)) return;
-    layer.tabIndex = 0;
-    const end = document.createElement('div');
-    end.className = 'endOfContent';
-    layer.appendChild(end);
-    layer.addEventListener('mousedown', () => layer.classList.add('selecting'));
-    layer.addEventListener('copy', event => {
-        const selection = document.getSelection();
-        if (!selection || selection.rangeCount === 0) return;
-        const text = selection.toString();
-        if (!text) return;
-        event.clipboardData?.setData('text/plain', text.replace(/\u0000/g, ''));
-        event.preventDefault();
-        event.stopPropagation();
-    });
-    pdfJsSelectableLayers.set(layer, end);
-    ensurePdfJsSelectionEvents();
-}
-
-function unregisterPdfJsSelectableLayers(root = null) {
-    const layers = Array.from(pdfJsSelectableLayers.keys());
-    layers.forEach(layer => {
-        if (!root || layer === root || root.contains?.(layer) || !layer.isConnected) {
-            try { layer._pdfTextLayer?.cancel(); } catch (_) {}
-            pdfJsSelectableLayers.delete(layer);
-        }
-    });
-}
-
-function ensurePdfJsSelectionEvents() {
-    if (pdfJsSelectionEventsBound) return;
-    pdfJsSelectionEventsBound = true;
-    document.addEventListener('pointerdown', () => { pdfJsSelectionPointerDown = true; });
-    document.addEventListener('pointerup', () => {
-        pdfJsSelectionPointerDown = false;
-        resetPdfJsInactiveSelections();
-    });
-    window.addEventListener('blur', () => {
-        pdfJsSelectionPointerDown = false;
-        resetPdfJsInactiveSelections();
-    });
-    document.addEventListener('keyup', () => {
-        if (!pdfJsSelectionPointerDown) resetPdfJsInactiveSelections();
-    });
-    document.addEventListener('selectionchange', syncPdfJsSelectionEnd);
-}
-
-function resetPdfJsInactiveSelections(activeLayers = new Set()) {
-    for (const [layer, end] of Array.from(pdfJsSelectableLayers.entries())) {
-        if (!layer.isConnected) {
-            pdfJsSelectableLayers.delete(layer);
-            continue;
-        }
-        if (activeLayers.has(layer)) continue;
-        layer.appendChild(end);
-        end.style.width = '';
-        end.style.height = '';
-        end.style.userSelect = '';
-        layer.classList.remove('selecting');
-    }
-}
-
-function syncPdfJsSelectionEnd() {
-    const selection = document.getSelection();
-    if (!selection || selection.rangeCount === 0) {
-        resetPdfJsInactiveSelections();
-        pdfJsPreviousSelectionRange = null;
-        return;
-    }
-    const activeLayers = new Set();
-    for (let i = 0; i < selection.rangeCount; i++) {
-        const range = selection.getRangeAt(i);
-        for (const layer of Array.from(pdfJsSelectableLayers.keys())) {
-            if (!layer.isConnected) {
-                pdfJsSelectableLayers.delete(layer);
-                continue;
-            }
-            try {
-                if (range.intersectsNode(layer)) activeLayers.add(layer);
-            } catch (_) {}
-        }
-    }
-    resetPdfJsInactiveSelections(activeLayers);
-    activeLayers.forEach(layer => layer.classList.add('selecting'));
-    if (!activeLayers.size) {
-        pdfJsPreviousSelectionRange = null;
-        return;
-    }
-    const range = selection.getRangeAt(0);
-    const modifyStart = pdfJsPreviousSelectionRange &&
-        (range.compareBoundaryPoints(Range.END_TO_END, pdfJsPreviousSelectionRange) === 0 ||
-         range.compareBoundaryPoints(Range.START_TO_END, pdfJsPreviousSelectionRange) === 0);
-    let anchor = modifyStart ? range.startContainer : range.endContainer;
-    if (anchor.nodeType === Node.TEXT_NODE) anchor = anchor.parentNode;
-    if (!anchor || !anchor.parentElement) return;
-    if (!modifyStart && range.endOffset === 0) {
-        while (anchor && !anchor.previousSibling && anchor.parentNode && !anchor.classList?.contains('textLayer')) {
-            anchor = anchor.parentNode;
-        }
-        if (anchor?.previousSibling) anchor = anchor.previousSibling;
-    }
-    const parentLayer = anchor.parentElement?.closest('.pdfjs-text-layer');
-    const end = parentLayer ? pdfJsSelectableLayers.get(parentLayer) : null;
-    if (end) {
-        end.style.width = parentLayer.style.width;
-        end.style.height = parentLayer.style.height;
-        end.style.userSelect = 'text';
-        anchor.parentElement.insertBefore(end, modifyStart ? anchor : anchor.nextSibling);
-    }
-    pdfJsPreviousSelectionRange = range.cloneRange();
-}
-
-async function renderPdfJsThumb(state, pageNumber) {
-    if (!state.doc || !pageNumber || state.thumbRendered.has(pageNumber) || state.thumbRendering.has(pageNumber)) return;
-    const epoch = state.renderEpoch || 0;
-    state.thumbRendering.add(pageNumber);
-    try {
-        const page = await state.doc.getPage(pageNumber);
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0)) return;
-        const thumb = state.thumbsEl.querySelector('[data-page="' + pageNumber + '"] .pdf-thumb-canvas-wrap');
-        if (!thumb) return;
-        const base = page.getViewport({ scale:1, rotation:state.rotation });
-        const viewport = page.getViewport({ scale:118 / base.width, rotation:state.rotation });
-        const canvas = document.createElement('canvas');
-        canvas.className = 'pdf-thumb-canvas';
-        await paintPdfPageToCanvas(canvas, page, viewport);
-        if (pdfPreviewState !== state || epoch !== (state.renderEpoch || 0)) return;
-        thumb.innerHTML = '';
-        thumb.appendChild(canvas);
-        state.thumbRendered.add(pageNumber);
-    } finally {
-        state.thumbRendering.delete(pageNumber);
-    }
-}
-
-function paintPdfPageToCanvas(canvas, page, viewport) {
-    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-    canvas.width = Math.floor(viewport.width * dpr);
-    canvas.height = Math.floor(viewport.height * dpr);
-    canvas.style.width = viewport.width + 'px';
-    canvas.style.height = viewport.height + 'px';
-    const ctx = canvas.getContext('2d', { alpha:false });
-    return page.render({ canvasContext:ctx, viewport, transform:[dpr, 0, 0, dpr, 0, 0] }).promise;
-}
-
-function setPdfJsZoom(state, zoom) {
-    state.zoom = Math.max(0.45, Math.min(2.6, Number(zoom) || 1));
-    rerenderPdfJsPages(state);
-}
-
-function rerenderPdfJsPages(state) {
-    if (!state || state.mode !== 'pdfjs') return;
-    const current = state.currentPage || 1;
-    unregisterPdfJsSelectableLayers(state.pdf);
-    state.rendered.clear();
-    state.rendering.clear();
-    state.thumbRendered.clear();
-    state.thumbRendering.clear();
-    state.renderEpoch = (state.renderEpoch || 0) + 1;
-    buildPdfJsPageShells(state);
-    observePdfJsPages(state);
-    updatePdfJsToolbar(state);
-    requestAnimationFrame(() => scrollToPdfJsPage(state, current, false));
-    renderPdfJsPage(state, current);
-    renderPdfJsThumb(state, current);
-}
-
-function scrollToPdfJsPage(state, pageNumber, smooth = true) {
-    const target = Math.max(1, Math.min(state.total || 1, Number(pageNumber) || 1));
-    const shell = state.pagesEl.querySelector('[data-page="' + target + '"]');
-    if (shell) shell.scrollIntoView({ block:'start', behavior:smooth && settings.animationsEnabled !== false ? 'smooth' : 'auto' });
-    state.currentPage = target;
-    updatePdfJsToolbar(state);
-    renderPdfJsPage(state, target);
-    renderPdfJsThumb(state, target);
-}
-
-function updatePdfJsCurrentPage(state) {
-    if (!state || !state.scrollEl || !state.pagesEl) return;
-    const center = state.scrollEl.getBoundingClientRect().top + state.scrollEl.clientHeight * .42;
-    let best = state.currentPage || 1;
-    let bestDistance = Infinity;
-    state.pagesEl.querySelectorAll('[data-page]').forEach(page => {
-        const rect = page.getBoundingClientRect();
-        const distance = Math.abs(rect.top - center);
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            best = Number(page.dataset.page) || best;
-        }
-    });
-    if (best !== state.currentPage) {
-        state.currentPage = best;
-        updatePdfJsToolbar(state);
-        renderPdfJsThumb(state, best);
-    }
-}
-
-function updatePdfJsToolbar(state) {
-    if (!state) return;
-    if (state.pageInput && document.activeElement !== state.pageInput) state.pageInput.value = String(state.currentPage || 1);
-    if (state.zoomEl) state.zoomEl.textContent = Math.round((state.zoom || 1) * 100) + '%';
-    state.thumbsEl?.querySelectorAll('.pdf-thumb').forEach(btn => {
-        btn.classList.toggle('active', Number(btn.dataset.page) === state.currentPage);
-    });
-}
-
-function renderPdfTextLayer(runs) {
-    const layer = document.createElement('div');
-    layer.className = 'pdf-text-layer';
-    (Array.isArray(runs) ? runs : []).forEach(run => {
-        if (!run || !run.text) return;
-        const span = document.createElement('span');
-        span.className = 'pdf-text-run';
-        span.textContent = run.text;
-        span.dataset.x = clampPercent(run.x);
-        span.dataset.y = clampPercent(run.y);
-        span.dataset.w = clampPercent(run.w, 100);
-        span.dataset.h = clampPercent(run.h, 100);
-        span.dataset.fs = Number(run.fs) || 0.012;
-        span.style.left = span.dataset.x + '%';
-        span.style.top = span.dataset.y + '%';
-        span.style.height = span.dataset.h + '%';
-        layer.appendChild(span);
-    });
-    return layer;
-}
-
-function layoutPdfTextLayer(section) {
-    if (!section) return;
-    const width = section.clientWidth || 1;
-    const height = section.clientHeight || 1;
-    section.querySelectorAll('.pdf-text-run').forEach(span => {
-        const ratio = Number(span.dataset.fs) || 0.012;
-        const desiredWidth = Math.max(1, width * (Number(span.dataset.w) || 0) / 100);
-        const desiredHeight = Math.max(1, height * (Number(span.dataset.h) || 0) / 100);
-        const fontSize = Math.max(5, Math.min(48, width * ratio));
-        span.style.fontSize = fontSize + 'px';
-        span.style.lineHeight = Math.max(fontSize, desiredHeight) + 'px';
-        span.style.transform = 'none';
-        span.style.width = 'auto';
-        const measured = span.scrollWidth || span.getBoundingClientRect().width || desiredWidth;
-        const scale = Math.max(0.35, Math.min(3.2, desiredWidth / Math.max(1, measured)));
-        span.style.transform = 'scaleX(' + scale.toFixed(4) + ')';
-    });
-}
-
-function layoutAllPdfTextLayers() {
-    document.querySelectorAll('.pdf-page').forEach(layoutPdfTextLayer);
-}
-
-function clampPercent(value, fallback = 0) {
-    const n = Number(value);
-    return Math.max(0, Math.min(100, Number.isFinite(n) ? n : fallback));
-}
-
-function requestNextPdfBatch() {
-    const st = pdfPreviewState;
-    if (!st || st.loading || st.done || !st.total || !window.bridge || !window.bridge.requestPdfPages) return;
-    const start = st.nextPage;
-    if (start > st.total) {
-        st.done = true;
-        updatePdfProgress();
-        return;
-    }
-    const count = Math.min(st.batchSize || PDF_DEFAULT_BATCH_SIZE, st.total - start + 1);
-    st.loading = true;
-    updatePdfProgress(start);
-    window.bridge.requestPdfPages(st.threadId, start, count);
-}
-
-function maybeLoadMorePdfPages() {
-    const st = pdfPreviewState;
-    if (!st || st.loading || st.done) return;
-    const pdf = getActivePdfDoc(st.threadId);
-    if (!pdf) return;
-    const remaining = pdf.scrollHeight - pdf.scrollTop - pdf.clientHeight;
-    const threshold = Math.max(720, pdf.clientHeight * 1.4);
-    if (remaining <= threshold) requestNextPdfBatch();
-}
-
-function updatePdfProgress(loadingPage = null) {
-    const st = pdfPreviewState;
-    if (!st) return;
-    const progress = getActivePdfDoc(st.threadId)?.querySelector('.pdf-progress');
-    if (!progress) return;
-    if (st.done) {
-        progress.textContent = t('pdfLoaded', { current:st.total, total:st.total });
-        return;
-    }
-    progress.textContent = st.loading
-        ? t('pdfProgress', { current:loadingPage || st.nextPage, total:st.total })
-        : t('pdfLoaded', { current:Math.min(st.loaded, st.total), total:st.total });
-}
 
 window._onStatus  = (m,l) => setStatus(m, l);
 window._onError   = m     => setStatus(t('errorPrefix') + m, false);
@@ -2845,8 +2232,44 @@ function removeOperation(item) {
     transferRateStates.delete(id);
     if (uploadBatches.delete(id)) scheduleUploadRows();
     item.remove();
-    if (!opsList.children.length) opsPanel.classList.add('hidden');
+    const group = $('upload-transfer-group');
+    if (group && !group.querySelector('.op-batch')) group.remove();
+    if (!operationItems().length) opsPanel.classList.add('hidden');
     refreshOpsTitle();
+}
+
+function operationItems() {
+    return Array.from(opsList.querySelectorAll('[data-operation-id]'));
+}
+
+function uploadGroup() {
+    let group = $('upload-transfer-group');
+    if (group) return group;
+    for (const [id, batch] of uploadBatches) {
+        if (!batch.item.isConnected) { uploadBatches.delete(id); transferRateStates.delete(id); }
+    }
+    group = document.createElement('section');
+    group.id = 'upload-transfer-group';
+    group.innerHTML = `<div class="upload-group-header hidden">
+        <div class="op-batch-summary"><span data-upload-count></span><button class="op-batch-cancel" type="button">${esc(t('cancelUpload'))}</button></div>
+        <div class="op-batch-track-line"><div class="op-batch-track"><span data-upload-bar></span></div><span class="op-percent" data-upload-percent>0%</span></div>
+        <div class="op-eta hidden" data-upload-eta></div></div>`;
+    group.querySelector('.op-batch-cancel').addEventListener('click', () => {
+        const ids = [...uploadBatches.values()].filter(batch => batch.item.isConnected && !uploadTerminalStates.has(batch.item.dataset.opStatus)).map(batch => batch.id);
+        if (ids.length) requestCancelUploadBatch(ids);
+    });
+    opsList.appendChild(group);
+    return group;
+}
+
+function scheduleUploadGroupCleanup() {
+    clearTimeout(uploadGroupCleanup);
+    if ([...uploadBatches.values()].some(batch => batch.item.isConnected && !uploadTerminalStates.has(batch.item.dataset.opStatus))) return;
+    uploadGroupCleanup = setTimeout(() => {
+        if ([...uploadBatches.values()].some(batch => batch.item.isConnected && !uploadTerminalStates.has(batch.item.dataset.opStatus))) return;
+        for (const batch of [...uploadBatches.values()])
+            if (batch.item.isConnected && ['done','cancelled'].includes(batch.item.dataset.opStatus)) removeOperation(batch.item);
+    }, 4500);
 }
 
 window._opsRemove = id => {
@@ -2855,7 +2278,7 @@ window._opsRemove = id => {
 };
 
 window._opsClearTransferFailure = transferId => {
-    for (const item of Array.from(opsList.children))
+    for (const item of operationItems())
         if (item.dataset.opStatus === 'error' && item.dataset.failedTransferId === transferId) removeOperation(item);
 };
 
@@ -2906,6 +2329,8 @@ window._opsUploadBatch = (id, names, sizes) => {
     const safeNames = Array.isArray(names) ? names : [];
     const existing = $('op-' + id);
     if (existing) existing.remove();
+    clearTimeout(uploadGroupCleanup);
+    const group = uploadGroup();
     const item = document.createElement('section');
     item.className = 'op-batch';
     item.id = 'op-' + id;
@@ -2930,7 +2355,7 @@ window._opsUploadBatch = (id, names, sizes) => {
     const list = item.querySelector('.op-file-list');
     const batch = {
         id, item, files, list, top:list.firstElementChild, bottom:list.lastElementChild, visible:new Map(),
-        weight:files.reduce((sum, file) => sum + file.size, 0), progress:0, completed:0, finished:0, finalizing:0
+        weight:files.reduce((sum, file) => sum + file.size, 0), progress:0, completed:0, finished:0, finalizing:0, suspended:0
     };
     uploadBatches.set(id, batch);
     list.addEventListener('click', e => {
@@ -2944,7 +2369,7 @@ window._opsUploadBatch = (id, names, sizes) => {
         paintUploadRow(batch, index, batch.visible.get(index));
         if (window.bridge?.cancelUploadFile) window.bridge.cancelUploadFile(id, index);
     });
-    opsList.appendChild(item);
+    group.appendChild(item);
     renderUploadRows(batch);
     refreshOpsTitle();
 };
@@ -3052,6 +2477,7 @@ function updateUploadFile(batch, index, status, percent, message, refresh = true
     batch.completed += Number(normalizedStatus === 'done');
     batch.finished += Number(terminal);
     batch.finalizing += Number(normalizedStatus === 'finalizing') - Number(file.status === 'finalizing');
+    batch.suspended += Number(['paused','waiting'].includes(normalizedStatus)) - Number(['paused','waiting'].includes(file.status));
     file.status = normalizedStatus;
     if (terminal) file.cancelling = false;
     if (message) file.message = message;
@@ -3098,17 +2524,16 @@ window._opsUpdate = (id, status, msg) => {
     const msgEl = $('op-msg-'+id); if (msgEl) msgEl.textContent = msg;
     if (item.classList.contains('op-batch')) {
         const batch = uploadBatches.get(id);
-        const removeBatch = () => { if (item.isConnected) removeOperation(item); };
         if (status === 'done') {
             setOpProgress(id, 100);
-            setTimeout(removeBatch, 4500);
+            scheduleUploadGroupCleanup();
         } else if (batch && ['cancelled','error','waiting'].includes(status)) {
             for (let index = 0; index < batch.files.length; index++) {
                 if (status === 'error' && batch.files[index].status !== 'queued') continue;
                 updateUploadFile(batch, index, status, -1, msg, false);
             }
             refreshBatchProgress(id);
-            if (status === 'cancelled') setTimeout(removeBatch, 4500);
+            if (status === 'cancelled' || status === 'error') scheduleUploadGroupCleanup();
         }
         refreshOpsTitle();
         return;
@@ -3154,7 +2579,7 @@ window._opsTransferFailure = (id, transferId, message) => {
     const item = $('op-' + id);
     if (!item) return;
     if (transferId) {
-        for (const other of Array.from(opsList.children))
+        for (const other of operationItems())
             if (other !== item && other.dataset.failedTransferId === transferId) removeOperation(other);
         item.dataset.failedTransferId = transferId;
     }
@@ -3308,6 +2733,10 @@ window._opsTransferMetrics = (id, direction, completedItems, totalItems, transfe
             ? Math.max(0,Number(totalItems) - completed) / completedRate : 0;
         const sampling = largeBatch && (wallSeconds < 20 || completedRate === 0 || (remaining > 0 && !logicalRate));
         const etaSeconds = sampling ? 0 : Math.max(payloadEta,publicationEta);
+        state.logicalRate = logicalRate;
+        state.completedRate = completedRate;
+        state.remaining = remaining;
+        state.etaSampling = sampling;
         etaEl.textContent = item.dataset.opStatus === 'active' && !item.dataset.batchPhase && etaSeconds > 0
             ? t('transferEta', { eta:formatTransferEta(etaSeconds) })
             : '';
@@ -3381,7 +2810,54 @@ function refreshBatchProgress(id) {
         $('op-msg-' + id).textContent = t('uploadCompletedCount', { done:completed, total });
     if (phase) $('op-eta-' + id)?.classList.add('hidden');
     setOpProgress(id, item.dataset.opStatus === 'done' || phase === 'done' ? 100 : Math.min(99, progress / weight));
+    refreshUploadGroup();
     if (titleChanged) refreshOpsTitle();
+}
+
+function refreshUploadGroup() {
+    const group = $('upload-transfer-group');
+    if (!group) return null;
+    const batches = [...uploadBatches.values()].filter(batch => batch.item.isConnected);
+    const totals = {done:0, total:0, finished:0, finalizing:0, weight:0, progress:0, speed:0};
+    let remaining = 0, logicalRate = 0, unfinished = 0, completedRate = 0, sampling = false;
+    for (const batch of batches) {
+        totals.done += batch.completed;
+        totals.total += batch.files.length;
+        totals.finished += batch.finished;
+        totals.finalizing += batch.finalizing;
+        totals.weight += batch.weight;
+        totals.progress += batch.progress;
+        const rate = transferRateStates.get(batch.id);
+        if (batchHasRate(batch)) {
+            totals.speed += rate?.speed || 0;
+            remaining += rate?.remaining || 0;
+            logicalRate += rate?.logicalRate || 0;
+            unfinished += batch.files.length - batch.finished;
+            completedRate += rate?.completedRate || 0;
+            sampling ||= !rate || !!rate.etaSampling;
+        }
+    }
+    const multiple = batches.length > 1;
+    if (group.classList.contains('multiple') !== multiple) scheduleUploadRows();
+    group.classList.toggle('multiple', multiple);
+    const header = group.querySelector('.upload-group-header');
+    header.classList.toggle('hidden', !multiple);
+    if (multiple) {
+        header.querySelector('[data-upload-count]').textContent = t('uploadCompletedCount', totals);
+        header.querySelector('.op-batch-cancel').disabled = totals.finished === totals.total;
+        const percent = totals.finished === totals.total ? 100 : Math.min(99, totals.progress / Math.max(1, totals.weight));
+        header.querySelector('[data-upload-bar]').style.width = percent + '%';
+        header.querySelector('[data-upload-percent]').textContent = Math.round(percent) + '%';
+        const seconds = sampling ? 0 : Math.max(logicalRate > 0 ? remaining / logicalRate : 0, completedRate > 0 ? unfinished / completedRate : 0);
+        const eta = header.querySelector('[data-upload-eta]');
+        eta.textContent = seconds > 0 ? t('transferEta', {eta:formatTransferEta(seconds)}) : '';
+        eta.classList.toggle('hidden', !eta.textContent);
+    }
+    return totals;
+}
+
+function batchHasRate(batch) {
+    return batch.item.dataset.opStatus === 'active' && batch.finished + batch.finalizing + batch.suspended < batch.files.length;
 }
 
 function formatTransferRate(bytesPerSecond) {
@@ -3418,7 +2894,8 @@ function opTypeTitle(type) {
 }
 
 function refreshOpsTitle() {
-    const items = Array.from(opsList.children);
+    const items = operationItems();
+    const uploadTotals = refreshUploadGroup();
     if (!items.length) {
         $('ops-title').textContent = t('transfers');
         return;
@@ -3427,7 +2904,8 @@ function refreshOpsTitle() {
     const uploads = running.filter(item => item.dataset.opType === 'upload');
     const downloads = running.filter(item => item.dataset.opType === 'download');
     const speed = rows => formatTransferRate(rows.reduce((sum, item) => sum +
-        (item.dataset.opStatus === 'active' ? (transferRateStates.get(item.dataset.operationId)?.speed || 0) : 0), 0));
+        (item.dataset.opStatus === 'active' && (!uploadBatches.has(item.dataset.operationId) || batchHasRate(uploadBatches.get(item.dataset.operationId)))
+            ? (transferRateStates.get(item.dataset.operationId)?.speed || 0) : 0), 0));
     if (uploads.length && downloads.length) {
         $('ops-title').textContent = t('simultaneousTransferRates', {upload:speed(uploads),download:speed(downloads)});
         return;
@@ -3448,6 +2926,13 @@ function refreshOpsTitle() {
     const errors = items.filter(item => item.dataset.opStatus === 'error').length;
     if (!running.length && errors) {
         $('ops-title').textContent = t('failedTransfers', {count:errors});
+        return;
+    }
+    if (uploadTotals?.total && (uploads.length || items.every(item => item.dataset.opType === 'upload'))) {
+        const values = {done:uploadTotals.done, total:uploadTotals.total, speed:formatTransferRate(uploadTotals.speed)};
+        $('ops-title').textContent = uploadTotals.done === uploadTotals.total ? t('uploadsComplete', values)
+            : uploadTotals.finalizing && uploadTotals.finished + uploadTotals.finalizing === uploadTotals.total ? t('uploadsFinalizing', values)
+            : t('sendingProgress', values);
         return;
     }
     const batch = uploads.length === 1 ? uploads[0] : items.length === 1 ? items[0] : null;
@@ -3478,7 +2963,7 @@ function refreshOpsTitle() {
 }
 
 function activeTransferIds() {
-    return Array.from(opsList.children)
+    return operationItems()
         .filter(item => ['upload', 'download', 'folder-preparation'].includes(item.dataset.opType || 'download'))
         .filter(item => !['done', 'error', 'cancelled'].includes(item.dataset.opStatus || 'active'))
         .map(item => item.dataset.operationId || (item.id && item.id.startsWith('op-') ? item.id.slice(3) : ''))
@@ -3486,9 +2971,14 @@ function activeTransferIds() {
 }
 
 function requestCancelUploadBatch(id) {
-    askConfirm(t('cancelTransfersTitle'), t('cancelTransfersMessage', { count:1 }), () => {
+    const ids = Array.isArray(id) ? id : [id];
+    const count = ids.reduce((sum, key) => {
+        const batch = uploadBatches.get(key);
+        return sum + (batch ? batch.files.length - batch.finished : 1);
+    }, 0);
+    askConfirm(t('cancelTransfersTitle'), t('cancelTransfersMessage', { count }), () => {
         setStatus(t('transfersCancelled'), true);
-        if (window.bridge && window.bridge.cancelTransfers) window.bridge.cancelTransfers(JSON.stringify([id]));
+        if (window.bridge && window.bridge.cancelTransfers) window.bridge.cancelTransfers(JSON.stringify(ids));
     }, 'cancelTransfers');
 }
 
@@ -3518,7 +3008,6 @@ document.addEventListener('DOMContentLoaded', () => {
     restoreSidebarState();
     syncMotionPreference();
     window.addEventListener('resize', () => {
-        layoutAllPdfTextLayers();
         scheduleNativeTitleBarDragRegion();
     });
     applyI18n();
@@ -6171,7 +5660,6 @@ function closePreview() {
     window.bridge.setPreviewVisible?.(false);
     stopVideoPlayback();
     disposeActiveImage();
-    resetPdfPreviewState();
     pendingVideoQualitySwitch = null;
     pendingVideoMemoryRecovery = null;
     autoPlayNextVideoId = null;
@@ -7987,7 +7475,7 @@ function toggleSelection(app) {
 function canUseGlobalShortcut(e) {
     const target = e.target || document.activeElement;
     if (target && target.id === 'search-input' && !target.value && !$('main-area').classList.contains('hidden')) return true;
-    return !target || !target.closest('input,textarea,select,[contenteditable="true"],.markdown-editor-page,.markdown-raw-editor,.preview-pdf-doc,.pdfjs-text-layer');
+    return !target || !target.closest('input,textarea,select,[contenteditable="true"],.markdown-editor-page,.markdown-raw-editor,.preview-pdf-doc');
 }
 function selectableAppsInCurrentView() {
     const source = appsForActiveView();

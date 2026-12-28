@@ -1,4 +1,5 @@
 using Microsoft.Web.WebView2.Core;
+using Organessonium.Bridge;
 using Organessonium.Services;
 using System.Diagnostics;
 using System.Text.Json;
@@ -146,6 +147,42 @@ internal static partial class Program
                 """);
             await Check("window.__discarded.length===1&&window.__discarded[0].join('/')==='failed/saved-failure'", "o botão da falha não solicitou a remoção confirmada");
             await view.ExecuteScriptAsync("['failed','receiving','sending','move-ui','rename-ui'].forEach(window._opsRemove);");
+            await view.ExecuteScriptAsync("""
+                window._opsUploadBatch('before-append',['completed.bin','paused.bin'],[1024,1024]);
+                window._opsUploadFileProgress('before-append',0,'done',100,'Concluído');
+                window._opsUploadFileProgress('before-append',1,'paused',50,'Pausado');
+                window._opsUploadBatch('after-append',['new.bin'],[10*1024**2]);
+                window._opsTransferMetrics('after-append','upload',0,1,0,10*1024**2,0,0);
+                window._opsUploadFileProgress('after-append',0,'active',40,'Enviando');
+                window._opsTransferMetrics('after-append','upload',0,1,4*1024**2,10*1024**2,2,4*1024**2);
+                """);
+            await Check("""
+                (() => {const group=$('upload-transfer-group');return group.querySelectorAll('.op-batch').length===2 &&
+                    [...group.querySelectorAll('.op-batch-summary')].filter(summary=>getComputedStyle(summary).display!=='none').length===1 &&
+                    group.querySelector('[data-upload-count]').textContent==='1/3 concluídos' &&
+                    $('ops-title').textContent.startsWith('Enviando 1/3 (2') && $('ops-title').textContent.includes('MB/s');})()
+                """, "um novo envio separou a lista ou apagou a velocidade do upload");
+            await view.ExecuteScriptAsync("['before-append','after-append'].forEach(window._opsRemove);");
+            using (var browserControl = new Microsoft.Web.WebView2.Wpf.WebView2())
+            {
+                var settingsStore = new SettingsStore(directory.CreateSubdirectory("close-data"));
+                var bridge = new WebMessageBridge(browserControl, async script => { await view.ExecuteScriptAsync(script); });
+                await using var app = new AppController(new System.Windows.Window(), settingsStore, bridge, _ => Task.CompletedTask);
+                const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                typeof(AppController).GetMethod("BeginTransferOperation", flags)!.Invoke(app, ["tray-transfer"]);
+                try
+                {
+                    RequireSync(await app.ConfirmCloseAsync(true).WaitAsync(TimeSpan.FromSeconds(2)) && app.HasTransfersInProgress,
+                        "fechar para a bandeja bloqueou ou interrompeu uma transferência ativa");
+                    await Check("$('confirm-overlay').classList.contains('hidden')", "fechar para a bandeja exibiu a confirmação");
+                    var closing = app.ConfirmCloseAsync(false);
+                    await Check("!$('confirm-overlay').classList.contains('hidden')", "o encerramento real perdeu a confirmação");
+                    await app.HandleJsonMessageAsync(JsonSerializer.Serialize(new { method = "resolveAppClose", args = new[] { false } }));
+                    RequireSync(!await closing.WaitAsync(TimeSpan.FromSeconds(2)), "cancelar a confirmação permitiu encerrar");
+                    await view.ExecuteScriptAsync("hideConfirm()");
+                }
+                finally { typeof(AppController).GetMethod("EndTransferOperation", flags)!.Invoke(app, ["tray-transfer"]); }
+            }
             await view.ExecuteScriptAsync("window.__pauseCalls=[];window.bridge.toggleTransferPause=(...args)=>window.__pauseCalls.push(args);window._opsUploadBatch('pause-ui',['foto.jpg']);document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').click();window._opsUploadFileProgress('pause-ui',0,'paused',55,'Pausado');window._opsAdd('download-ui','download','foto.jpg');window._opsUpdate('download-ui','paused','Pausado');");
             await Check("window.__pauseCalls.length===1&&document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').textContent==='play_arrow'&&document.querySelector('#op-download-ui .transfer-pause-toggle').textContent==='play_arrow'&&document.querySelector('#op-file-pause-ui-0 .transfer-pause-toggle').getAttribute('aria-label').includes('Retomar')", "o controle no ícone não pausou ou não exibiu a retomada");
             await view.ExecuteScriptAsync("window._opsTransferResumed('pause-ui',0)");

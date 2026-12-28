@@ -282,6 +282,7 @@ internal sealed class Program(HostContext context)
         try
         {
             var background = !exit && _store.Load().CloseToTray;
+            if (!background && _controller.HasTransfersInProgress) Send(new { kind = "show" });
             if (!await _controller.ConfirmCloseAsync(background)) return;
             if (background) Send(new { kind = "hide" });
             else _stopped.TrySetResult();

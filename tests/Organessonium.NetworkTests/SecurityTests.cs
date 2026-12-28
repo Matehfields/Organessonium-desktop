@@ -148,11 +148,27 @@ internal static partial class Program
             using var resources = new PreviewResourceRegistry();
             using var adapter = new WebView2PreviewAdapter(view, resources);
             adapter.Attach();
-            var document = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
-                           "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n" +
-                           "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources <<>> >>\nendobj\n" +
-                           "trailer\n<< /Root 1 0 R >>\n%%EOF";
-            var url = resources.RegisterBytes(Encoding.ASCII.GetBytes(document), "application/pdf");
+            var stream = "0.8 0.1 0.6 rg\n20 20 160 160 re f\n";
+            var objects = new[] { "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources <<>> /Contents 4 0 R >>",
+                $"<< /Length {stream.Length} >>\nstream\n{stream}endstream" };
+            var document = new StringBuilder("%PDF-1.4\n");
+            var offsets = new List<int>();
+            foreach (var item in objects)
+            {
+                offsets.Add(document.Length);
+                document.Append($"{offsets.Count} 0 obj\n{item}\nendobj\n");
+            }
+            var xref = document.Length;
+            document.Append("xref\n0 5\n0000000000 65535 f \n");
+            foreach (var offset in offsets) document.Append($"{offset:D10} 00000 n \n");
+            document.Append($"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+            var url = resources.RegisterBytes(Encoding.ASCII.GetBytes(document.ToString()), "application/pdf");
+            view.FrameNavigationStarting += (_, e) => { e.Cancel = !resources.IsPdfResource(e.Uri); };
+            var imageUrl = resources.RegisterBytes([1, 2, 3], "image/png");
+            RequireSync(resources.IsPdfResource(url) && !resources.IsPdfResource(imageUrl.Replace("/preview/", "/pdf/")) &&
+                (await resources.OpenAsync(url.Replace("/pdf/", "/preview/"), "GET", null)).Status == 404,
+                "a navegação de PDF aceitou um tipo de recurso diferente");
             var loaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             view.NavigationCompleted += (_, e) => { if (e.IsSuccess) loaded.TrySetResult(); };
             view.Navigate("https://organessonium.local/index.html");
@@ -176,14 +192,23 @@ internal static partial class Program
                 "window._onAppsLoaded([window.__pdf]);window.bridge.requestPreview=(id,name)=>" +
                 "window._onPreviewReady('pdf',name,JSON.stringify({threadId:id,directUrl:" + JsonSerializer.Serialize(url) + "}),id);" +
                 "openPreview(window.__pdf);");
-            for (var attempt = 0; attempt < 100; attempt++)
+            for (var attempt = 0; attempt < 40; attempt++)
             {
-                if (await view.ExecuteScriptAsync("pdfPreviewState?.total===1&&pdfPreviewState.rendered.has(1)") == "true")
-                    return TestOutcome.Pass();
-                await Task.Delay(100);
+                await Task.Delay(250);
+                if (await view.ExecuteScriptAsync("document.querySelector('.preview-pdf-frame')?.src===" + JsonSerializer.Serialize(url)) != "true") continue;
+                using var capture = new MemoryStream();
+                await view.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, capture);
+                capture.Position = 0;
+                var frame = System.Windows.Media.Imaging.BitmapFrame.Create(capture);
+                var bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+                var pixels = new byte[bitmap.PixelWidth * bitmap.PixelHeight * 4];
+                bitmap.CopyPixels(pixels, bitmap.PixelWidth * 4, 0);
+                var painted = 0;
+                for (var i = 0; i < pixels.Length; i += 4)
+                    if (pixels[i] is >= 145 and <= 160 && pixels[i + 1] is >= 20 and <= 34 && pixels[i + 2] is >= 195 and <= 213) painted++;
+                if (painted > 1000) return TestOutcome.Pass();
             }
-            var state = await view.ExecuteScriptAsync("JSON.stringify({total:pdfPreviewState?.total,progress:pdfPreviewState?.progressEl?.textContent})");
-            return TestOutcome.Fail("a prévia do PDF não renderizou: " + state);
+            return TestOutcome.Fail("o visualizador nativo não exibiu o conteúdo colorido do PDF local");
         }
         finally
         {

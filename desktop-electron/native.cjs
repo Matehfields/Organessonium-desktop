@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
-const { isFrameBlob, isAppPage } = require('./protocol.cjs');
+const { isFrameBlob, isAppPage, isPdfUrl } = require('./protocol.cjs');
 
 async function dataKey(profile) {
   if (process.platform === 'win32') return null;
@@ -112,6 +112,10 @@ function nativeActions(window, browserSession) {
   let frame;
   const contents = window.webContents;
   browserSession.on('will-download', (event, item, source) => {
+    if (source === contents && isPdfUrl(item.getURL()) && item.getMimeType() === 'application/pdf') {
+      item.setSaveDialogOptions({ defaultPath: 'Documento.pdf', filters: [{ name: 'PDF', extensions: ['pdf'] }] });
+      return;
+    }
     if (source !== contents || !frame || frame.expires < Date.now() || item.getURL() !== frame.url ||
         item.getMimeType() !== 'image/png') { event.preventDefault(); return; }
     frame = null;

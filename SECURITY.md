@@ -69,8 +69,8 @@ tratado com autorização e coordenação.
   WebView2, no navegador do sistema.
 - As páginas usam CSP restritiva. Markdown e o editor permitem apenas links `http`, `https`
   e `mailto`, imagens `http`, `https` e os esquemas internos de prévia, e removem scripts,
-  eventos e estilos não permitidos. A leitura de PDFs usa o host virtual de mídia e o
-  worker local do PDF.js.
+  eventos e estilos não permitidos. O visualizador nativo de PDF recebe somente URLs
+  de PDF registradas no host virtual de mídia, sem acesso à ponte de comandos do aplicativo.
 - Sair da conta remove as credenciais do banco, dos INIs reconhecidos e os dados locais associados ao login.
 
 ## Assinatura digital

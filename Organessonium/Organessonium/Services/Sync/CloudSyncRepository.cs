@@ -14,6 +14,8 @@ internal static class SyncJson
     { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true };
 }
 
+public sealed record VerifiedSyncDownload(FileInfo File, string Sha256);
+
 public interface ICloudSyncRepository
 {
     Task<SyncCloudSnapshot> ReadAsync(SyncFolderBinding folder, CancellationToken token);
@@ -21,7 +23,7 @@ public interface ICloudSyncRepository
         CancellationToken token, Action<SyncTransferProgress> progress);
     Task<SyncRevision> CommitAsync(SyncFolderBinding folder, SyncRevision revision,
         IReadOnlyList<string> expectedHeads, CancellationToken token);
-    Task<FileInfo> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
+    Task<VerifiedSyncDownload> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
         CancellationToken token, Action<SyncTransferProgress> progress);
 }
 
@@ -337,7 +339,7 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
         }
     }
 
-    public async Task<FileInfo> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
+    public async Task<VerifiedSyncDownload> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
         CancellationToken token, Action<SyncTransferProgress> progress)
     {
         var payload = revision.Payload ?? throw new InvalidDataException("Revisão sem payload.");
@@ -361,7 +363,7 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
             };
             var file = await downloader.DownloadAndAssembleAsync(entry, cache, transfer, _transfers, _ => { }, token,
                 p => progress(new(transfer.TransferId, revision.RelativePath, "download", p.Percent, "downloading")));
-            if (file.Length != revision.SizeBytes || await HashAsync(file.FullName, token) != revision.Hash)
+            if (file.Length != revision.SizeBytes || transfer.DownloadSha256 != revision.Hash)
                 throw new InvalidDataException("O download não passou na validação de tamanho/SHA-256.");
             var candidate = new FileInfo(Path.Combine(staging.FullName, "content"));
             if (!string.Equals(Path.GetPathRoot(file.FullName), Path.GetPathRoot(candidate.FullName), StringComparison.OrdinalIgnoreCase))
@@ -369,7 +371,7 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
             File.Move(file.FullName, candidate.FullName, overwrite: false);
             await _transfers.CompleteAsync(transfer, _settings.KeepTransferHistory, token);
             progress(new(transfer.TransferId, revision.RelativePath, "download", 100, "completed"));
-            return candidate;
+            return new VerifiedSyncDownload(candidate, transfer.DownloadSha256!);
         }
         catch (Exception ex)
         {

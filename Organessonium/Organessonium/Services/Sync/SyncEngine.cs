@@ -359,8 +359,9 @@ public sealed class SyncEngine : IAsyncDisposable
         var temporary = Directory.CreateDirectory(Path.Combine(folder.LocalPath, ".organessonium-sync-" + Guid.NewGuid().ToString("N")));
         try
         {
-            var downloaded = await _cloud.DownloadAsync(folder, head, temporary, token, p => Progress?.Invoke(p));
-            if (downloaded.Length != head.SizeBytes || await CloudSyncRepository.HashAsync(downloaded.FullName, token) != head.Hash)
+            var verified = await _cloud.DownloadAsync(folder, head, temporary, token, p => Progress?.Invoke(p));
+            var downloaded = verified.File;
+            if (downloaded.Length != head.SizeBytes || verified.Sha256 != head.Hash)
                 throw new InvalidDataException("O arquivo remoto não passou na validação.");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             SyncPaths.Resolve(folder.LocalPath, path);

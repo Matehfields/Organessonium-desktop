@@ -5,7 +5,7 @@ import { build, Platform, Arch } from 'electron-builder';
 
 const project = import.meta.dirname;
 const root = path.resolve(project, '..');
-const targets = { win32: [Platform.WINDOWS, 'win', 'nsis'], linux: [Platform.LINUX, 'linux', 'AppImage', 'deb'],
+const targets = { win32: [Platform.WINDOWS, 'win', 'nsis'], linux: [Platform.LINUX, 'linux', 'AppImage', 'deb', 'rpm', 'pacman', 'tar.gz'],
   darwin: [Platform.MAC, 'osx', 'dmg'] };
 const [platform, identifier, ...formats] = targets[process.platform] ?? [];
 if (!platform || !['arm64', 'x64'].includes(process.arch)) throw new Error('Sistema ou arquitetura sem pacote Electron.');
@@ -36,10 +36,11 @@ if (process.platform === 'win32') {
 }
 
 const directoryOnly = process.argv.includes('--dir');
+const artifactBase = `Organessonium-Electron-${version}-build.${buildNumber}-${rid}`;
 const config = {
   appId: 'com.matehfields.organessonium.electron', productName: 'Organessônium', executableName: 'organessonium',
   buildVersion: `${version}.${buildNumber}`, extraMetadata: { version },
-  artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}.\${ext}`,
+  artifactName: `${artifactBase}.\${ext}`,
   directories: { output: path.join(output, 'dist') },
   npmRebuild: false,
   files: ['main.cjs', 'preload.cjs', 'native.cjs', 'protocol.cjs', 'package.json'],
@@ -52,17 +53,29 @@ const config = {
   nsis: { oneClick: false, allowToChangeInstallationDirectory: true, runAfterFinish: true,
     createDesktopShortcut: false, createStartMenuShortcut: false,
     include: path.join(project, 'installer.nsh'), shortcutName: 'Organessônium',
-    artifactName: `Organessonium-Electron-${version}-build.${buildNumber}-${rid}-setup.\${ext}` },
+    artifactName: `${artifactBase}-setup.\${ext}` },
   linux: { icon: 'icon.png', syncDesktopName: true, category: 'Utility', synopsis: 'Biblioteca de arquivos do Organessônium',
     maintainer: 'Organessônium Desktop <noreply@github.com>' },
   deb: { fpm: ['--conflicts', 'organessonium-electron', '--replaces', 'organessonium-electron'],
     depends: ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0',
     'libuuid1', 'libsecret-1-0', 'ffmpeg', 'p7zip-full'] },
+  rpm: { depends: ['(gtk3 or libgtk-3-0)', '(libnotify or libnotify4)', '(nss or mozilla-nss)',
+    '(libXScrnSaver or libXss1)', '(libXtst or libXtst6)', 'xdg-utils', 'at-spi2-core',
+    '(libuuid or libuuid1)', '(libsecret or libsecret-1-0)'] },
+  pacman: { artifactName: `${artifactBase}.pkg.tar.xz`, compression: 'xz',
+    depends: ['gtk3', 'nss', 'libxss', 'libxtst', 'xdg-utils', 'at-spi2-core', 'libnotify', 'libsecret',
+      'util-linux-libs', 'alsa-lib', 'ffmpeg', '7zip'] },
   mac: { icon: 'icon.png', category: 'public.app-category.productivity', identity: '-', hardenedRuntime: false, notarize: false }
 };
 
 const artifacts = await build({ projectDir: project, config, publish: 'never',
   targets: platform.createTarget(directoryOnly ? ['dir'] : formats, Arch[process.arch]) });
-if (!directoryOnly && !artifacts.some(file => /\.(exe|dmg|AppImage|deb)$/.test(file)))
-  throw new Error('Nenhum instalador foi gerado.');
+if (!directoryOnly) {
+  const suffixes = process.platform === 'linux' ? ['.AppImage', '.deb', '.rpm', '.pkg.tar.xz', '.tar.gz'] :
+    process.platform === 'win32' ? ['-setup.exe'] : ['.dmg'];
+  const names = new Set(artifacts.map(file => path.basename(file)));
+  for (const suffix of suffixes) {
+    if (!names.has(artifactBase + suffix)) throw new Error(`Pacote ausente: ${artifactBase}${suffix}`);
+  }
+}
 writeFileSync(path.join(output, 'version.txt'), `${version}+build.${buildNumber}\n`);

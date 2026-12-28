@@ -241,13 +241,14 @@ internal static partial class Program
             _revisions.Add(revision);
             return Task.FromResult(revision);
         }
-        public async Task<FileInfo> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
+        public async Task<VerifiedSyncDownload> DownloadAsync(SyncFolderBinding folder, SyncRevision revision, DirectoryInfo staging,
             CancellationToken token, Action<SyncTransferProgress> progress)
         {
             var path = Path.Combine(staging.FullName, "content");
             if (CancelDownload) { await File.WriteAllTextAsync(path, "parcial", token); throw new IOException("download interrompido"); }
-            await File.WriteAllBytesAsync(path, CorruptDownload ? "corrompido"u8.ToArray() : _payloads[revision.Payload!.ThreadId], token);
-            return new FileInfo(path);
+            var bytes = CorruptDownload ? "corrompido"u8.ToArray() : _payloads[revision.Payload!.ThreadId];
+            await File.WriteAllBytesAsync(path, bytes, token);
+            return new VerifiedSyncDownload(new FileInfo(path), Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
         }
     }
 }

@@ -82,7 +82,8 @@ internal sealed class PartialDownloadFile : IDisposable
     private static extern bool GetOverlappedResult(SafeFileHandle file, ref NativeOverlapped overlapped,
         out uint transferred, [MarshalAs(UnmanagedType.Bool)] bool wait);
 
-    internal async Task<bool> MatchesAsync(DownloadRegion region, string? digest, CancellationToken token, Action<int>? progress = null)
+    internal async Task<bool> MatchesAsync(DownloadRegion region, string? digest, CancellationToken token,
+        Action<int>? progress = null, IncrementalHash? whole = null)
     {
         if (!IsDigest(digest) || Length < checked(region.Offset + region.Length)) return false;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -94,6 +95,7 @@ internal sealed class PartialDownloadFile : IDisposable
                 var count = await RandomAccess.ReadAsync(_handle!, buffer.AsMemory(0, (int)Math.Min(buffer.Length, region.Length - read)), region.Offset + read, token);
                 if (count == 0) return false;
                 hash.AppendData(buffer, 0, count); read += count;
+                whole?.AppendData(buffer, 0, count);
                 progress?.Invoke(count);
             }
             return Convert.ToHexStringLower(hash.GetHashAndReset()) == digest;
@@ -101,32 +103,19 @@ internal sealed class PartialDownloadFile : IDisposable
         finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
-    internal async Task<(string Digest, List<int> Invalid)> VerifyAsync(IReadOnlyList<TransferChunkState> chunks,
-        PayloadChecksums? checksums, Action<long>? progress, CancellationToken token)
+    internal async Task<bool> ReadRegionAsync(DownloadRegion region, Memory<byte> buffer, CancellationToken token, Action<int>? progress = null)
     {
-        using var whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        using var chunk = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var invalid = new List<int>();
-        var buffer = new byte[1024 * 1024];
-        long verified = 0;
-        try
+        if (buffer.Length != region.Length || Length < checked(region.Offset + region.Length)) return false;
+        var read = 0;
+        while (read < buffer.Length)
         {
-            foreach (var region in Layout.Regions)
-            {
-                long read = 0;
-                while (read < region.Length)
-                {
-                    var count = await RandomAccess.ReadAsync(_handle!, buffer.AsMemory(0, (int)Math.Min(buffer.Length, region.Length - read)), region.Offset + read, token);
-                    if (count == 0) break;
-                    whole.AppendData(buffer, 0, count); chunk.AppendData(buffer, 0, count);
-                    read += count; verified += count; progress?.Invoke(verified);
-                }
-                var digest = Convert.ToHexStringLower(chunk.GetHashAndReset());
-                if (read != region.Length || digest != (checksums?.Chunks[region.Index] ?? chunks[region.Index].Sha256)) invalid.Add(region.Index);
-            }
-            return (Convert.ToHexStringLower(whole.GetHashAndReset()), invalid);
+            var count = await RandomAccess.ReadAsync(_handle!, buffer.Slice(read, Math.Min(1024 * 1024, buffer.Length - read)),
+                region.Offset + read, token);
+            if (count == 0) return false;
+            read += count;
+            progress?.Invoke(count);
         }
-        finally { CryptographicOperations.ZeroMemory(buffer); }
+        return true;
     }
 
     internal static bool IsDigest(string? digest) => digest is { Length: 64 } && digest.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');

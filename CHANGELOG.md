@@ -8,6 +8,14 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 35
+
+- Downloads calculam o SHA-256 integral durante o recebimento e reutilizam os bytes da conferência de partes salvas ao retomar. A sincronização reaproveita o digest verificado.
+- Uploads adicionados durante uma transferência compartilham os limites de concorrência e uma lista com progresso e velocidade agregados.
+- Fechar para a área de notificação mantém as transferências sem solicitar confirmação; sair do aplicativo exige confirmação quando há transferências.
+- A prévia de PDF usa o visualizador nativo do WebView2 ou Electron.
+- A distribuição Linux inclui RPM, Pacman e tar.gz além de DEB e AppImage.
+
 ### Build 34
 
 - Uploads calculam o SHA-256 completo e os checksums dos chunks durante a leitura dos bytes enviados, com preparação sequencial da origem e memória limitada. Elimina a varredura integral paralela que competia com os envios em HDDs.

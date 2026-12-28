@@ -181,6 +181,9 @@ if ($IncludeElectron) {
         "$prefix-win-x64-setup.exe",
         "$prefix-linux-x64.AppImage",
         "$prefix-linux-x64.deb",
+        "$prefix-linux-x64.rpm",
+        "$prefix-linux-x64.pkg.tar.xz",
+        "$prefix-linux-x64.tar.gz",
         "$prefix-osx-arm64.dmg",
         "$prefix-osx-x64.dmg"
     ) + @('win-x64', 'linux-x64', 'osx-arm64', 'osx-x64' | ForEach-Object { "SHA256SUMS-Electron-$_.txt" })

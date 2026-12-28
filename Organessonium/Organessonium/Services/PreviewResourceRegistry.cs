@@ -27,10 +27,12 @@ public sealed class PreviewResourceRegistry : IDisposable
     {
         var id = Guid.NewGuid().ToString("N");
         _resources[id] = resource;
-        return $"https://{Host}/preview/{id}";
+        var path = resource.Mime == "application/pdf" ? "pdf" : "preview";
+        return $"https://{Host}/{path}/{id}";
     }
     public FileInfo? GetFileFromUrl(string? url) => Find(url)?.File;
     public VideoStreamSession? GetVideo(string? url) => Find(url)?.Video;
+    public bool IsPdfResource(string? url) => IsPdfUrl(url) && Find(url)?.Mime == "application/pdf";
 
     public async Task<PreviewResourceResponse> OpenAsync(string url, string method, string? range)
     {
@@ -59,6 +61,7 @@ public sealed class PreviewResourceRegistry : IDisposable
         var mime = string.IsNullOrWhiteSpace(resource.Mime) || resource.Mime.Contains('\r') || resource.Mime.Contains('\n')
             ? "application/octet-stream" : resource.Mime;
         var headers = $"Content-Type: {mime}\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: https://organessonium.local\r\n";
+        if (mime == "application/pdf") headers += "Content-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\n";
         if (partial) headers += $"Content-Range: bytes {start}-{end}/{length}\r\n";
         Stream? content = null;
         if (method == "GET" && count > 0)
@@ -132,12 +135,17 @@ public sealed class PreviewResourceRegistry : IDisposable
         return (start, Math.Min(end, length - 1));
     }
 
-    private Resource? Find(string? url) => Token(url) is string id && _resources.TryGetValue(id, out var resource) ? resource : null;
+    private Resource? Find(string? url) => Token(url) is string id && _resources.TryGetValue(id, out var resource) &&
+        (IsPdfUrl(url) == (resource.Mime == "application/pdf")) ? resource : null;
+
+    private static bool IsPdfUrl(string? url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        uri.AbsolutePath.StartsWith("/pdf/", StringComparison.Ordinal);
+
     private static string? Token(string? url)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != Host || !uri.IsDefaultPort || uri.Query.Length > 0) return null;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != Host || !uri.IsDefaultPort || uri.Query.Length > 0 || uri.UserInfo.Length > 0) return null;
         var parts = uri.AbsolutePath.Split('/');
-        return parts.Length == 3 && parts[1] is "preview" or "video-cache" && Guid.TryParseExact(parts[2], "N", out _) ? parts[2] : null;
+        return parts.Length == 3 && parts[1] is "preview" or "video-cache" or "pdf" && Guid.TryParseExact(parts[2], "N", out _) ? parts[2] : null;
     }
     private static PreviewResourceResponse Empty(int status, string reason, string extra = "") =>
         new(status, reason, extra + "Content-Length: 0\r\nCache-Control: no-store\r\n", null);

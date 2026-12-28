@@ -119,14 +119,73 @@ internal static partial class Program
                 h.Destination.GetDirectories().Length == 0 && h.LargestRead <= 1024 * 1024, "houve chunk intermediário, montagem ou buffer legado integral");
             RequireSync(created.All(path => path.EndsWith(".part", StringComparison.OrdinalIgnoreCase) || path == output.FullName), "houve arquivo intermediário além do parcial");
             RequireSync(progress.All(item => item.Percent <= 100) && progress.Last().Percent == 100 &&
-                progress.Any(item => item.Message == "Verificando integridade do arquivo...") && !progress.Any(item => item.Message.Contains("Montando")),
-                "o progresso ainda mostra montagem ou não conclui em 100%");
-            var verification = progress.Where(item => item.Verification == DownloadVerificationStage.Final).ToArray();
-            RequireSync(verification.Length >= 2 && verification[0].DownloadedBytes == 0 &&
-                verification[^1].DownloadedBytes == h.Expected.LongLength && verification.All(item => item.Assembling && item.RateBytes == null),
-                "a conferência final não relatou os bytes lidos separadamente da rede");
+                progress.All(item => item.Verification != DownloadVerificationStage.Final && !item.Message.Contains("Montando")) &&
+                state.DownloadSha256 == Convert.ToHexStringLower(SHA256.HashData(h.Expected)),
+                "o download não calculou o digest durante o recebimento ou manteve a releitura final");
         }
         return TestOutcome.Pass();
+    }
+
+    private static async Task<TestOutcome> DirectDownloadIntegrityFromWrittenBuffersAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("organessonium-download-digest-");
+        try
+        {
+            var payloads = Enumerable.Range(0, 4).Select(index => Enumerable.Range(0, 8192 + index)
+                .Select(offset => (byte)(offset * 13 + index * 37)).ToArray()).ToArray();
+            var layout = new DownloadFileLayout(payloads.Select((bytes, index) => (index, bytes.LongLength)), false, null);
+            var partial = Path.Combine(root.FullName, "file.part");
+            var final = Path.Combine(root.FullName, "file.bin");
+            using (var file = new PartialDownloadFile(partial, final, layout, false))
+            {
+                await using var saved = file.OpenRegion(1);
+                await saved.WriteAsync(payloads[1]);
+                file.Flush();
+            }
+            using (var file = new PartialDownloadFile(partial, final, layout, true))
+            using (var integrity = new DownloadIntegrity())
+            {
+                var reclaimed = 0;
+                var read = 0;
+                foreach (var index in new[] { 3, 1, 0 })
+                {
+                    var region = layout.Regions[index];
+                    var lease = RamUploadBudget.Pool.Rent(checked((int)region.Length), 0, () => reclaimed++, exactSize: true);
+                    if (index == 1)
+                    {
+                        RequireSync(await file.ReadRegionAsync(region, lease.Plaintext, default, count => read += count), "falha ao ler a região retomada");
+                        RequireSync(lease.Plaintext.Span.SequenceEqual(payloads[index]), "a região retomada mudou");
+                    }
+                    else
+                    {
+                        payloads[index].AsMemory().CopyTo(lease.Plaintext);
+                        await using var output = file.OpenRegion(index);
+                        await output.WriteAsync(lease.Plaintext);
+                    }
+                    integrity.Add(index, lease.Plaintext, lease);
+                    RequireSync(reclaimed == (index == 0 ? 2 : 0), "o buffer saiu do pool antes de entrar no digest ou ficou retido após o uso");
+                }
+                // The large legacy streaming path can append in blocks while a later region is buffered.
+                using var candidate = await integrity.BeginStreamingAsync(2, default);
+                await using (var output = file.OpenRegion(2))
+                {
+                    foreach (var block in payloads[2].Chunk(1024))
+                    {
+                        candidate.AppendData(block);
+                        await output.WriteAsync(block);
+                    }
+                }
+                integrity.CommitStreaming(2, candidate);
+                file.Flush();
+                RequireSync(reclaimed == 3 && read == payloads[1].Length &&
+                    integrity.Complete(4) == Convert.ToHexStringLower(SHA256.HashData(payloads.SelectMany(bytes => bytes).ToArray())),
+                    "o digest não corresponde ao arquivo completo ou houve uma releitura extra da região retomada");
+            }
+            File.Move(partial, final);
+            RequireSync((await File.ReadAllBytesAsync(final)).SequenceEqual(payloads.SelectMany(bytes => bytes)), "o arquivo gravado perdeu dados");
+            return TestOutcome.Pass();
+        }
+        finally { root.Delete(true); }
     }
 
     private static async Task<TestOutcome> DirectDownloadCheckpointSchedulingAsync()

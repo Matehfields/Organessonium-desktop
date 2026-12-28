@@ -7,7 +7,7 @@ public sealed partial class AppController
 
     internal async Task<bool> ConfirmCloseAsync(bool continueInBackground)
     {
-        if (!HasTransfersInProgress) return true;
+        if (continueInBackground || !HasTransfersInProgress) return true;
         var response = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (Interlocked.CompareExchange(ref _closeConfirmationResponse, response, null) is { } previous)
             return await previous.Task;

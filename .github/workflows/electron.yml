@@ -57,7 +57,7 @@ jobs:
           test -s "$ubuntu_sources"
           apt_options=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
           sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
-          sudo apt-get "${apt_options[@]}" install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm
+          sudo apt-get "${apt_options[@]}" install -y ffmpeg p7zip-full xvfb xauth dbus-x11 gnome-keyring libsecret-1-0 libfuse2t64 rpm libarchive-tools xz-utils
 
       - name: Preparar mídia no macOS ARM64
         if: matrix.rid == 'osx-arm64'
@@ -159,6 +159,9 @@ jobs:
             artifacts/electron/${{ matrix.rid }}/*/dist/*-setup.exe
             artifacts/electron/${{ matrix.rid }}/*/dist/*.AppImage
             artifacts/electron/${{ matrix.rid }}/*/dist/*.deb
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.rpm
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.pkg.tar.xz
+            artifacts/electron/${{ matrix.rid }}/*/dist/*.tar.gz
             artifacts/electron/${{ matrix.rid }}/*/dist/*.dmg
             artifacts/electron/${{ matrix.rid }}/*/version.txt
           if-no-files-found: error
@@ -180,7 +183,7 @@ jobs:
           $base = "Organessonium-Electron-$($info.Version)-build.$($info.Build)-$env:RID"
           $names = switch ($env:RID) {
             'win-x64' { "$base-setup.exe" }
-            'linux-x64' { "$base.AppImage"; "$base.deb" }
+            'linux-x64' { "$base.AppImage"; "$base.deb"; "$base.rpm"; "$base.pkg.tar.xz"; "$base.tar.gz" }
             default { "$base.dmg" }
           }
           $files = @($names | ForEach-Object { Get-Item -LiteralPath (Join-Path $dist $_) -ErrorAction Stop })

@@ -3,7 +3,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { isAppPage, openAsset, isFrameBlob } = require('../protocol.cjs');
+const { isAppPage, isPdfUrl, openAsset, isFrameBlob } = require('../protocol.cjs');
 const { filtersFromWindows, startupCommand, registerAppImageLauncher } = require('../native.cjs');
 const { desktopName } = require('../package.json');
 
@@ -30,6 +30,10 @@ test('messages and saved frames belong to the application origin', () => {
   const id = 'a6fab67d-630b-46e7-a5c1-401c6c7d9051';
   assert.equal(isFrameBlob(`blob:https://organessonium.local/${id}`), true);
   assert.equal(isFrameBlob(`blob:https://evil.invalid/${id}`), false);
+  const pdf = `https://media.organessonium.local/pdf/${id.replaceAll('-', '')}`;
+  assert.equal(isPdfUrl(pdf), true);
+  for (const url of [pdf.replace('/pdf/', '/preview/'), pdf + '?query=1', pdf.replace('https:', 'http:'),
+    pdf.replace('media.organessonium.local', 'spoof@media.organessonium.local')]) assert.equal(isPdfUrl(url), false);
 });
 
 test('native filters preserve allowed extensions and Linux launch paths keep spaces', () => {

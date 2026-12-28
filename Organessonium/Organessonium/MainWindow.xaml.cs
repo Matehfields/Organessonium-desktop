@@ -543,6 +543,7 @@ public partial class MainWindow : Window
             CoreWebView2HostResourceAccessKind.Allow);
         WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
         WebView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+        WebView.CoreWebView2.Settings.HiddenPdfToolbarItems = CoreWebView2PdfToolbarItems.Save | CoreWebView2PdfToolbarItems.SaveAs;
 #if DEBUG
         WebView.CoreWebView2.Settings.AreDevToolsEnabled = true;
 #else
@@ -1036,7 +1037,7 @@ public partial class MainWindow : Window
 
     private void OnFrameNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        e.Cancel = true;
+        e.Cancel = _controller?.PreviewResources.IsPdfResource(e.Uri) != true;
     }
 
     private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)

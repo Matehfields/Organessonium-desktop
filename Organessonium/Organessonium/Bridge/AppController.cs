@@ -319,7 +319,6 @@ public sealed partial class AppController : IAsyncDisposable
             case "clearPreviewCache": _ = RunAsync(ClearPreviewCacheAsync); return Task.CompletedTask;
             case "getPreviewCacheSize": _ = RunAsync(SendPreviewCacheSizeAsync); return Task.CompletedTask;
             case "openPreviewMedia": _ = RunAsync(() => RunTrackedPreviewAsync(() => OpenPreviewMediaAsync(ArgString(args, 0)))); return Task.CompletedTask;
-            case "requestPdfPages": return Task.CompletedTask;
             case "createFolder": _ = RunAsync(() => CreateFolderAsync(ArgString(args, 0))); return Task.CompletedTask;
             case "moveItems": _ = RunAsync(() => QueueLibraryMutationAsync(LibraryMutationKind.Move, ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
             case "moveItem": _ = RunAsync(() => QueueLibraryMutationAsync(LibraryMutationKind.Move, JsonSerializer.Serialize(new[] { ArgString(args, 0) }), ArgString(args, 1))); return Task.CompletedTask;
@@ -2453,20 +2452,20 @@ public sealed partial class AppController : IAsyncDisposable
         var failed = 0;
         var cancelled = 0;
         var active = 0;
-        var publishing = 0;
         var stoppedByApi = 0;
         var fileParallelism = Math.Min(Math.Clamp(settings.MaxParallelUploads, 1, DiscordLimits.MaxPendingUploadFiles), tasks.Count);
-        using var originalFiles = new SemaphoreSlim(Math.Max(1, fileParallelism), Math.Max(1, fileParallelism));
-        using var smallOriginals = new SemaphoreSlim(DiscordLimits.MaxActiveSharedOriginalFiles, DiscordLimits.MaxActiveSharedOriginalFiles);
-        using var pendingFiles = new SemaphoreSlim(DiscordLimits.MaxPendingUploadFiles, DiscordLimits.MaxPendingUploadFiles);
+        using var queueLease = AcquireUploadQueue(settings);
+        var queue = queueLease.Queue;
+        var originalFiles = queue.OriginalFiles;
+        var smallOriginals = queue.SmallOriginals;
+        var pendingFiles = queue.PendingFiles;
         await using var journalWrite = tasks.Any(task => task.PreparedTransfer is { SharedAllocationPending: true } or { Storage.Shared: true })
             || tasks.Any(task => task.Replacement != null || task.PreparedTransfer?.Replacement != null)
             ? await registry.SharedStorage.HoldJournalWriteAsync(cancellationToken) : null;
         var uploadWorkers = settings.EffectiveUploadThreads;
         var partsPerFile = UploadConcurrencyPlanner.PartsPerFile(uploadWorkers, fileParallelism, settings.ForceUploadParallelism);
-        using var uploadGate = new AdaptiveUploadGate(uploadWorkers, adaptive: !settings.ForceUploadParallelism);
-        using var liveUpload = UploadConcurrencyRegistry.Register(uploadGate);
-        using var memoryCoordinator = new UploadMemoryCoordinator(uploadWorkers, forceParallelism: settings.ForceUploadParallelism);
+        var uploadGate = queue.Network;
+        var memoryCoordinator = queue.Memory;
         AppLogger.Debug(
             "Upload.Concurrency",
             $"Upload batch configured with {uploadWorkers} network workers, {fileParallelism} regular files, {DiscordLimits.MaxActiveSharedOriginalFiles} shared descriptors and {partsPerFile} parts per regular file.");
@@ -2575,7 +2574,7 @@ public sealed partial class AppController : IAsyncDisposable
                     onPublishingMetadata: () =>
                     {
                         if (_transferPauses.TryGetValue(TransferKey(opId, index), out var pause)) pause.FinishPublication();
-                        if (Interlocked.Exchange(ref publishingCounted, 1) == 0) Interlocked.Increment(ref publishing);
+                        if (Interlocked.Exchange(ref publishingCounted, 1) == 0) Interlocked.Increment(ref queue.Publishing);
                     }), fileToken);
                 uploadedEntries[index] = uploaded;
                 Task publication;
@@ -2628,14 +2627,14 @@ public sealed partial class AppController : IAsyncDisposable
                 producers[index]?.Dispose();
                 if (pendingHeld) pendingFiles.Release();
                 if (activeCounted) Interlocked.Decrement(ref active);
-                if (Interlocked.Exchange(ref publishingCounted, 0) != 0) Interlocked.Decrement(ref publishing);
+                if (Interlocked.Exchange(ref publishingCounted, 0) != 0) Interlocked.Decrement(ref queue.Publishing);
             }
         }, (task, token) =>
         {
             producers[index] = task.PreparedTransfer is { Storage.Shared: true } planned && planned.UploadedChunks.Count < planned.TotalChunks
                 ? registry.SharedStorage.Batcher.ExpectProduction(new SharedStorageReservation(planned.FileId, planned.TransferId,
                     planned.ThreadId, planned.Storage), EncryptedPayloadRoles.Original, token,
-                    waitingForPublication: () => Volatile.Read(ref publishing) > 0) : null;
+                    waitingForPublication: () => Volatile.Read(ref queue.Publishing) > 0) : null;
         })));
 
         try
@@ -2652,7 +2651,7 @@ public sealed partial class AppController : IAsyncDisposable
                     if (tasks[index].PreparedTransfer is { Storage.Shared: true } planned && planned.UploadedChunks.Count < planned.TotalChunks)
                         producers[index] = registry.SharedStorage.Batcher.ExpectProduction(new SharedStorageReservation(planned.FileId,
                             planned.TransferId, planned.ThreadId, planned.Storage), EncryptedPayloadRoles.Original, fileCancellations[index].Token,
-                            waitingForPublication: () => Volatile.Read(ref publishing) > 0);
+                            waitingForPublication: () => Volatile.Read(ref queue.Publishing) > 0);
                 waves.Add(RunWorkersAsync(wave));
                 await Task.WhenAll(wave.Select(index => originalsFinished[index].Task));
                 foreach (var thread in wave.Select(index => tasks[index].PreparedTransfer?.ThreadId).OfType<string>().Distinct())

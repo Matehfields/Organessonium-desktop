@@ -25,6 +25,11 @@ function isAppPage(url) {
   return uri?.origin === origin && pages.has(uri.pathname);
 }
 
+function isPdfUrl(url) {
+  const uri = parse(url);
+  return uri?.origin === mediaOrigin && !uri.search && /^\/pdf\/[a-f0-9]{32}$/.test(uri.pathname);
+}
+
 function contained(root, file) {
   const relative = path.relative(root, file);
   return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
@@ -51,7 +56,7 @@ async function openAsset(root, url, method) {
 function proxyMedia(request, endpoint) {
   const uri = parse(request.url);
   if (uri?.origin !== mediaOrigin || !['GET', 'HEAD'].includes(request.method) ||
-      !/^\/(preview|video-cache|thumbnail)\/[a-z\d_.-]+$/i.test(uri.pathname))
+      (!isPdfUrl(request.url) && !/^\/(preview|video-cache|thumbnail)\/[a-z\d_.-]+$/i.test(uri.pathname)))
     return new Response(null, { status: 404 });
   const headers = { 'X-Organessonium-Host': endpoint.key };
   const range = request.headers.get('Range');
@@ -65,4 +70,4 @@ function isFrameBlob(url) {
   return /^blob:https:\/\/organessonium\.local\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(url);
 }
 
-module.exports = { origin, mediaOrigin, isAppPage, isFrameBlob, openAsset, proxyMedia };
+module.exports = { origin, mediaOrigin, isAppPage, isPdfUrl, isFrameBlob, openAsset, proxyMedia };

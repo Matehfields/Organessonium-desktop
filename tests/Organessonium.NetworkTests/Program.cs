@@ -23,6 +23,7 @@ internal static partial class Program
         ("setupAndEncryptedPreviewHidden", SetupAndEncryptedPreviewHiddenAsync),
         ("embeddedMediaRuntime", EmbeddedMediaRuntimeAsync),
         ("directDownloadOutOfOrder", DirectDownloadOutOfOrderAsync),
+        ("directDownloadIntegrityFromWrittenBuffers", DirectDownloadIntegrityFromWrittenBuffersAsync),
         ("directDownloadSparseRegions", DirectDownloadSparseRegionsAsync),
         ("directDownloadReusesPayloadBuffers", DirectDownloadReusesPayloadBuffersAsync),
         ("directDownloadCheckpointScheduling", DirectDownloadCheckpointSchedulingAsync),

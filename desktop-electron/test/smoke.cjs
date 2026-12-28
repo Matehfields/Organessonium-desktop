@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
-const { mkdtempSync, mkdirSync, existsSync, rmSync, readFileSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, existsSync, rmSync, readFileSync, realpathSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { app, nativeTheme } = require('electron');
 const { start } = require('../main.cjs');
+const { openAsset } = require('../protocol.cjs');
 
 const pages = [];
 app.on('web-contents-created', (_event, contents) => contents.on('did-start-navigation', navigation => {
@@ -23,6 +24,50 @@ async function waitFor(contents, expression) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw new Error('Estado esperado da interface não foi exibido.');
+}
+
+async function verifyNativePdf(browser) {
+  // A local one-page PDF with a distinctive colored rectangle exercises the native renderer.
+  const contents = browser.webContents;
+  const drawing = '0.8 0.1 0.6 rg\n20 20 160 160 re f\n';
+  const objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources <<>> /Contents 4 0 R >>',
+    `<< /Length ${drawing.length} >>\nstream\n${drawing}endstream`];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 5\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}` +
+    `trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const bytes = Buffer.from(pdf, 'ascii');
+  const url = 'https://media.organessonium.local/pdf/00000000000000000000000000000001';
+  const web = realpathSync(path.resolve(__dirname, '../../Organessonium/Organessonium/web'));
+  // Use the browser's virtual resource mechanism with the local PDF, without a Discord connection.
+  contents.session.protocol.unhandle('https');
+  contents.session.protocol.handle('https', request => request.url === url
+    ? new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': 'application/pdf',
+      'Content-Length': String(bytes.length), 'Content-Disposition': 'inline', 'Cache-Control': 'no-store' } })
+    : openAsset(web, request.url, request.method));
+  await contents.executeJavaScript(`closeSettings();
+    window.__pdf={fileId:'pdf',threadId:'pdf',name:'teste.pdf',type:'file',path:'/',parentFolderId:'root'};
+    window._onAppsLoaded([window.__pdf]);window.bridge.requestPreview=(id,name)=>window._onPreviewReady('pdf',name,
+    JSON.stringify({threadId:id,directUrl:${JSON.stringify(url)}}),id); openPreview(window.__pdf);`);
+  await waitFor(contents, `document.querySelector('.preview-pdf-frame')?.src===${JSON.stringify(url)}`);
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const pixels = (await contents.capturePage()).toBitmap();
+    let painted = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      const red = Math.max(pixels[index], pixels[index + 2]);
+      const blue = Math.min(pixels[index], pixels[index + 2]);
+      if (blue >= 145 && blue <= 160 && pixels[index + 1] >= 20 && pixels[index + 1] <= 34 && red >= 195 && red <= 213) painted++;
+    }
+    if (painted > 500) { await contents.executeJavaScript('closePreview()'); return; }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error('O visualizador nativo do Electron não exibiu o PDF local.');
 }
 
 async function smoke() {
@@ -99,6 +144,7 @@ async function smoke() {
     if (!browser.isMaximized()) await maximized;
     assert.equal(browser.isVisible() && browser.isMaximized(), true);
   }
+  await verifyNativePdf(browser);
   const childClosed = once(backend, 'close');
   browser.close();
   const [status] = await childClosed;

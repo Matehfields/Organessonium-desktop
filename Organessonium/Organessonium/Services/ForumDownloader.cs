@@ -963,23 +963,27 @@ public sealed partial class ForumDownloader
         IAsyncEnumerable<Part> parts,
         int partCount,
         PartialDownloadFile destination,
+        DownloadIntegrity integrity,
         Action<string> onProgress,
         CancellationToken cancellationToken,
         Action<DownloadProgress>? onDetailedProgress = null,
         Func<Part, string, Task>? onPartCompleted = null,
-        long initialDownloadedBytes = 0,
         EncryptedPayloadContext? encryption = null,
         PayloadChecksums? checksums = null,
         long totalLength = -1,
-        bool preview = false)
+        bool preview = false,
+        Action<int>? onResumeRead = null,
+        Action? onResumeChecked = null)
     {
         if (partCount == 0)
         {
             return;
         }
 
+        using var pipeline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cancellationToken = pipeline.Token;
         using var http = _downloadClientFactory();
-        var downloadedBytes = initialDownloadedBytes;
+        long downloadedBytes = 0;
         long receivedBytes = 0;
         var totalBytes = totalLength >= 0 ? totalLength : destination.Layout.Length;
         var lastDetailedPercent = -1;
@@ -1003,38 +1007,121 @@ public sealed partial class ForumDownloader
                     }
                 }
                 var worker = await workers.EnterAsync(cancellationToken);
-                tasks.Add(Task.Run(() => DownloadPartAsync(part, worker)));
+                try
+                {
+                    var length = destination.Layout.Regions[part.Index].Length;
+                    const long maximumBufferedPart = 64L * 1024 * 1024;
+                    if (encryption != null && (part.Size <= 0 || part.Size > maximumBufferedPart))
+                        throw new InvalidDataException("O chunk criptografado excede o limite seguro de memória ou possui tamanho inválido.");
+                    var buffered = encryption != null || length <= maximumBufferedPart;
+                    // Admission follows index order, so a later region cannot occupy all RAM while the prefix waits.
+                    var reservation = await ReserveDownloadMemoryAsync(DownloadBufferSize +
+                        (buffered ? length : 0) + (encryption != null ? part.Size : 0), preview, cancellationToken);
+                    tasks.Add(Task.Run(() => DownloadPartAsync(part, worker, reservation, buffered)));
+                }
+                catch { worker.Dispose(); throw; }
             }
         }
+        catch { pipeline.Cancel(); throw; }
         finally { await Task.WhenAll(tasks); }
 
-        async Task DownloadPartAsync(Part part, AdaptiveUploadGate.Lease worker)
+        async Task DownloadPartAsync(Part part, AdaptiveUploadGate.Lease worker, IDisposable reservation, bool buffered)
         {
             string digest;
+            var region = destination.Layout.Regions[part.Index];
+            DownloadPartMemory? memory = new(reservation);
             try
             {
-                if (part.VerifiedDigest != null)
+                if (buffered)
+                    memory.Buffers = RamUploadBudget.Pool.Rent(checked((int)region.Length),
+                        encryption == null ? 0 : checked((int)part.Size), static () => { }, exactSize: true);
+                var reused = false;
+                if (part.ReusePartialCandidate)
                 {
-                    digest = part.VerifiedDigest;
-                    ReportParallelProgress(Interlocked.Add(ref downloadedBytes, destination.Layout.Regions[part.Index].Length), part);
+                    try { reused = await TryReadSavedAsync(part, region, memory.Buffers); }
+                    finally { onResumeChecked?.Invoke(); }
                 }
-                else digest = await DownloadPartWithRetryAsync(part);
+                var imported = !reused && await TryImportAsync(part, region, memory.Buffers);
+                if (reused || imported)
+                {
+                    digest = part.SavedDigest!;
+                    part = part with { ReusedPartial = reused };
+                    ReportParallelProgress(Interlocked.Add(ref downloadedBytes, region.Length), part);
+                }
+                else digest = await DownloadPartWithRetryAsync(part, memory.Buffers);
+                if (memory.Buffers != null)
+                {
+                    integrity.Add(part.Index, memory.Buffers.Plaintext[..checked((int)region.Length)], memory);
+                    memory = null; // The digest releases the reservation as soon as its prefix reaches the region.
+                }
             }
+            catch { pipeline.Cancel(); throw; }
             finally
             {
+                memory?.Dispose();
                 worker.Dispose();
             }
 
             // The payload buffers are released. A durability checkpoint must not hold a network slot.
-            if (onPartCompleted != null)
+            try
             {
-                await onPartCompleted(part, digest);
+                if (onPartCompleted != null) await onPartCompleted(part, digest);
             }
+            catch { pipeline.Cancel(); throw; }
 
             onProgress($"{FormatBytes(Interlocked.Read(ref downloadedBytes))} / {FormatBytes(totalBytes)} baixados");
         }
 
-        async Task<string> DownloadPartWithRetryAsync(Part part)
+        async Task<bool> TryReadSavedAsync(Part part, DownloadRegion region, UploadChunkBufferLease? buffers)
+        {
+            if (buffers != null)
+            {
+                var bytes = buffers.Plaintext[..checked((int)region.Length)];
+                return await destination.ReadRegionAsync(region, bytes, cancellationToken, onResumeRead) &&
+                    Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) == part.SavedDigest;
+            }
+            using var candidate = await integrity.BeginStreamingAsync(part.Index, cancellationToken);
+            if (!await destination.MatchesAsync(region, part.SavedDigest, cancellationToken, onResumeRead, candidate)) return false;
+            integrity.CommitStreaming(part.Index, candidate);
+            return true;
+        }
+
+        async Task<bool> TryImportAsync(Part part, DownloadRegion region, UploadChunkBufferLease? buffers)
+        {
+            if (string.IsNullOrWhiteSpace(part.TempPartPath) || !PartialDownloadFile.IsDigest(part.SavedDigest) ||
+                !File.Exists(part.TempPartPath) || new FileInfo(part.TempPartPath).Length != region.Length) return false;
+            await using var input = new FileStream(part.TempPartPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                DownloadBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (buffers != null)
+            {
+                var bytes = buffers.Plaintext[..checked((int)region.Length)];
+                await input.ReadExactlyAsync(bytes, cancellationToken);
+                if (Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) != part.SavedDigest) return false;
+                await using var output = destination.OpenRegion(part.Index);
+                await output.WriteAsync(bytes, cancellationToken);
+                return true;
+            }
+            using var candidate = await integrity.BeginStreamingAsync(part.Index, cancellationToken);
+            using var chunkHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using var stream = destination.OpenRegion(part.Index);
+            var buffer = new byte[DownloadBufferSize];
+            try
+            {
+                int read;
+                while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    chunkHash.AppendData(buffer, 0, read);
+                    candidate.AppendData(buffer, 0, read);
+                    await stream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+                if (stream.Position != region.Length || Convert.ToHexStringLower(chunkHash.GetHashAndReset()) != part.SavedDigest) return false;
+                integrity.CommitStreaming(part.Index, candidate);
+                return true;
+            }
+            finally { CryptographicOperations.ZeroMemory(buffer); }
+        }
+
+        async Task<string> DownloadPartWithRetryAsync(Part part, UploadChunkBufferLease? buffers)
         {
             Exception? last = null;
             var maxAttempts = encryption == null ? MaxChunkDownloadAttempts : MaxEncryptedPayloadDownloadAttempts;
@@ -1050,18 +1137,16 @@ public sealed partial class ForumDownloader
                 var sourceUrl = useProxy ? part.ProxyUrl : part.Url;
                 try
                 {
-                    if (encryption != null && (part.Size <= 0 || part.Size > 64L * 1024 * 1024))
-                        throw new InvalidDataException("O chunk criptografado excede o limite seguro de memória ou possui tamanho inválido.");
-                    using var reservation = await ReserveDownloadMemoryAsync(
-                        encryption == null ? DownloadBufferSize : checked(part.Size + logicalLength + DownloadBufferSize), preview, cancellationToken);
-                    using var buffers = encryption == null ? null : RamUploadBudget.Pool.Rent(
-                        checked((int)logicalLength), checked((int)part.Size), static () => { }, exactSize: true);
-                    using var encryptedMemory = buffers?.OpenCiphertextWriteStream();
+                    using var encryptedMemory = encryption == null ? null : buffers!.OpenCiphertextWriteStream();
+                    using var bufferedPlaintext = encryption == null && buffers != null
+                        ? new MemoryStream(buffers.PlaintextArray, 0, checked((int)logicalLength), writable: true, publiclyVisible: true) : null;
+                    bufferedPlaintext?.SetLength(0);
+                    using var candidate = buffers == null ? await integrity.BeginStreamingAsync(part.Index, cancellationToken) : null;
                     try
                     {
                         using var plainHash = encryption == null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
-                        await using var diskOutput = encryptedMemory == null ? destination.OpenRegion(part.Index) : null;
-                        var outStream = (Stream?)encryptedMemory ?? diskOutput!;
+                        await using var diskOutput = buffers == null ? destination.OpenRegion(part.Index) : null;
+                        var outStream = (Stream?)encryptedMemory ?? bufferedPlaintext ?? diskOutput!;
                         {
                             using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
                             request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
@@ -1089,6 +1174,7 @@ public sealed partial class ForumDownloader
                                         throw new IOException("O chunk recebido excedeu o tamanho informado pelo servidor.");
                                     await outStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                                     plainHash?.AppendData(buffer, 0, read);
+                                    candidate?.AppendData(buffer, 0, read);
                                     countedBytes += read;
                                     Interlocked.Add(ref receivedBytes, read);
                                     var logical = encryption == null ? countedBytes : Math.Min(logicalLength, countedBytes * logicalLength / part.Size);
@@ -1116,20 +1202,22 @@ public sealed partial class ForumDownloader
                         {
                             var plaintext = _encryption.DecryptBytes(encryptedMemory!.GetBuffer().AsSpan(0, checked((int)countedBytes)),
                                 encryption.WithChunkIndex(part.Index), buffers!.PlaintextArray);
-                            try
-                            {
-                                if (encryption.Checksums == null) checksums?.VerifyChunk(part.Index, plaintext);
-                                if (plaintext.LongLength != logicalLength) throw new InvalidDataException("O tamanho autenticado diverge do intervalo calculado.");
-                                var digest = checksums?.Chunks[part.Index] ?? Convert.ToHexStringLower(SHA256.HashData(plaintext));
-                                await using var output = destination.OpenRegion(part.Index);
-                                await output.WriteAsync(plaintext, cancellationToken);
-                                return digest;
-                            }
-                            finally { CryptographicOperations.ZeroMemory(plaintext); }
+                            if (encryption.Checksums == null) checksums?.VerifyChunk(part.Index, plaintext);
+                            if (plaintext.LongLength != logicalLength) throw new InvalidDataException("O tamanho autenticado diverge do intervalo calculado.");
+                            var digest = checksums?.Chunks[part.Index] ?? Convert.ToHexStringLower(SHA256.HashData(plaintext));
+                            await using var output = destination.OpenRegion(part.Index);
+                            await output.WriteAsync(plaintext, cancellationToken);
+                            return digest;
                         }
                         var plainDigest = Convert.ToHexStringLower(plainHash!.GetHashAndReset());
                         if (checksums != null && plainDigest != checksums.Chunks[part.Index])
                             throw new PayloadChecksumException("O checksum de uma parte baixada não confere.");
+                        if (buffers != null)
+                        {
+                            await using var output = destination.OpenRegion(part.Index);
+                            await output.WriteAsync(buffers.Plaintext[..checked((int)logicalLength)], cancellationToken);
+                        }
+                        else integrity.CommitStreaming(part.Index, candidate!);
                         return plainDigest;
                     }
                     finally
@@ -1351,7 +1439,19 @@ public sealed partial class ForumDownloader
     }
 
     private sealed record Part(int Index, string Url, string Name, long Size, string MessageId = "", string BatchId = "", string ProxyUrl = "",
-        string AttachmentId = "", string? VerifiedDigest = null, bool ReusedPartial = false);
+        string AttachmentId = "", string? SavedDigest = null, bool ReusePartialCandidate = false,
+        string? TempPartPath = null, bool ReusedPartial = false);
+
+    private sealed class DownloadPartMemory(IDisposable reservation) : IDisposable
+    {
+        internal UploadChunkBufferLease? Buffers;
+        public void Dispose()
+        {
+            Buffers?.Dispose();
+            Buffers = null;
+            reservation.Dispose();
+        }
+    }
     private sealed class PartBatch
     {
         public PartBatch(int totalParts)

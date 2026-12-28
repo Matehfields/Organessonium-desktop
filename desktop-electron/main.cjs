@@ -6,7 +6,7 @@ const readline = require('node:readline');
 const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, Notification, session,
   shell, systemPreferences, Tray } = require('electron');
-const { origin, mediaOrigin, isAppPage, openAsset, proxyMedia } = require('./protocol.cjs');
+const { origin, mediaOrigin, isAppPage, isPdfUrl, openAsset, proxyMedia } = require('./protocol.cjs');
 const { dataKey, nativeActions, registerAppImageLauncher } = require('./native.cjs');
 const { desktopName } = require('./package.json');
 
@@ -268,7 +268,7 @@ async function start({ isolatedData, background = process.argv.includes('--backg
     icon, backgroundColor: nativeTheme.shouldUseDarkColors ? '#101010' : '#f8f8f8', titleBarStyle: 'hidden',
     ...(mac ? { trafficLightPosition: { x: 14, y: 18 } } : { titleBarOverlay: overlay() }), webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), session: browserSession, sandbox: true,
-      contextIsolation: true, nodeIntegration: false, webviewTag: false, devTools: !app.isPackaged
+      contextIsolation: true, nodeIntegration: false, webviewTag: false, plugins: true, devTools: !app.isPackaged
     } });
   const contents = browser.webContents;
   handlers = nativeActions(browser, browserSession);
@@ -277,6 +277,12 @@ async function start({ isolatedData, background = process.argv.includes('--backg
   contents.on('will-attach-webview', event => event.preventDefault());
   contents.on('will-frame-navigate', event => {
     if (event.isMainFrame && (isAppPage(event.url) || event.url === splashUrl)) return;
+    if (!event.isMainFrame && isPdfUrl(event.url)) return;
+    // Chromium's built-in viewer creates a private stream frame below its PDF extension.
+    const pdfViewer = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
+    const parent = event.frame?.parent;
+    if (!event.isMainFrame && parent?.url === pdfViewer + 'index.html' && isPdfUrl(parent.parent?.url) &&
+        event.url.startsWith(pdfViewer) && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(event.url.slice(pdfViewer.length))) return;
     event.preventDefault();
     if (event.isMainFrame && /^https?:\/\//i.test(event.url) && !event.isSameDocument)
       void shell.openExternal(event.url).catch(() => {});
