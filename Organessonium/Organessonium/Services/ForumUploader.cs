@@ -384,7 +384,9 @@ public sealed partial class ForumUploader
             .ToArray();
         if (pending.Length > 0)
         {
-            var parallelism = Math.Min(adaptiveUploadGate == null ? Math.Clamp(maxParallelParts, 1, 16) : 16, pending.Length);
+            // Only legacy unitary uploads with an unfinished manifest need sequential preparation here.
+            var parallelism = encryptedPayload?.ReadUploadPlaintext != null ? 1 :
+                Math.Min(adaptiveUploadGate == null ? Math.Clamp(maxParallelParts, 1, 16) : 16, pending.Length);
             var nextPendingIndex = -1;
             var uploads = Enumerable.Range(0, parallelism).Select(async workerIndex =>
             {
@@ -638,6 +640,8 @@ public sealed record ForumUploadedBatch(string ThreadId, string BatchId, IReadOn
 public sealed class PreparedUploadPart : IDisposable
 {
     private UploadChunkBufferLease? _memoryLease;
+    private PreparedUploadPart? _prefetched;
+    private IDisposable? _transferReservation;
     private readonly int _memoryLength;
     private readonly Func<CancellationToken, Task<PreparedUploadPart>>? _prepareForSend;
     private IDisposable? _replay;
@@ -696,6 +700,28 @@ public sealed class PreparedUploadPart : IDisposable
     internal Action<long>? TransferProgress { get; set; }
     internal bool Deferred => _prepareForSend != null;
 
+    internal static async Task PrefetchAsync(IReadOnlyList<PreparedUploadPart> parts, CancellationToken token)
+    {
+        if (parts.Any(part => !part.Deferred))
+            throw new InvalidOperationException("A preparação sequencial exige partes sob demanda.");
+        var reservations = await RamUploadBudget.ReservePrefetchedPartsAsync(parts, token).ConfigureAwait(false);
+        try
+        {
+            for (var index = 0; index < parts.Count; index++)
+            {
+                var descriptor = parts[index];
+                var materialized = await descriptor._prepareForSend!(token).ConfigureAwait(false);
+                materialized._transferReservation = reservations[index];
+                reservations[index] = null;
+                descriptor._prefetched = materialized;
+            }
+        }
+        finally
+        {
+            foreach (var reservation in reservations) reservation?.Dispose();
+        }
+    }
+
     internal async Task CopyToAsync(Stream destination, CancellationToken token)
     {
         if (_prepareForSend == null)
@@ -705,12 +731,29 @@ public sealed class PreparedUploadPart : IDisposable
             return;
         }
         ObjectDisposedException.ThrowIf(_replay == null, this);
-        using var reservation = await RamUploadBudget.ReserveBytesAsync(Length, token).ConfigureAwait(false);
-        using var part = await _prepareForSend(token).ConfigureAwait(false);
+        using var part = Interlocked.Exchange(ref _prefetched, null) ?? await PrepareForBodyAsync(token).ConfigureAwait(false);
         part.TransferProgress = TransferProgress;
         using var input = part.OpenRead();
         await input.CopyToAsync(destination, 64 * 1024, token).ConfigureAwait(false);
         // The bytes are already in the HTTP stream. Do not retain this chunk while awaiting the reply.
+    }
+
+    private async Task<PreparedUploadPart> PrepareForBodyAsync(CancellationToken token)
+    {
+        IDisposable? reservation = null;
+        try
+        {
+            reservation = await RamUploadBudget.ReserveBytesAsync(Length, token).ConfigureAwait(false);
+            var part = await _prepareForSend!(token).ConfigureAwait(false);
+            part._transferReservation = reservation;
+            reservation = null;
+            return part;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new UploadPreparationException(error);
+        }
+        finally { reservation?.Dispose(); }
     }
 
     internal Stream OpenRead()
@@ -728,7 +771,9 @@ public sealed class PreparedUploadPart : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _prefetched, null)?.Dispose();
         Interlocked.Exchange(ref _memoryLease, null)?.Dispose();
+        Interlocked.Exchange(ref _transferReservation, null)?.Dispose();
         Interlocked.Exchange(ref _replay, null)?.Dispose();
     }
 }

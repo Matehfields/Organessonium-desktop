@@ -3045,8 +3045,12 @@ public sealed partial class AppController : IAsyncDisposable
             }
 
             await using var streamingChecksums = transferState.Encryption == null ? null :
-                await StreamingUploadChecksums.StartAsync(transferState, _transferManager, preparedVideo.OpenRead,
-                    sourceLength, checked((int)chunkSizeBytes), cancellationToken);
+                await StreamingUploadChecksums.StartAsync(transferState, _transferManager, preparedVideo.OpenSequentialRead,
+                    sourceLength, checked((int)chunkSizeBytes), cancellationToken, preparedVideo.ValidateSource);
+            if (streamingChecksums != null && restoredParts > 0)
+                await ReportUploadItemProgressAsync(opId, fileIndex, fileTotal, -1,
+                    "Verificando partes do upload anterior...", throttle, true, useBatchUi,
+                    batchStatus: "queued", progressTracker: progressTracker);
             ForumUploadResult upload;
             if (transferState.Encryption != null)
             {
@@ -3058,7 +3062,7 @@ public sealed partial class AppController : IAsyncDisposable
                     totalChunks)
                 {
                     Checksums = transferState.UploadChecksumPending ? null : transferState.Checksums,
-                    UploadPlaintextObserved = streamingChecksums == null ? null : streamingChecksums.ObserveAsync
+                    ReadUploadPlaintext = streamingChecksums == null ? null : streamingChecksums.ReadAsync
                 };
 
                 async Task<PreparedUploadPart> PrepareOriginalPartAsync(int index)

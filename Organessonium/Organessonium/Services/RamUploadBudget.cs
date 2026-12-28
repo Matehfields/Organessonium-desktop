@@ -14,8 +14,11 @@ internal static class RamUploadBudget
     internal const long NormalTransferBytes = 512L * 1024 * 1024;
     internal const long ForcedTransferBytes = 1024L * 1024 * 1024;
     private const long ScratchAndPoolBytes = 2L * DiscordLimits.AttachmentBytes + UploadChunkBufferPool.FreeBufferLimit + 16L * 1024 * 1024;
+    // Leave room for deferred bodies and retries, even if forced mode is turned off while prefetched chunks are held.
+    private const long PrefetchLimit = NormalTransferBytes - ScratchAndPoolBytes - 2L * DiscordLimits.AttachmentBytes;
     private static readonly object Sync = new();
     private static long _reserved;
+    private static long _prefetched;
     private static long _transferLimit = NormalTransferBytes;
     private static TaskCompletionSource _transferCapacityChanged = NewCapacitySignal();
     private static long _externalNativeReserved, _externalManagedReserved;
@@ -57,6 +60,20 @@ internal static class RamUploadBudget
 
     internal static async Task<IDisposable> ReserveBytesAsync(long bytes, CancellationToken token)
     {
+        await ReserveTransferBytesAsync(bytes, prefetched: false, token).ConfigureAwait(false);
+        return new Reservation(bytes, bytes, external: false);
+    }
+
+    internal static async Task<IDisposable?[]> ReservePrefetchedPartsAsync(IReadOnlyList<PreparedUploadPart> parts, CancellationToken token)
+    {
+        // Reserve the group atomically, then return each attachment's capacity as its body drains.
+        var bytes = parts.Sum(part => part.Length);
+        await ReserveTransferBytesAsync(bytes, prefetched: true, token).ConfigureAwait(false);
+        return parts.Select(part => (IDisposable?)new Reservation(part.Length, part.Length, external: false, prefetched: true)).ToArray();
+    }
+
+    private static async Task ReserveTransferBytesAsync(long bytes, bool prefetched, CancellationToken token)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         while (true)
         {
@@ -65,11 +82,12 @@ internal static class RamUploadBudget
             lock (Sync)
             {
                 var available = _transferLimit - ScratchAndPoolBytes;
-                if (bytes > available) throw new TransferMemoryPressureException();
-                if (bytes <= available - _reserved)
+                if (bytes > available || (prefetched && bytes > PrefetchLimit)) throw new TransferMemoryPressureException();
+                if (bytes <= available - _reserved && (!prefetched || bytes <= PrefetchLimit - _prefetched))
                 {
                     _reserved += bytes;
-                    return new Reservation(bytes, bytes, external: false);
+                    if (prefetched) _prefetched += bytes;
+                    return;
                 }
                 changed = _transferCapacityChanged.Task;
             }
@@ -131,7 +149,7 @@ internal static class RamUploadBudget
         }
     }
 
-    private sealed class Reservation(long bytes, long managedBytes, bool external) : IDisposable
+    private sealed class Reservation(long bytes, long managedBytes, bool external, bool prefetched = false) : IDisposable
     {
         private long _bytes = bytes;
         public void Dispose()
@@ -148,6 +166,7 @@ internal static class RamUploadBudget
                 else
                 {
                     _reserved -= release;
+                    if (prefetched) _prefetched -= release;
                     NotifyTransferCapacityChanged();
                 }
             }

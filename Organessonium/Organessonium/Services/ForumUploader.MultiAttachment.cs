@@ -24,6 +24,8 @@ public sealed partial class ForumUploader
     {
         if (encryption == null)
             throw new InvalidDataException("Uploads novos agrupados exigem o contexto de criptografia dos chunks.");
+        var orderedReads = encryption.ReadUploadPlaintext != null && totalParts > 1;
+        var orderedPreparation = streamPreparedParts && orderedReads;
         using var pipelineCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         token = pipelineCancellation.Token;
         var confirmed = ChunkReference.Validate(uploadedReferences, totalChunks: totalParts, partial: true);
@@ -189,6 +191,8 @@ public sealed partial class ForumUploader
                             file.TransferProgress = bytes => onPartTransferProgress?.Invoke(index, bytes);
                             files.Add(file);
                         }
+                        if (orderedPreparation)
+                            await PreparedUploadPart.PrefetchAsync(files, token).ConfigureAwait(false);
                         if (preparationGate == null && !streamPreparedParts)
                         {
                             preparationSlots.Release();
@@ -220,7 +224,9 @@ public sealed partial class ForumUploader
             }
         }
 
-        var producer = Task.Run(PrepareBatchesAsync, token);
+        // A new thread transmits chunk zero immediately. Start reading later batches only
+        // after that chunk has fed the digest, so the producer never outruns its prefix.
+        var producer = orderedReads ? Task.CompletedTask : Task.Run(PrepareBatchesAsync, token);
         try { await InitializeThreadAsync().ConfigureAwait(false); }
         catch
         {
@@ -230,6 +236,7 @@ public sealed partial class ForumUploader
             finally { while (ready.Reader.TryRead(out var abandoned)) abandoned.Dispose(); }
             throw;
         }
+        if (orderedReads) producer = Task.Run(PrepareBatchesAsync, token);
         var workerLimit = streamPreparedParts ? DiscordLimits.MaxPendingUploadMessages : adaptiveGate == null ? Math.Clamp(maxParallelParts, 1, 16) : 16;
         var workers = Enumerable.Range(0, Math.Min(workerLimit, batches.Length)).Select(async workerIndex =>
         {

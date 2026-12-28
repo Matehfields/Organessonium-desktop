@@ -197,28 +197,18 @@ public sealed class EncryptionService
 
         try
         {
-            await using var input = openSource?.Invoke() ?? new FileStream(
-                source.FullName,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                128 * 1024,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            input.Position = offset;
-            var readTotal = 0;
-            while (readTotal < length)
+            if (context.ReadUploadPlaintext != null)
             {
-                var read = await input.ReadAsync(plaintextBuffer.Slice(readTotal, length - readTotal), cancellationToken);
-                if (read == 0)
-                {
-                    throw new EndOfStreamException("O arquivo mudou enquanto o chunk era preparado.");
-                }
-
-                readTotal += read;
+                await context.ReadUploadPlaintext(context.ChunkIndex, plaintextBuffer[..length], cancellationToken).ConfigureAwait(false);
             }
-
-            if (context.UploadPlaintextObserved != null)
-                await context.UploadPlaintextObserved(context.ChunkIndex, plaintextBuffer[..length], cancellationToken).ConfigureAwait(false);
+            else
+            {
+                await using var input = openSource?.Invoke() ?? new FileStream(
+                    source.FullName, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                input.Position = offset;
+                await input.ReadExactlyAsync(plaintextBuffer[..length], cancellationToken).ConfigureAwait(false);
+            }
             return EncryptBytesInto(plaintextBuffer.Span[..length], encryptedBuffer.Span, context, replay);
         }
         finally

@@ -185,7 +185,12 @@ public sealed partial class TransferManager
             var chunks = checksums.Chunks.ToList();
             chunks[index] = hash;
             state.Checksums = new PayloadChecksums { ChunkSizeBytes = checksums.ChunkSizeBytes, Chunks = chunks };
-            await SaveAsync(state, token).ConfigureAwait(false);
+            try { await SaveAsync(state, token).ConfigureAwait(false); }
+            catch
+            {
+                state.Checksums = checksums;
+                throw;
+            }
         }
         finally { _uploadCheckpointGate.Release(); }
     }

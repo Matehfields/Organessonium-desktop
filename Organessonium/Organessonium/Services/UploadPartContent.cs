@@ -25,6 +25,18 @@ internal sealed class UploadPartContent(PreparedUploadPart part, Action? onCopie
     }
 }
 
+// HttpClient can wrap failures from local body preparation in HttpRequestException.
+// Keep them distinguishable from a disconnect while writing the HTTP stream.
+internal sealed class UploadPreparationException(Exception error) : IOException(error.Message, error)
+{
+    internal static UploadPreparationException? Find(Exception error)
+    {
+        for (var current = error; current != null; current = current.InnerException)
+            if (current is UploadPreparationException preparation) return preparation;
+        return null;
+    }
+}
+
 // Only a bounded nonce and digest survive a transmitted chunk. No plaintext/ciphertext is retained.
 // A retry may reproduce the original cipher only after verifying plaintext, key and authenticated context.
 internal sealed class EncryptedUploadReplayState : IDisposable

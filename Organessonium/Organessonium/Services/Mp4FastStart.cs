@@ -208,7 +208,9 @@ public sealed class PreparedVideoUpload(FileInfo file, bool applied, Func<Stream
     private bool _disposed;
     internal static Stream OpenFile(FileInfo source) => new FileStream(source.FullName, FileMode.Open,
         FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous | FileOptions.RandomAccess);
-    public Stream OpenRead()
+    internal static Stream OpenSequentialFile(FileInfo source) => new FileStream(source.FullName, FileMode.Open,
+        FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+    internal void ValidateSource()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (sourceLength == null)
@@ -217,7 +219,16 @@ public sealed class PreparedVideoUpload(FileInfo file, bool applied, Func<Stream
             if (!File.Exists || File.Length != Length || File.LastWriteTimeUtc != _sourceModified)
                 throw new IOException("A origem mudou durante o upload. Os chunks confirmados foram preservados.");
         }
+    }
+    public Stream OpenRead()
+    {
+        ValidateSource();
         return open?.Invoke() ?? OpenFile(File);
+    }
+    internal Stream OpenSequentialRead()
+    {
+        ValidateSource();
+        return open?.Invoke() ?? OpenSequentialFile(File);
     }
     public void Dispose()
     {

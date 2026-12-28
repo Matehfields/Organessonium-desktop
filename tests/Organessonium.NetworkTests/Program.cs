@@ -46,6 +46,7 @@ internal static partial class Program
         ("downloadColdStartWithoutJournalHidden", DownloadColdStartWithoutJournalHiddenAsync),
         ("fileChecksumsTransferAndResume", FileChecksumsTransferAndResumeAsync),
         ("uploadChecksumOverlapsNetworkAndResumes", UploadChecksumOverlapsNetworkAndResumesAsync),
+        ("uploadSourceReadOnce", UploadSourceReadOnceAsync),
         ("uploadPreemptsBackgroundCleanup", UploadPreemptsBackgroundCleanupAsync),
         ("maintenanceYieldsToMutations", MaintenanceYieldsToMutationsAsync),
         ("mutationIdentityAndWriteBatches", MutationIdentityAndWriteBatchesAsync),

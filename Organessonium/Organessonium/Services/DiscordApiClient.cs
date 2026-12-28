@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1062,6 +1063,11 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                     response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                     diagnosticRequest?.HttpStatus((int)response.StatusCode);
                     reservation.Observe(response);
+                }
+                catch (Exception error) when (UploadPreparationException.Find(error) is { } preparation)
+                {
+                    ExceptionDispatchInfo.Capture(preparation.InnerException!).Throw();
+                    throw;
                 }
                 catch (HttpRequestException) when (!replayingAcknowledgement && replayUnknownResult && (shouldWaitForTransientNetwork || attempt < 11))
                 {

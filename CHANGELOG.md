@@ -8,6 +8,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 34
+
+- Uploads calculam o SHA-256 completo e os checksums dos chunks durante a leitura dos bytes enviados, com preparação sequencial da origem e memória limitada. Elimina a varredura integral paralela que competia com os envios em HDDs.
+
 ## [1.1.2] - 2026-12-19
 
 ### Build 33

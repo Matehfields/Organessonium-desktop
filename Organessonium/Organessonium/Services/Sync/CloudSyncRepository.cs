@@ -216,10 +216,22 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
             if (source.Length != local.Size || File.GetLastWriteTimeUtc(sourcePath).Ticks != local.WriteTicks)
                 throw new IOException("O arquivo mudou antes do envio; será verificado novamente.");
             await using var destination = new FileStream(snapshot.FullName, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, true);
-            await source.CopyToAsync(destination, token);
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var reservation = await RamUploadBudget.ReserveBytesAsync(128 * 1024, token);
+            var buffer = new byte[128 * 1024];
+            try
+            {
+                int read;
+                while ((read = await source.ReadAsync(buffer, token)) != 0)
+                {
+                    digest.AppendData(buffer, 0, read);
+                    await destination.WriteAsync(buffer.AsMemory(0, read), token);
+                }
+                if (destination.Length != local.Size || Convert.ToHexStringLower(digest.GetHashAndReset()) != local.Hash)
+                    throw new IOException("O conteúdo mudou durante a preparação; nada foi publicado.");
+            }
+            finally { CryptographicOperations.ZeroMemory(buffer); }
         }
-        if (await HashAsync(snapshot.FullName, token) != local.Hash)
-            throw new IOException("O conteúdo mudou durante a preparação; nada foi publicado.");
         var pending = await _transfers.RecoverableAsync(token);
         var transfer = pending.FirstOrDefault(t => t.SyncFolderId == folder.SyncFolderId && t.FileId == fileId && t.SyncHash == local.Hash);
         var count = ArchiveSplitter.GetPartCount(local.Size, EncryptionService.MaximumPlaintextPayloadBytes);
@@ -267,11 +279,11 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
         if (count != transfer.TotalChunks || chunkBytes > EncryptionService.MaximumPlaintextPayloadBytes)
             throw new InvalidDataException("O layout do checkpoint não corresponde ao conteúdo sincronizado.");
         await using var streamingChecksums = await StreamingUploadChecksums.StartAsync(transfer, _transfers,
-            () => PreparedVideoUpload.OpenFile(snapshot), local.Size, chunkBytes, token);
+            () => PreparedVideoUpload.OpenSequentialFile(snapshot), local.Size, chunkBytes, token);
         var encryption = new EncryptedPayloadContext(fileId, transfer.Encryption!, EncryptedPayloadRoles.Original, 0, count)
         {
             Checksums = transfer.UploadChecksumPending ? null : transfer.Checksums,
-            UploadPlaintextObserved = streamingChecksums == null ? null : streamingChecksums.ObserveAsync
+            ReadUploadPlaintext = streamingChecksums == null ? null : streamingChecksums.ReadAsync
         };
         var uploader = new ForumUploader(_api, _settings.AppsForumId, MetadataCodec.ForStore(_store));
         using var memory = new UploadMemoryCoordinator(_settings.EffectiveUploadThreads);
@@ -301,6 +313,8 @@ public sealed class CloudSyncRepository : ICloudSyncRepository, IDisposable
             if (result.ChunkCount != count || (result.ChunkReferences == null && result.ChunkMessageIds.Any(string.IsNullOrWhiteSpace)))
                 throw new InvalidDataException("O upload não confirmou todos os chunks.");
             if (streamingChecksums != null) await streamingChecksums.CompleteAsync(token);
+            if (transfer.Checksums != null && transfer.Checksums.Sha256 != local.Hash)
+                throw new PayloadChecksumException("O conteúdo enviado não corresponde à revisão sincronizada.");
             var payload = new FileMetadata
             {
                 FileId = fileId, ThreadId = result.ThreadId, Name = transfer.FileName, SizeBytes = local.Size,

@@ -31,9 +31,13 @@ public sealed partial class ForumUploader
         var completed = references.Count;
         progress?.Invoke(completed);
         var missing = Enumerable.Range(0, count).Where(index => !references.ContainsKey(index)).ToArray();
-        var pending = missing.Select(async index =>
+        var orderedPreparation = encryption.ReadUploadPlaintext != null && count > 1;
+        using var preparationLifetime = orderedPreparation ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
+        var sendToken = preparationLifetime?.Token ?? token;
+
+        async Task UploadPartAsync(int index, PreparedUploadPart part)
         {
-            using var part = await prepare(index).ConfigureAwait(false);
+            using var ownedPart = part;
             part.TransferProgress = bytes => wireProgress?.Invoke(index, bytes);
             async Task ConfirmAsync(ChunkReference reference)
                 {
@@ -42,17 +46,45 @@ public sealed partial class ForumUploader
                             part.Length, part.LogicalSizeBytes, reference.AttachmentId)]));
                 }
             var companion = index == missing[0] && encryption.Role == EncryptedPayloadRoles.Original && shared.Companion != null
-                ? await shared.Companion.ConfigureAwait(false) : null;
+                ? await shared.Companion.WaitAsync(sendToken).ConfigureAwait(false) : null;
             var context = encryption.WithChunkIndex(index).WithChunkCount(count);
             var reference = companion == null
                 ? await shared.Manager.Batcher.SendAsync(shared.Reservation, context, part, ConfirmAsync,
-                    token, bodyGate, onWait, activity).ConfigureAwait(false)
+                    sendToken, bodyGate, onWait, activity).ConfigureAwait(false)
                 : await shared.Manager.Batcher.SendWithCompanionAsync(shared.Reservation, context, part, ConfirmAsync, companion,
-                    token, bodyGate, onWait, activity).ConfigureAwait(false);
+                    sendToken, bodyGate, onWait, activity).ConfigureAwait(false);
             lock (references) references[index] = reference;
             progress?.Invoke(Interlocked.Increment(ref completed));
-        }).ToArray();
-        await Task.WhenAll(pending).ConfigureAwait(false);
+        }
+
+        if (orderedPreparation)
+        {
+            var pending = new List<Task>(missing.Length);
+            try
+            {
+                foreach (var index in missing)
+                {
+                    sendToken.ThrowIfCancellationRequested();
+                    var part = await prepare(index).ConfigureAwait(false);
+                    try { await PreparedUploadPart.PrefetchAsync([part], sendToken).ConfigureAwait(false); }
+                    catch { part.Dispose(); throw; }
+                    pending.Add(UploadPartAsync(index, part));
+                }
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            }
+            catch
+            {
+                await preparationLifetime!.CancelAsync().ConfigureAwait(false);
+                try { await Task.WhenAll(pending).ConfigureAwait(false); }
+                catch (Exception) { /* Preserve the preparation or send error. */ }
+                throw;
+            }
+        }
+        else
+        {
+            await Task.WhenAll(missing.Select(async index =>
+                await UploadPartAsync(index, await prepare(index).ConfigureAwait(false)).ConfigureAwait(false))).ConfigureAwait(false);
+        }
         return ForumUploadResult.FromReferences(shared.Reservation.ThreadId, batchId, references.Values.OrderBy(reference => reference.Index).ToArray());
     }
 }
