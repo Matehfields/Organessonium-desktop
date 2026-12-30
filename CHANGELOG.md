@@ -6,7 +6,11 @@ O formato segue os princípios de [Keep a Changelog](https://keepachangelog.com/
 A versão pública segue [Semantic Versioning](https://semver.org/lang/pt-BR/), com um
 número de build independente. A fonte única dos dois valores é `Version.props`.
 
-## [Não lançado]
+## [1.1.3] - 2026-12-30
+
+### Build 40
+
+- Consolidação das alterações das builds 34 a 39 para a versão estável 1.1.3.
 
 ### Build 39
 

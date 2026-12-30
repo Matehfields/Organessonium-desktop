@@ -11,7 +11,7 @@
     Use tools/version.ps1 para alterar estes valores com validação.
   -->
   <PropertyGroup>
-    <OrganessoniumVersion>1.1.2</OrganessoniumVersion>
-    <OrganessoniumBuild>39</OrganessoniumBuild>
+    <OrganessoniumVersion>1.1.3</OrganessoniumVersion>
+    <OrganessoniumBuild>40</OrganessoniumBuild>
   </PropertyGroup>
 </Project>
