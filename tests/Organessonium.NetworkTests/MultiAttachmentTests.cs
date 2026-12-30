@@ -140,8 +140,9 @@ internal static partial class Program
                 onDetailedProgress: item => { lock (downloadProgress) downloadProgress.Add(item); });
             await Task.Delay(50);
             RequireSync(encryptedDiskFiles == 0 && downloadProgress.Where(item => !item.Assembling).All(item => item.Percent <= 99) &&
-                downloadProgress.Any(item => item.Assembling && item.Message.Contains("integridade")) && downloadProgress.Last().Percent == 100,
-                "download gravou ciphertext no disco, manteve a montagem ou não concluiu em 100%");
+                downloadProgress.All(item => item.Verification != DownloadVerificationStage.Final && !item.Message.Contains("Montando")) &&
+                downloadProgress.Last().Percent == 100 && download.DownloadSha256 == Convert.ToHexStringLower(SHA256.HashData(original)),
+                "download gravou ciphertext no disco, releu o arquivo, perdeu o digest ou não concluiu em 100%");
             RequireSync((await File.ReadAllBytesAsync(assembled.FullName)).SequenceEqual(original) && server.MessageLists == listsBefore &&
                 server.MessageGets - getsBefore == loaded.ChunkReferences!.Select(reference => reference.MessageId).Distinct().Count() &&
                 confirmedIds.Take(2).All(id => server.CdnReads.ContainsKey(id)),

@@ -164,7 +164,7 @@ internal static partial class Program
             cached.Length == inputs.Length && cached.Select(entry => entry.FileId).ToHashSet().SetEquals(inputs.Select(state => state.FileId)),
             "a resposta HTTP incompleta travou a fila ou gerou metadados duplicados");
         RequireSync(scripts.Count(script => script.Contains("_opsUploadFileProgress") && script.Contains("\"done\"")) == inputs.Length &&
-            scripts.Any(script => script.Contains("Aguardando conexão", StringComparison.Ordinal)) &&
+            scripts.Any(script => script.Contains(NetworkRetryPolicy.WaitingMessage, StringComparison.Ordinal)) &&
             (await h.Transfers.RecoverableAsync()).Count == 0,
             "o painel ou os checkpoints não acompanharam a retomada da confirmação");
         return TestOutcome.Pass();

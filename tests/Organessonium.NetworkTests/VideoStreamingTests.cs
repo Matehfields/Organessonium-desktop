@@ -127,10 +127,12 @@ internal static partial class Program
             [new VideoAttachment(0, "fixture-message", "chunk.bin", "https://cdn.invalid/chunk", payload.Length)],
             crypto, context, source.Length, new HttpClient(handler, false));
         // A blocking collection keeps the measured baseline stable while the budget is filled.
+        RamUploadBudget.Pool.TrimFreeBuffers();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
-        var pressureBytes = AppMemoryBudget.AdmissionBytes - AppMemoryBudget.CommittedBytes() - 8L * 1024 * 1024;
+        var nativeBaseline = Math.Max(0, AppMemoryBudget.CommittedBytes() - RamUploadBudget.Pool.AllocatedBytes);
+        var pressureBytes = AppMemoryBudget.AdmissionBytes - nativeBaseline - 4L * 1024 * 1024;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var pressure = await RamUploadBudget.ReserveExternalBytesAsync(pressureBytes, 0, timeout.Token);
         using (var cancelled = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))

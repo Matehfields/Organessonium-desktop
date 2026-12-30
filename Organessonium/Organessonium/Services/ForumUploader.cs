@@ -726,14 +726,14 @@ public sealed class PreparedUploadPart : IDisposable
     {
         if (_prepareForSend == null)
         {
-            using var stream = OpenRead();
+            using var stream = new UploadWireProgressStream(OpenRead(), TransferProgress);
             await stream.CopyToAsync(destination, 64 * 1024, token).ConfigureAwait(false);
             return;
         }
         ObjectDisposedException.ThrowIf(_replay == null, this);
         using var part = Interlocked.Exchange(ref _prefetched, null) ?? await PrepareForBodyAsync(token).ConfigureAwait(false);
         part.TransferProgress = TransferProgress;
-        using var input = part.OpenRead();
+        using var input = new UploadWireProgressStream(part.OpenRead(), part.TransferProgress);
         await input.CopyToAsync(destination, 64 * 1024, token).ConfigureAwait(false);
         // The bytes are already in the HTTP stream. Do not retain this chunk while awaiting the reply.
     }
@@ -761,13 +761,11 @@ public sealed class PreparedUploadPart : IDisposable
     {
         if (File != null)
         {
-            var fileStream = File.OpenRead();
-            return new UploadWireProgressStream(fileStream, TransferProgress);
+            return File.OpenRead();
         }
 
         var lease = _memoryLease ?? throw new ObjectDisposedException(nameof(PreparedUploadPart));
-        var stream = lease.OpenCiphertextStream(_memoryLength);
-        return new UploadWireProgressStream(stream, TransferProgress);
+        return lease.OpenCiphertextStream(_memoryLength);
     }
 
     public void Dispose()

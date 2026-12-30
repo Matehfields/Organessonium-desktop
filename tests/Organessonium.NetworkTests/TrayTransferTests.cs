@@ -40,15 +40,11 @@ internal static partial class Program
             var downloader = new ForumDownloader(api, h.Settings, h.Encryption, () => new HttpClient(handler, false));
             var download = downloader.DownloadAndAssembleAsync(existing, h.Directory.CreateSubdirectory("destination"), _ => { });
             await Task.WhenAll(handler.UploadStarted.Task, handler.DownloadStarted.Task).WaitAsync(TimeSpan.FromSeconds(20));
+            RequireSync(controller.HasTransfersInProgress, "a transferência não foi registrada antes de fechar a janela");
             window.Close();
-            TaskCompletionSource<bool>? closeConfirmation = null;
-            for (var attempt = 0; attempt < 100 && closeConfirmation == null; attempt++)
-            {
-                closeConfirmation = typeof(AppController).GetField("_closeConfirmationResponse", flags)!.GetValue(controller) as TaskCompletionSource<bool>;
-                if (closeConfirmation == null) await Task.Delay(20);
-            }
-            RequireSync(closeConfirmation?.TrySetResult(true) == true,
-                "fechar para a bandeja não pediu confirmação para manter as transferências");
+            RequireSync(typeof(AppController).GetField("_closeConfirmationResponse", flags)!.GetValue(controller) == null &&
+                !(bool)typeof(MainWindow).GetField("_closeConfirmationPending", flags)!.GetValue(window)!,
+                "fechar para a bandeja pediu confirmação apesar de manter as transferências");
             RequireSync(!window.IsVisible && !closed.Task.IsCompleted &&
                 !(bool)typeof(MainWindow).GetField("_shutdownInProgress", flags)!.GetValue(window)! &&
                 ReferenceEquals(typeof(MainWindow).GetField("_controller", flags)!.GetValue(window), controller),

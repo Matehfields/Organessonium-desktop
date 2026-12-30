@@ -8,6 +8,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 39
+
+- A leitura dos chunks preparados preserva o acesso ao buffer em RAM e o envio HTTP continua registrando progresso e inatividade. As regressões de transferências e vídeo foram alinhadas ao estado atual da retomada, do SHA-256 incremental, do orçamento de memória e do fechamento para a bandeja.
+
 ### Build 38
 
 - O teste de renderização nativa do PDF no CI Linux utiliza X11 em Xvfb com renderização por software e repete capturas temporariamente indisponíveis.
