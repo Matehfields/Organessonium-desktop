@@ -13,10 +13,10 @@ internal sealed class DownloadFileLayout
     internal IReadOnlyList<DownloadRegion> Regions => Volatile.Read(ref _regions);
     internal long Length => Interlocked.Read(ref _length);
 
-    internal DownloadFileLayout(IEnumerable<(int Index, long WireLength)> parts, bool encrypted, PayloadChecksums? checksums)
+    internal DownloadFileLayout(IEnumerable<(int Index, long WireLength)> parts, bool encrypted, PayloadChecksums? checksums, bool allowEmpty = false)
     {
         Append(parts, encrypted);
-        Validate(checksums);
+        if (!allowEmpty || _regions.Count > 0) Validate(checksums);
     }
 
     // One discovery producer publishes immutable regions while payload workers read earlier ones.

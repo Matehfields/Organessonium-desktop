@@ -17,7 +17,7 @@ redistribuição.
 
 ## Release de mídia
 
-Os ativos são publicados uma vez em uma release separada, com a tag `media-assets-v1`.
+Os ativos atuais foram publicados em uma release separada, com a tag `media-assets-v1`. Essa versão contém o AVS2 anterior à correção de baseline; não deve ser substituída silenciosamente.
 Essa tag não é uma versão do aplicativo e não deve ser usada para releases estáveis.
 
 ### Opção A: GitHub CLI
@@ -72,7 +72,7 @@ necessário para baixar mídia pública.
 
 ## Quando a mídia mudar
 
-1. Gere e verifique os novos arquivos localmente.
+1. Gere e verifique os novos arquivos localmente seguindo a [receita de reconstrução](../Organessonium/Organessonium/media/build/README.md). A instalação do novo runtime exige a regressão AVS2 em CPU sem AVX (Intel SDE ou CPU real restrita), além das verificações normais de mídia.
 2. Atualize `source-manifest.json` e os avisos aplicáveis.
 3. Publique uma nova release, por exemplo `media-assets-v2`.
 4. Atualize o padrão de `Get-MediaAssets.ps1` e os workflows, ou passe `-Tag` explicitamente.

@@ -799,6 +799,8 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         Func<UploadBodySlot>? bodySlotFactory = null, string? nonce = null)
     {
         ValidateAttachmentCount(files.Count);
+        if (nonce == null && (waitForTransientNetwork || NetworkRetryPolicy.WaitingForTransferConnection))
+            nonce = Guid.NewGuid().ToString("N")[..24];
         using var response = await SendAsync(() =>
         {
             var request = new HttpRequestMessage(HttpMethod.Post, $"channels/{channelId}/messages");
@@ -1012,7 +1014,7 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
             stream.Dispose();
             throw new ArgumentException($"O anexo excede o limite de {DiscordLimits.AttachmentBytes} bytes configurado para o Discord.");
         }
-        var content = new StreamContent(stream);
+        var content = new StreamContent(stream is UploadWireProgressStream ? stream : new UploadWireProgressStream(stream));
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         return content;
     }
@@ -1060,7 +1062,9 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                 {
                     onTransferActivity?.Invoke(true);
                     transferActivityStarted = onTransferActivity != null;
-                    response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                    response = waitForTransientNetwork || NetworkRetryPolicy.WaitingForTransferConnection
+                        ? await NetworkRetryPolicy.SendRestAsync(_http, request, _responseTimeout, cancellationToken)
+                        : await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                     diagnosticRequest?.HttpStatus((int)response.StatusCode);
                     reservation.Observe(response);
                 }
@@ -1072,6 +1076,7 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                 catch (HttpRequestException) when (!replayingAcknowledgement && replayUnknownResult && (shouldWaitForTransientNetwork || attempt < 11))
                 {
                     bodySlot?.Dispose();
+                    EndTransferActivity();
                     await WaitTransientRetryAsync(attempt, onRateLimitWait, cancellationToken);
                     continue;
                 }
@@ -1079,6 +1084,7 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                                                          (shouldWaitForTransientNetwork || attempt < 11))
                 {
                     bodySlot?.Dispose();
+                    EndTransferActivity();
                     await WaitTransientRetryAsync(attempt, onRateLimitWait, cancellationToken);
                     continue;
                 }
@@ -1093,10 +1099,14 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                 finally
                 {
                     bodySlot?.Dispose();
-                    if (transferActivityStarted)
-                    {
-                        onTransferActivity!(false);
-                    }
+                    EndTransferActivity();
+                }
+
+                void EndTransferActivity()
+                {
+                    if (!transferActivityStarted) return;
+                    transferActivityStarted = false;
+                    onTransferActivity!(false);
                 }
 
                 // ResponseHeadersRead ends when headers arrive. Consume the small REST reply here so
@@ -1120,7 +1130,11 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
 
                 if (response.IsSuccessStatusCode)
                 {
-                    if (responseError == null) return response;
+                    if (responseError == null)
+                    {
+                        NetworkRetryPolicy.ReportNetworkRestored();
+                        return response;
+                    }
                     response.Dispose();
                     var readOnly = request.Method == HttpMethod.Get || request.Method == HttpMethod.Head;
                     if (replayUnknownResult && (readOnly || replayResponseLoss && !replayingAcknowledgement) &&
@@ -1137,6 +1151,7 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
                 {
                     if (response.StatusCode == HttpStatusCode.TooManyRequests)
                     {
+                        NetworkRetryPolicy.ReportNetworkRestored();
                         var (retry, global) = await ResolveRetryAfterAsync(response, cancellationToken, readBody: responseError == null);
                         _rateLimiter.Block(reservation, retry, global);
                         if (replayingAcknowledgement)
@@ -1179,9 +1194,9 @@ public async Task<IReadOnlyList<DiscordMessageDto>> GetMessagesAsync(
         Func<TimeSpan, Task>? onRateLimitWait,
         CancellationToken cancellationToken)
     {
-        NetworkRetryPolicy.ReportNetworkWait();
+        var reported = NetworkRetryPolicy.ReportNetworkWait();
         var delayMs = Math.Min(8000, 500 * Math.Pow(2, Math.Min(attempt, 4)));
-        return WaitWithProgressAsync(TimeSpan.FromMilliseconds(delayMs), onRateLimitWait, cancellationToken);
+        return WaitWithProgressAsync(TimeSpan.FromMilliseconds(delayMs), reported ? null : onRateLimitWait, cancellationToken);
     }
 
     private static async Task WaitWithProgressAsync(

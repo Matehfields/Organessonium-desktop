@@ -71,9 +71,9 @@ foreach ($relativePath in $filesToScan) {
         continue
     }
 
-    $path = Join-Path $root $relativePath.Replace('/', '\')
+    $path = Join-Path $root $portablePath
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-    $info = Get-Item -LiteralPath $path
+    $info = Get-Item -LiteralPath $path -Force
     if ($info.Length -gt 12MB) {
         Write-Warning "Arquivo grande ignorado pela varredura de segredos: $portablePath"
         continue

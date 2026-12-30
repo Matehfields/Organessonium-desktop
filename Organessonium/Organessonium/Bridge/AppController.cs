@@ -324,6 +324,8 @@ public sealed partial class AppController : IAsyncDisposable
             case "moveItem": _ = RunAsync(() => QueueLibraryMutationAsync(LibraryMutationKind.Move, JsonSerializer.Serialize(new[] { ArgString(args, 0) }), ArgString(args, 1))); return Task.CompletedTask;
             case "updateFolderColor": _ = RunAsync(() => UpdateFolderColorAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
             case "renameItem": _ = RunAsync(() => RenameItemAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
+            case "verifyFileIntegrity": _ = RunAsync(() => VerifyFileIntegrityAsync(ArgString(args, 0), ArgString(args, 1), ArgString(args, 2))); return Task.CompletedTask;
+            case "cancelFileIntegrity": CancelFileIntegrity(ArgString(args, 0)); return Task.CompletedTask;
             case "requestFileInformation": _ = RunAsync(() => SendFileInformationAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
             case "copyFile": _ = RunAsync(() => CopyFileAsync(ArgString(args, 0))); return Task.CompletedTask;
             case "downloadVersion": _ = RunAsync(() => StartVersionDownloadAsync(ArgString(args, 0), ArgString(args, 1))); return Task.CompletedTask;
@@ -2612,6 +2614,10 @@ public sealed partial class AppController : IAsyncDisposable
                 if (cancellationToken.IsCancellationRequested) throw;
             }
             catch (Exception error) when (TransferMemoryPressureException.Find(error) is { } pressure) { throw pressure; }
+            catch (Exception error) when (PauseRequested(opId, index) && NetworkRetryPolicy.IsTransient(error)) { throw; }
+            catch (Exception error) when (!fileToken.IsCancellationRequested && NetworkRetryPolicy.IsTransient(error) &&
+                _operationTransferStates.GetValueOrDefault(TransferKey(opId, index)) is { Storage.Shared: true } checkpoint &&
+                TransferStatuses.IsRecoverable(checkpoint.Status)) { throw; }
             catch (Exception ex)
             {
                 Debug.WriteLine("[Upload] " + ex.Message);
@@ -2875,6 +2881,8 @@ public sealed partial class AppController : IAsyncDisposable
             }
 
             _operationTransferStates[TransferKey(opId, fileIndex)] = transferState;
+            if (_transferPauses.TryGetValue(TransferKey(opId, fileIndex), out var livePause))
+                transferState.LiveResume = livePause.ResumeState;
             if (!transferState.UploadChecksumPending) transferState.Checksums?.Validate(sourceLength, totalChunks);
             if (!useBatchUi && (transferState.SharedAllocationPending || transferState.Storage?.Shared == true ||
                                 transferState.Replacement != null))
@@ -2936,7 +2944,7 @@ public sealed partial class AppController : IAsyncDisposable
                     fileIndex,
                     fileTotal,
                     -1,
-                    $"Aguardando conexão com o Discord - retomando em {seconds}s",
+                    $"Aguardando limite do Discord - retomando em {seconds}s",
                     throttle,
                     true,
                     useBatchUi,
@@ -2983,8 +2991,11 @@ public sealed partial class AppController : IAsyncDisposable
             using var checkpointGate = new SemaphoreSlim(1, 1);
             if (sharedUpload != null && ThumbnailCache.IsImage(name) && transferState.ThumbnailRef == null && uploadedMap.Count < totalChunks)
                 sharedUpload.Companion = PrepareImageCompanionAsync(file, transferState, checkpointGate, cancellationToken, onPreviewSize, onBytesUploaded);
-            var byteProgress = new UploadByteProgress(sourceLength, chunkSizeBytes, transferState.Encryption != null,
-                (logical, wire) => { if (onBytesUploaded != null) _ = onBytesUploaded(logical, wire); });
+            var byteProgress = transferState.LiveResume?.UploadProgress;
+            if (byteProgress == null || !byteProgress.Matches(sourceLength, chunkSizeBytes, transferState.Encryption != null))
+                byteProgress = new UploadByteProgress(sourceLength, chunkSizeBytes, transferState.Encryption != null,
+                    (logical, wire) => { if (onBytesUploaded != null) _ = onBytesUploaded(logical, wire); });
+            if (transferState.LiveResume != null) transferState.LiveResume.UploadProgress = byteProgress;
             foreach (var index in uploadedMap.Keys) byteProgress.Confirm(index);
             var confirmedParts = uploadedMap.Count;
             var restoredParts = confirmedParts;
@@ -3053,7 +3064,7 @@ public sealed partial class AppController : IAsyncDisposable
             await using var streamingChecksums = transferState.Encryption == null ? null :
                 await StreamingUploadChecksums.StartAsync(transferState, _transferManager, preparedVideo.OpenSequentialRead,
                     sourceLength, checked((int)chunkSizeBytes), cancellationToken, preparedVideo.ValidateSource);
-            if (streamingChecksums != null && restoredParts > 0)
+            if (streamingChecksums?.HasUnhashedConfirmedParts == true)
                 await ReportUploadItemProgressAsync(opId, fileIndex, fileTotal, -1,
                     "Verificando partes do upload anterior...", throttle, true, useBatchUi,
                     batchStatus: "queued", progressTracker: progressTracker);
@@ -3505,7 +3516,8 @@ public sealed partial class AppController : IAsyncDisposable
         _ = RunAsync(async () =>
         {
             using var networkStatus = NetworkRetryPolicy.TransferScope(cancellationToken,
-                () => { if (!cancellationToken.IsCancellationRequested) _ = OpsUpdateAsync(opId, "waiting", "Aguardando rede..."); });
+                () => _ = OpsUpdateAsync(opId, "waiting", NetworkRetryPolicy.WaitingMessage),
+                () => _ = OpsUpdateAsync(opId, "active", "Retomando download..."));
             TransferState? transferState = null;
             long totalDownloadBytes = 0;
             long totalReceivedBytes = 0;
@@ -3530,13 +3542,13 @@ public sealed partial class AppController : IAsyncDisposable
                         dest,
                         transferState,
                         _transferManager,
-                        msg => _ = OpsUpdateAsync(opId, "active", msg),
+                        msg => _ = ReportDownloadStatusAsync(opId, msg),
                         attemptToken,
                         progress =>
                         {
                             if (ReportDownloadCheck(opId, progress)) return;
                             if (!progress.Assembling)
-                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                _ = ReportDownloadProgressAsync(opId, Math.Min(99, progress.Percent),
                                     $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
@@ -3550,12 +3562,12 @@ public sealed partial class AppController : IAsyncDisposable
                 }
                 else
                 {
-                    await Downloader().DownloadAndAssembleAsync(threadId, dest, msg => _ = OpsUpdateAsync(opId, "active", msg), cancellationToken,
+                    await Downloader().DownloadAndAssembleAsync(threadId, dest, msg => _ = ReportDownloadStatusAsync(opId, msg), cancellationToken,
                         progress =>
                         {
                             if (ReportDownloadCheck(opId, progress)) return;
                             if (!progress.Assembling)
-                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                _ = ReportDownloadProgressAsync(opId, Math.Min(99, progress.Percent),
                                     $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
@@ -3645,6 +3657,9 @@ public sealed partial class AppController : IAsyncDisposable
             var opId = NewId();
             var cancellationToken = BeginTransferOperation(opId);
             await OpsAddAsync(opId, "download", $"{folderName} ({toDownload.Count} arquivo(s))");
+            using var networkStatus = NetworkRetryPolicy.TransferScope(cancellationToken,
+                () => _ = OpsUpdateAsync(opId, "waiting", NetworkRetryPolicy.WaitingMessage),
+                () => _ = OpsUpdateAsync(opId, "active", "Retomando download..."));
             var done = 0;
             var failed = 0;
             var totalBytes = toDownload.Sum(app => Math.Max(0, app.SizeBytes));
@@ -3680,7 +3695,7 @@ public sealed partial class AppController : IAsyncDisposable
                             destDir,
                             transferState,
                             _transferManager,
-                            msg => _ = OpsUpdateAsync(opId, "active", $"({i + 1}/{toDownload.Count}) {msg}"),
+                            msg => _ = ReportDownloadStatusAsync(opId, msg, $"({i + 1}/{toDownload.Count}) "),
                             attemptToken,
                             progress =>
                             {
@@ -3692,7 +3707,7 @@ public sealed partial class AppController : IAsyncDisposable
                                 var overallPercent = totalBytes > 0
                                     ? Math.Clamp((int)Math.Round((completedBeforeFile + Math.Max(0, app.SizeBytes) * progress.Percent / 100d) * 100.0 / totalBytes), 0, 100)
                                     : Percent(done, toDownload.Count);
-                                _ = OpsProgressAsync(opId, Math.Min(99, overallPercent),
+                                _ = ReportDownloadProgressAsync(opId, Math.Min(99, overallPercent),
                                     progress.Assembling ? progress.Message : $"{FormatTransferBytes(aggregate)} / {FormatTransferBytes(totalBytes)} baixados");
                                 if (!progress.Assembling)
                                 {
@@ -4903,6 +4918,9 @@ public sealed partial class AppController : IAsyncDisposable
             var opId = state.TransferId;
             var cancellationToken = BeginTransferOperation(opId);
             await OpsAddAsync(opId, state.TransferType, state.FileName);
+            using var networkStatus = NetworkRetryPolicy.TransferScope(cancellationToken,
+                () => _ = OpsUpdateAsync(opId, "waiting", NetworkRetryPolicy.WaitingMessage),
+                () => _ = OpsUpdateAsync(opId, "active", "Retomando download..."));
             try
             {
                 state.Status = TransferStatuses.Recovering;
@@ -4934,13 +4952,13 @@ public sealed partial class AppController : IAsyncDisposable
                         destination,
                         state,
                         _transferManager,
-                        msg => _ = OpsUpdateAsync(opId, "active", msg),
+                        msg => _ = ReportDownloadStatusAsync(opId, msg),
                         attemptToken,
                         progress =>
                         {
                             if (ReportDownloadCheck(opId, progress)) return;
                             if (!progress.Assembling)
-                                _ = OpsProgressAsync(opId, Math.Min(99, progress.Percent),
+                                _ = ReportDownloadProgressAsync(opId, Math.Min(99, progress.Percent),
                                     $"{FormatTransferBytes(progress.DownloadedBytes)} / {FormatTransferBytes(progress.TotalBytes)} baixados");
                             if (!progress.Assembling)
                             {
@@ -5090,6 +5108,7 @@ public sealed partial class AppController : IAsyncDisposable
         UploadProgressTracker? progressTracker = null)
     {
         if (throttle == null) return;
+        if (batchStatus != "waiting" && NetworkRetryPolicy.IsWaitingForNetwork) return;
         if (useBatchUi)
         {
             var now = Environment.TickCount64;
@@ -6921,6 +6940,7 @@ private static string ClassifyConnectError(Exception ex)
     {
         if (ex is SharedStorageManager.MetadataMutationConflictException ||
             TransferMemoryPressureException.Find(ex) != null) return true;
+        if (NetworkRetryPolicy.IsTransient(ex)) return true;
         if (ex is DiscordApiException api)
         {
             return (int)api.StatusCode == 429 ||

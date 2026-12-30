@@ -7,22 +7,62 @@ const vm = require('node:vm');
 class Element {
     constructor() {
         this.children = [];
+        this.parent = null;
+        this.className = "";
         this.dataset = {};
+        this.attributes = new Map();
         this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
         this.style = { setProperty() {} };
     }
-    set innerHTML(value) { this.html = value; this.children = []; }
+    set innerHTML(value) { this.html = value; this.replaceChildren(); }
     get innerHTML() { return this.html || ''; }
-    appendChild(child) { this.children.push(child); return child; }
-    querySelector() { return new Element(); }
+    get firstElementChild() { return this.children[0] || null; }
+    replaceChildren(...children) {
+        for (const child of this.children) child.parent = null;
+        this.children = [];
+        for (const child of children) this.appendChild(child);
+    }
+    appendChild(child) { return this.insertBefore(child, null); }
+    prepend(child) { this.insertBefore(child, this.firstElementChild); }
+    insertBefore(child, reference) {
+        if (child === reference) return child;
+        child.remove();
+        const index = reference === null ? this.children.length : this.children.indexOf(reference);
+        if (index < 0) throw new Error('Reference is not a child');
+        this.children.splice(index, 0, child);
+        child.parent = this;
+        return child;
+    }
+    remove() {
+        if (!this.parent) return;
+        this.parent.children.splice(this.parent.children.indexOf(this), 1);
+        this.parent = null;
+    }
+    replaceWith(replacement) {
+        if (!this.parent) return;
+        this.parent.insertBefore(replacement, this);
+        this.remove();
+    }
+    querySelector(selector) {
+        if (selector.startsWith('.')) {
+            const name = selector.slice(1);
+            return this.children.find(child => child.className.split(' ').includes(name)) ||
+                (this.innerHTML.includes(name) ? new Element() : null);
+        }
+        return new Element();
+    }
+    querySelectorAll() { return []; }
     addEventListener() {}
-    setAttribute() {}
-    removeAttribute() {}
+    toggleAttribute() {}
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    removeAttribute(name) { this.attributes.delete(name); }
 }
 
 test('favorites and devices stay out of Files while folder cards omit counts', () => {
     const elements = new Map();
     const document = {
+        body: new Element(),
         getElementById(id) {
             if (!elements.has(id)) elements.set(id, new Element());
             return elements.get(id);
@@ -51,6 +91,9 @@ test('favorites and devices stay out of Files while folder cards omit counts', (
         'utf8',
     );
     vm.runInContext(source, context);
+    context.syncSidebarSelection = () => {};
+    context.animateWorkspaceContent = () => {};
+    context.LibrarySearch = { clear() {} };
     vm.runInContext('icon = () => ""; activateWorkspaceTab = () => {}; scheduleCardPreviewSync = () => {}; scheduleVisibleFolderStatistics = () => {}; bindInternalItemDrag = () => {}; bindThumbnailPreview = () => {}', context);
 
     const folder = { type: 'folder', name: 'Fotos', path: '/', parentFolderId: 'root', folderId: 'photos' };
@@ -59,7 +102,7 @@ test('favorites and devices stay out of Files while folder cards omit counts', (
     context.rootItems = [folder];
     context.favoriteItems = [favorite];
     context.deviceItemsInput = [device];
-    vm.runInContext('allApps = rootItems; render()', context);
+    vm.runInContext('window._onAppsLoaded(rootItems)', context);
     const grid = elements.get('files-grid');
     assert.match(grid.children[0].children[0].innerHTML, /Fotos/);
     assert.doesNotMatch(grid.children[0].children[0].innerHTML, /folder-count/);

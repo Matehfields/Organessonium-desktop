@@ -3,6 +3,7 @@ Organessonium/Organessonium/media/build/ffmpeg-config.txt text eol=lf
 
 # Infraestrutura de build e CI: entradas previsíveis entre Windows e Linux.
 *.props text eol=lf
+*.sh text eol=lf
 *.ps1 text eol=crlf
 *.psm1 text eol=crlf
 *.bat text eol=crlf

@@ -139,6 +139,15 @@ internal sealed partial class SharedPayloadBatcher(DiscordApiClient api, Metadat
     private async Task SendBatchAsync(string threadId, IReadOnlyList<Work> batch)
     {
         using var send = CancellationTokenSource.CreateLinkedTokenSource(api.PayloadLifetime);
+        var observers = batch.Select(work => work.NetworkStatus).OfType<NetworkRetryPolicy.TransferNetworkStatus>().Distinct().ToArray();
+        using var networkStatus = NetworkRetryPolicy.TransferScope(send.Token,
+            observers.Length == 0 ? null : () => ReportNetworkStatus(true),
+            observers.Length == 0 ? null : () => ReportNetworkStatus(false), inheritNetworkStatus: false, forwardStatus: true);
+        void ReportNetworkStatus(bool waiting)
+        {
+            foreach (var observer in observers)
+                observer.Report(waiting);
+        }
         var registrations = batch.Select(work => work.Token.Register(() =>
             { if (batch.All(item => item.Token.IsCancellationRequested)) send.Cancel(); })).ToArray();
         try
@@ -215,6 +224,7 @@ internal sealed partial class SharedPayloadBatcher(DiscordApiClient api, Metadat
         Func<TimeSpan, Task>? OnWait, Action<bool>? Activity)
     {
         internal TaskCompletionSource<ChunkReference> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal NetworkRetryPolicy.TransferNetworkStatus? NetworkStatus { get; } = NetworkRetryPolicy.CaptureStatus();
         internal bool TrackedProduction { get; set; }
     }
 }

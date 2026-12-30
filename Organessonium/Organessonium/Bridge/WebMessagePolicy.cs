@@ -34,6 +34,7 @@ internal static class WebMessagePolicy
         ["videoPlayerStats"] = "SS", ["saveVideoPreferences"] = "S", ["prepareVideoFrameDownload"] = "SS",
         ["openPreviewMedia"] = "S", ["createFolder"] = "S", ["moveItems"] = "SS",
         ["moveItem"] = "SS", ["updateFolderColor"] = "SS", ["renameItem"] = "SS", ["requestFileInformation"] = "SS",
+        ["verifyFileIntegrity"] = "SSS", ["cancelFileIntegrity"] = "S",
         ["copyFile"] = "S", ["downloadVersion"] = "SS", ["startUpload"] = "", ["startFolderUpload"] = "",
         ["resolveUploadConflict"] = "SSB", ["cancelTransfers"] = "S", ["cancelUploadFile"] = "SN",
         ["toggleTransferPause"] = "SN", ["resumeTransfers"] = "", ["failInterruptedTransfers"] = "",

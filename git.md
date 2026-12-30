@@ -199,7 +199,16 @@ antes do merge.
 
 ### 5.1 Suíte rápida
 
-Não exige FFmpeg nem ativos de mídia:
+No Linux/macOS, compile e valide os serviços compartilhados pelo backend Electron e os testes JavaScript:
+
+```bash
+bash tools/run-tests.sh --skip-media
+bash tools/run-tests.sh --restricted-cpu
+```
+
+O segundo comando também valida o FFmpeg do sistema. Os testes executam dados isolados e HTTP em loopback; a restrição de intrínsecos gerenciados não representa uma CPU física emulada. Use `--configuration Debug`, `--no-restore` ou `--no-build` conforme necessário. O script PowerShell encaminha suas opções equivalentes ao runner nativo em Linux/macOS.
+
+No Windows, a suíte WPF rápida não exige FFmpeg nem ativos de mídia:
 
 ```powershell
 pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia
@@ -217,7 +226,16 @@ por software. A matriz de homologação de Windows 10 e CPU antiga está em
 
 ### 5.2 Testes de interface
 
-Alguns testes abrem janelas WebView2 ocultas ou visíveis:
+Para o Electron no Linux/macOS, execute:
+
+```bash
+npm --prefix desktop-electron ci
+bash tools/run-tests.sh --include-ui
+```
+
+A sessão precisa de chaveiro desbloqueado e ambiente gráfico. O smoke abre uma janela isolada e verifica inclusive a renderização do PDF. A suíte não acessa a biblioteca real.
+
+No Windows, alguns testes WPF abrem janelas WebView2 ocultas ou visíveis:
 
 ```powershell
 pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia -IncludeUi
@@ -228,7 +246,7 @@ aplicativo.
 
 ### 5.3 Testes de mídia
 
-Exigem `Organessonium/Organessonium/media/runtime-package.zip` e, para os testes que
+No Linux/macOS os testes portáveis usam o FFmpeg encontrado no PATH; os testes Windows WPF exigem `Organessonium/Organessonium/media/runtime-package.zip` e, para os testes que
 sondam mídia, um `ffprobe.exe` da mesma distribuição do FFmpeg:
 
 ```powershell
@@ -252,6 +270,8 @@ embutido com `Organessonium.exe --verify-media-runtime`.
 
 ### 6.1 Requisitos
 
+A edição Electron pode ser desenvolvida nativamente em Linux/macOS com SDK .NET, Node.js 24 e os requisitos do [README](README.md#desenvolvimento-local). Os requisitos abaixo são da edição WPF.
+
 - Windows 10 versão 2004 (build 19041) ou posterior, x64.
 - .NET SDK `10.0.401` (fixado em `global.json`).
 - Git.
@@ -265,6 +285,18 @@ framework-dependent, com referências condicionais; um único lock ficaria incon
 As versões dos pacotes são fixadas nos `.csproj`, e o SDK é fixado em `global.json`.
 
 ### 6.2 Restaurar, compilar e executar
+
+Electron em Linux/macOS/Windows:
+
+```bash
+dotnet build Organessonium/Organessonium.ElectronBackend -c Release
+npm --prefix desktop-electron ci
+npm --prefix desktop-electron start
+```
+
+Se o SDK foi instalado por usuário, configure `DOTNET_ROOT` e o PATH para o diretório do SDK. No Linux/macOS não compile a solução WPF como etapa de desenvolvimento local.
+
+WPF no Windows:
 
 ```powershell
 dotnet restore Organessonium/Organessonium.slnx
@@ -500,7 +532,7 @@ arquivos de mídia grandes, certificados ou mudanças de versão não autorizada
   e alteração autorizada de versão.
 - `tools/check-repository.ps1`, `tools/check-secrets.ps1` e
   `tools/check-version-metadata.ps1`: verificações locais e de CI.
-- `tools/run-tests.ps1`: suíte rápida, interface e mídia.
+- `tools/run-tests.ps1`: suíte WPF rápida, interface e mídia; encaminha para `tools/run-tests.sh` em Linux/macOS.
 - Limpeza do workspace: apenas `artifacts/releases` é preservado; saídas de teste,
   revisão e `media-build` são descartáveis.
 - `release/Build-Releases.ps1`: versão central, metadados, assinatura de portáteis,

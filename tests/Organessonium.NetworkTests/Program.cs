@@ -50,6 +50,7 @@ internal static partial class Program
         ("fileChecksumsTransferAndResume", FileChecksumsTransferAndResumeAsync),
         ("uploadChecksumOverlapsNetworkAndResumes", UploadChecksumOverlapsNetworkAndResumesAsync),
         ("uploadSourceReadOnce", UploadSourceReadOnceAsync),
+        ("liveTransferResumeWithoutReread", LiveTransferResumeWithoutRereadAsync),
         ("uploadPreemptsBackgroundCleanup", UploadPreemptsBackgroundCleanupAsync),
         ("maintenanceYieldsToMutations", MaintenanceYieldsToMutationsAsync),
         ("mutationIdentityAndWriteBatches", MutationIdentityAndWriteBatchesAsync),

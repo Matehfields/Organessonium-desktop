@@ -13,6 +13,8 @@ internal sealed class DownloadIntegrity : IDisposable
     private TaskCompletionSource _advanced = NewSignal();
     private int _next;
 
+    internal int PrefixCount { get { lock (_sync) return _next; } }
+
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal void Add(int index, ReadOnlyMemory<byte> bytes, IDisposable owner)
@@ -78,12 +80,20 @@ internal sealed class DownloadIntegrity : IDisposable
         }
     }
 
-    public void Dispose()
+    internal void ReleasePending()
     {
         lock (_sync)
         {
             foreach (var region in _pending.Values) region.Owner.Dispose();
             _pending.Clear();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            ReleasePending();
             _whole.Dispose();
         }
     }

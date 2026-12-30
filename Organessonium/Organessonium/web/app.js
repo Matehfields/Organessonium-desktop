@@ -2399,7 +2399,8 @@ function paintUploadRow(batch, index, row) {
     const file = batch.files[index];
     const previousStatus = row.dataset.fileStatus;
     row.dataset.fileStatus = file.status;
-    if (previousStatus !== file.status) updateTransferPauseButton(row.querySelector('.op-file-icon'), batch.id, index, file.status);
+    if (previousStatus !== file.status) updateTransferPauseButton(row.querySelector('.op-file-icon'), batch.id, index,
+        file.waitingForPublication ? 'finalizing' : file.status);
     const cancelButton = row.querySelector('.op-file-cancel');
     cancelButton.disabled = file.cancelling || uploadTerminalStates.has(file.status);
     const detail = row.querySelector('.op-file-detail');
@@ -2465,9 +2466,12 @@ function renderVisibleUploadRows() {
 function updateUploadFile(batch, index, status, percent, message, refresh = true, resuming = false) {
     const file = batch.files[index];
     if (!file || uploadTerminalStates.has(file.status)) return;
-    const normalizedStatus = uploadFileStates.has(status) ? status : 'active';
+    let normalizedStatus = uploadFileStates.has(status) ? status : 'active';
     if (!resuming && file.status === 'paused' && ['queued','active','processing','finalizing','waiting'].includes(normalizedStatus)) return;
-    if (!resuming && file.status === 'finalizing' && ['queued','active','processing','waiting'].includes(normalizedStatus)) return;
+    if (!resuming && file.status === 'finalizing' && ['queued','active','processing'].includes(normalizedStatus)) return;
+    if (file.status === 'finalizing' && normalizedStatus === 'waiting') file.waitingForPublication = true;
+    if (file.waitingForPublication && normalizedStatus === 'active') normalizedStatus = 'finalizing';
+    if (resuming || normalizedStatus === 'finalizing' || uploadTerminalStates.has(normalizedStatus)) file.waitingForPublication = false;
     const incomingPercent = Number(percent);
     const previous = file.progress;
     if (Number.isFinite(incomingPercent) && incomingPercent >= 0)

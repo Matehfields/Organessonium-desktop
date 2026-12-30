@@ -8,6 +8,17 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 37
+
+- Pausa e recuperação de rede na mesma sessão preservam o SHA-256 incremental dos uploads e downloads, inclusive após hibernação. Downloads reaproveitam o prefixo durável local e consultam somente os chunks ainda necessários. O painel indica a espera de rede sem perder o progresso; requisições usam prazos de inatividade e retomada automática.
+
+- Verificação de integridade na tela de informações de arquivos, com leitura dos chunks em RAM, conferência de hashes e autenticação, progresso, cancelamento e indicação da parte que falhar. Arquivos legados sem checksums distinguem autenticação de simples disponibilidade.
+
+- Desenvolvimento e regressões Electron nativos em Linux/macOS, com runner Bash, configuração do .NET instalado por usuário e pipeline Linux reutilizando os testes portáveis.
+- Correção dos testes JavaScript de separação da biblioteca e do smoke gráfico Electron em Wayland.
+- A receita AVS2 aplica a baseline de CPU e corrige o alinhamento da pilha x64 em DAVS2/XAVS2, mantendo o despacho de SIMD. A instalação de novos ativos exige regressão real de codificação/decodificação sem AVX.
+- README reorganizado, com os contratos avançados e detalhes de distribuição Windows preservados em documentos separados. Registro do teste bem-sucedido do mantenedor em Intel Core i5-650, sem perda perceptível de desempenho.
+
 ### Build 36
 
 - Tipos MIME conhecidos, como ZIP, RAR, 7z e documentos, são registrados nos novos uploads e identificados localmente nas informações de arquivos anteriores.

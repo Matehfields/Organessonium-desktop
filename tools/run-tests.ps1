@@ -13,6 +13,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+if ($IsLinux -or $IsMacOS) {
+    if ($Filter.Count -gt 0 -or $FfmpegDirectory -or $FfmpegExecutable -or $AppExecutable) {
+        throw 'Os filtros da suíte WPF e os parâmetros de mídia Windows não se aplicam à regressão Electron. Use tools/run-tests.sh.'
+    }
+    $arguments = @('--configuration', $Configuration)
+    if ($SkipMedia) { $arguments += '--skip-media' }
+    if ($IncludeUi) { $arguments += '--include-ui' }
+    if ($NoRestore) { $arguments += '--no-restore' }
+    if ($NoBuild) { $arguments += '--no-build' }
+    & bash (Join-Path $repoRoot 'tools/run-tests.sh') @arguments
+    exit $LASTEXITCODE
+}
 $testProject = Join-Path $repoRoot 'tests\Organessonium.NetworkTests\Organessonium.NetworkTests.csproj'
 $mediaRoot = Join-Path $repoRoot 'Organessonium\Organessonium\media'
 

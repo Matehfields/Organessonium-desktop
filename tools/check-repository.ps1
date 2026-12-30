@@ -31,6 +31,10 @@ $requiredFiles = @(
     '.gitignore',
     '.gitattributes',
     'README.md',
+    'docs/ARQUITETURA.md',
+    'docs/DISTRIBUICAO-WINDOWS.md',
+    'Organessonium/Organessonium/media/build/patch-avs2-baseline.sh',
+    'Organessonium/Organessonium/media/build/Test-Avs2.ps1',
     'CHANGELOG.md',
     'git.md',
     'AGENTS.md',
@@ -45,6 +49,9 @@ $requiredFiles = @(
     'tools/version.ps1',
     'tools/Versioning.psm1',
     'tools/run-tests.ps1',
+    'tools/run-tests.sh',
+    'Organessonium/Organessonium.ElectronBackend/Organessonium.ElectronBackend.csproj',
+    'desktop-electron/package.json',
     'tools/check-version-metadata.ps1',
     'tests/Organessonium.NetworkTests/Organessonium.NetworkTests.csproj',
     'Organessonium/Organessonium.slnx',
@@ -56,7 +63,7 @@ $requiredFiles = @(
 )
 foreach ($relativePath in $requiredFiles) { Test-RequiredFile -RelativePath $relativePath }
 
-Import-Module (Join-Path $root 'tools\Versioning.psm1') -Force
+Import-Module (Join-Path $root 'tools/Versioning.psm1') -Force
 try {
     $versionInfo = Get-OrganessoniumVersionInfo -RepositoryRoot $root
     Write-Host ("Versão validada: {0} (build {1})" -f $versionInfo.Version, $versionInfo.Build) -ForegroundColor Green
@@ -65,9 +72,9 @@ catch {
     Add-Failure $_.Exception.Message
 }
 
-if (Test-Path -LiteralPath (Join-Path $root 'release\release-settings.json')) {
+if (Test-Path -LiteralPath (Join-Path $root 'release/release-settings.json')) {
     try {
-        $settings = Get-Content -LiteralPath (Join-Path $root 'release\release-settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $settings = Get-Content -LiteralPath (Join-Path $root 'release/release-settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($settings.PSObject.Properties.Name -contains 'version') {
             Add-Failure 'release/release-settings.json ainda contém "version"; a versão deve vir apenas de Version.props.'
         }
@@ -104,7 +111,7 @@ foreach ($path in $ignoreChecks) {
     }
 }
 
-$workflowDirectory = Join-Path $root '.github\workflows'
+$workflowDirectory = Join-Path $root '.github/workflows'
 foreach ($workflow in @('ci.yml', 'build.yml', 'release.yml')) {
     $workflowPath = Join-Path $workflowDirectory $workflow
     if (-not (Test-Path -LiteralPath $workflowPath)) { continue }
@@ -144,7 +151,7 @@ if (Test-Path -LiteralPath $changelogPath) {
 
 if (-not $SkipSecrets) {
     try {
-        & (Join-Path $root 'tools\check-secrets.ps1') -RepositoryRoot $root
+        & (Join-Path $root 'tools/check-secrets.ps1') -RepositoryRoot $root
         if ($LASTEXITCODE -ne 0) {
             Add-Failure 'a varredura de segredos encontrou ocorrências.'
         }

@@ -29,7 +29,8 @@ public sealed partial class AppController
                 entry, mimeType = entry.Type == "file" ? FileMimeTypes.Resolve(entry.Name, entry.MimeType) : entry.MimeType,
                 sizeBytes = folder?.SizeBytes ?? entry.SizeBytes,
                 storageBytes = folder?.StorageBytes ?? FileVersioning.StorageBytes(entry),
-                fileCount = folder?.FileCount, chunkCount = entry.LogicalChunkCount
+                fileCount = folder?.FileCount, chunkCount = entry.LogicalChunkCount,
+                integrityIdentity = entry.Type == "file" ? TransferManager.DownloadIdentity(entry) : null
             });
         }
         catch (Exception ex)

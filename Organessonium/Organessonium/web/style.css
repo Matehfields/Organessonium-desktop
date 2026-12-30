@@ -2104,6 +2104,11 @@ html[data-motion="reduced"] .ctx-menu-enter{animation:none;}
 .file-information>div{display:grid;grid-template-columns:minmax(140px,40%) minmax(0,1fr);gap:16px;padding:12px 0;border-bottom:1px solid var(--border);}
 .file-information dt{color:var(--text-secondary);}
 .file-information dd{color:var(--text-primary);overflow-wrap:anywhere;user-select:text;}
+.file-integrity{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin-top:16px;}
+.file-integrity progress{width:100%;height:8px;accent-color:var(--accent);}
+.file-integrity p{margin:0;color:var(--text-secondary);overflow-wrap:anywhere;width:100%;user-select:text;}
+.file-integrity p:empty{display:none;}
+.file-integrity [data-result="success"]{color:var(--text-primary);font-weight:600;}
 .file-version-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid var(--border);}
 .file-version-row>div{min-width:0;overflow-wrap:anywhere;}
 .file-version-row small{display:block;color:var(--text-secondary);margin-top:6px;}

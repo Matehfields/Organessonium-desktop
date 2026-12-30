@@ -15,6 +15,10 @@ internal sealed class StreamingUploadChecksums : IAsyncDisposable
     private readonly long _size;
     private readonly int _chunkBytes;
     private readonly HashSet<int> _confirmed;
+    private readonly UploadResumeDigest? _resume;
+    private readonly string _identity;
+    private readonly string _sourcePath;
+    private readonly TransferFileStamp? _sourceStamp;
     private readonly SemaphoreSlim _reader = new(1, 1);
     private IncrementalHash _whole = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     private Stream? _input;
@@ -30,7 +34,23 @@ internal sealed class StreamingUploadChecksums : IAsyncDisposable
         _size = size;
         _chunkBytes = chunkBytes;
         _confirmed = state.UploadedChunks.Select(chunk => chunk.Index).ToHashSet();
+        _resume = state.LiveResume?.Upload;
+        _identity = $"{state.TransferId}:{state.FileId}:{size}:{chunkBytes}:{state.FastStartApplied}";
+        _sourcePath = state.SourcePath;
+        _sourceStamp = _resume == null ? null : TransferFileStamp.Read(_sourcePath);
+        if (_resume?.Take(_identity, _sourcePath, _sourceStamp, out var prefix) is { } saved)
+        {
+            if (prefix <= state.TotalChunks && state.Checksums!.Chunks.Take(prefix).All(PayloadChecksums.IsHash))
+            {
+                _whole.Dispose();
+                _whole = saved;
+                _nextIndex = prefix;
+            }
+            else saved.Dispose();
+        }
     }
+
+    internal bool HasUnhashedConfirmedParts => _confirmed.Any(index => index >= _nextIndex);
 
     internal static async Task<StreamingUploadChecksums?> StartAsync(TransferState state, TransferManager transfers,
         Func<Stream> open, long size, int chunkBytes, CancellationToken token, Action? validateSource = null)
@@ -172,7 +192,17 @@ internal sealed class StreamingUploadChecksums : IAsyncDisposable
     private Stream OpenChecked()
     {
         _validateSource?.Invoke();
-        var input = _input ??= _open();
+        var input = _input;
+        if (input == null)
+        {
+            input = _open();
+            if (_sourceStamp != null && TransferFileStamp.Read(_sourcePath) != _sourceStamp)
+            {
+                input.Dispose();
+                throw new IOException("A origem mudou durante a retomada do upload.");
+            }
+            _input = input;
+        }
         if (input.Length != _size) throw new IOException("O tamanho da origem mudou durante o upload.");
         return input;
     }
@@ -184,6 +214,8 @@ internal sealed class StreamingUploadChecksums : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_state.UploadChecksumPending) _resume?.Remember(_identity, _sourcePath, _sourceStamp, _nextIndex, _whole);
+        else _resume?.Dispose();
         if (_input != null) await _input.DisposeAsync().ConfigureAwait(false);
         _whole.Dispose();
         _reader.Dispose();

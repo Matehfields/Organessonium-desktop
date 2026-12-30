@@ -199,6 +199,12 @@ internal static partial class Program
             await view.ExecuteScriptAsync("window._opsUploadFileProgress('pause-ui',0,'finalizing',99,'Verificando a versão no servidor...');");
             await Check("document.querySelector('#op-file-pause-ui-0').dataset.fileStatus==='finalizing'&&$('op-file-detail-pause-ui-0').textContent==='Verificando a versão no servidor...'",
                 "o painel deve mostrar a conferência da versão depois do envio");
+            await view.ExecuteScriptAsync("window._opsUploadFileProgress('pause-ui',0,'waiting',-1,'Aguardando rede...');window._opsUpdate('download-ui','waiting','Aguardando rede...');");
+            await Check("document.querySelector('#op-file-pause-ui-0').dataset.fileStatus==='waiting'&&$('op-file-detail-pause-ui-0').textContent==='Aguardando rede...'&&document.querySelector('#op-file-pause-ui-0 .op-file-percent').textContent==='99%'&&$('op-msg-download-ui').textContent==='Aguardando rede...'&&$('op-download-ui').dataset.opStatus==='waiting'",
+                "a perda da rede ficou escondida durante a finalização ou apagou o progresso");
+            await view.ExecuteScriptAsync("window._opsUploadFileProgress('pause-ui',0,'active',-1,'Retomando upload...');window._opsUpdate('download-ui','active','Retomando download...');");
+            await Check("document.querySelector('#op-file-pause-ui-0').dataset.fileStatus==='finalizing'&&$('op-download-ui').dataset.opStatus==='active'",
+                "a retomada de rede perdeu a etapa de confirmação do upload ou não reativou o download");
             await view.ExecuteScriptAsync("$('btn-sidebar-new').click()");
             await Check("['sidebar-new-text','sidebar-new-folder-text','sidebar-new-markdown-text','sidebar-upload-files-text','sidebar-upload-folder-text'].map(id=>$(id).textContent).join('|')==='Novo|Pasta|Arquivo de texto (.md)|Upload de arquivos|Upload de pastas'", "o menu Novo não exibiu os nomes solicitados");
             await view.ExecuteScriptAsync("closeSidebarNewMenu();$('preview-overlay').classList.remove('hidden')");

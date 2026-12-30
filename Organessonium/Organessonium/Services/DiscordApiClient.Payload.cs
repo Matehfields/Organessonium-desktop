@@ -70,17 +70,29 @@ public sealed partial class DiscordApiClient
                         .OrderBy(item => item.Value.Created).Take(Math.Max(1, _payloadMessages.Count / 8))) _payloadMessages.TryRemove(item.Key, out _);
                 if (_payloadMessages.Count >= DiscordLimits.ResolvedMessageCacheEntries)
                     throw new IOException("A resolução de mensagens está ocupada; tente novamente após a confirmação das solicitações atuais.");
-                cached = new CachedPayloadMessage(DateTimeOffset.UtcNow,
-                    new Lazy<Task<DiscordMessageDto>>(() => GetMessageAsync(threadId, messageId, PayloadLifetime, waitForTransientNetwork: true)));
+                cached = new CachedPayloadMessage(PayloadLifetime,
+                    cancellation => GetMessageAsync(threadId, messageId, cancellation, waitForTransientNetwork: true));
                 _payloadMessages[key] = cached;
             }
+            cached.Waiters++;
         }
-        try { return await cached.Message.Value.WaitAsync(token).ConfigureAwait(false); }
-        catch
+        var observer = NetworkRetryPolicy.CaptureStatus();
+        try
         {
-            if (cached.Message.IsValueCreated && cached.Message.Value.IsCompleted && !cached.Message.Value.IsCompletedSuccessfully)
-                _payloadMessages.TryRemove(new KeyValuePair<(string, string), CachedPayloadMessage>(key, cached));
-            throw;
+            cached.Subscribe(observer);
+            return await cached.Message.Value.WaitAsync(token).ConfigureAwait(false);
+        }
+        finally
+        {
+            cached.Unsubscribe(observer);
+            bool cancel;
+            lock (_payloadLookupSync)
+            {
+                cancel = --cached.Waiters == 0 && (!cached.Message.IsValueCreated || !cached.Message.Value.IsCompleted);
+                if (cancel || cached.Message.IsValueCreated && cached.Message.Value.IsCompleted && !cached.Message.Value.IsCompletedSuccessfully)
+                    _payloadMessages.TryRemove(new KeyValuePair<(string, string), CachedPayloadMessage>(key, cached));
+            }
+            if (cancel) cached.Cancel();
         }
     }
 
@@ -228,7 +240,73 @@ public sealed partial class DiscordApiClient
         return await ReadJsonAsync<DiscordMessageDto>(response, token);
     }
 
-    private sealed record CachedPayloadMessage(DateTimeOffset Created, Lazy<Task<DiscordMessageDto>> Message);
+    private sealed class CachedPayloadMessage
+    {
+        private readonly CancellationTokenSource _lifetime;
+        private readonly object _sync = new();
+        private readonly Dictionary<NetworkRetryPolicy.TransferNetworkStatus, int> _observers = [];
+        private long _created = DateTime.UtcNow.Ticks;
+        private bool _waiting;
+        internal DateTimeOffset Created => new(Interlocked.Read(ref _created), TimeSpan.Zero);
+        internal Lazy<Task<DiscordMessageDto>> Message { get; }
+        internal int Waiters { get; set; }
+
+        internal CachedPayloadMessage(CancellationToken lifetime, Func<CancellationToken, Task<DiscordMessageDto>> load)
+        {
+            _lifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            Message = new Lazy<Task<DiscordMessageDto>>(async () =>
+            {
+                try
+                {
+                    using var status = NetworkRetryPolicy.TransferScope(_lifetime.Token,
+                        () => Report(true), () => Report(false), inheritNetworkStatus: false, forwardStatus: true);
+                    return await load(_lifetime.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _created, DateTime.UtcNow.Ticks);
+                    _lifetime.Dispose();
+                }
+            });
+        }
+
+        internal void Subscribe(NetworkRetryPolicy.TransferNetworkStatus? observer)
+        {
+            if (observer == null) return;
+            lock (_sync)
+            {
+                _observers[observer] = _observers.GetValueOrDefault(observer) + 1;
+                if (_waiting) observer.Report(true);
+            }
+        }
+
+        internal void Unsubscribe(NetworkRetryPolicy.TransferNetworkStatus? observer)
+        {
+            if (observer == null) return;
+            lock (_sync)
+            {
+                if (!_observers.TryGetValue(observer, out var count)) return;
+                if (count == 1) _observers.Remove(observer); else _observers[observer] = count - 1;
+            }
+        }
+
+        private void Report(bool waiting)
+        {
+            lock (_sync)
+            {
+                _waiting = waiting;
+                foreach (var observer in _observers.Keys) observer.Report(waiting);
+            }
+        }
+
+        internal void Cancel()
+        {
+            try { _lifetime.Cancel(); } catch (ObjectDisposedException) { }
+            if (Message.IsValueCreated)
+                _ = Message.Value.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
     private sealed class ThreadWriteState { internal readonly SemaphoreSlim Gate = new(1, 1); internal int Users; }
     private sealed class ThreadWriteLease(DiscordApiClient api, string threadId, ThreadWriteState state) : IAsyncDisposable
     {

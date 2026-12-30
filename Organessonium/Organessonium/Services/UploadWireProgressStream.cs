@@ -3,7 +3,7 @@ using System.IO;
 
 namespace Organessonium.Services;
 
-internal sealed class UploadWireProgressStream(Stream source, Action<long> progress) : Stream
+internal sealed class UploadWireProgressStream(Stream source, Action<long>? progress = null) : Stream
 {
     public override bool CanRead => source.CanRead;
     public override bool CanSeek => source.CanSeek;
@@ -21,16 +21,19 @@ internal sealed class UploadWireProgressStream(Stream source, Action<long> progr
     {
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(bufferSize, 64 * 1024));
         long sent = 0;
-        progress(0);
+        progress?.Invoke(0);
         try
         {
             while (true)
             {
-                var read = await source.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, 64 * 1024)), token).ConfigureAwait(false);
+                int read;
+                using (source is FileStream ? NetworkRetryPolicy.SuspendRequestTimeout() : null)
+                    read = await source.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, 64 * 1024)), token).ConfigureAwait(false);
                 if (read == 0) break;
                 await destination.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                NetworkRetryPolicy.ReportUploadWrite();
                 sent += read;
-                progress(sent);
+                progress?.Invoke(sent);
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }

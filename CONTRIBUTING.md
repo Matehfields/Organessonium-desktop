@@ -1,7 +1,6 @@
 # Contribuindo com o Organessônium Desktop
 
-Obrigado pelo interesse. O projeto é um aplicativo desktop Windows em C#/WPF com
-WebView2, que usa o Discord como armazenamento de payloads. Antes de contribuir, leia o
+Obrigado pelo interesse. O projeto possui edições WPF/WebView2 para Windows e Electron para Windows, Linux e macOS, com serviços C# compartilhados e armazenamento de payloads no Discord. Antes de contribuir, leia o
 `AGENTS.md` e o `git.md`.
 
 ## Licença
@@ -12,7 +11,9 @@ Não adicione uma licença sem autorização explícita.
 
 ## Ambiente
 
-Requisitos:
+Para Electron, siga os [requisitos e comandos do README](README.md#desenvolvimento-local), que também servem ao desenvolvimento nativo em Linux/macOS.
+
+Requisitos adicionais da edição WPF:
 
 - Windows 10 versão 2004 (build 19041) ou posterior, x64.
 - .NET SDK `10.0.401` (fixado em `global.json`).
@@ -79,7 +80,9 @@ Não incremente a build por arquivo alterado nem dentro do GitHub Actions.
 
 ## Testes
 
-Suíte rápida:
+No Linux/macOS, execute a suíte portável com `bash tools/run-tests.sh` ou `bash tools/run-tests.sh --skip-media`. Acrescente `--include-ui` após instalar as dependências npm.
+
+No Windows, suíte rápida WPF:
 
 ```powershell
 pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia
@@ -91,7 +94,7 @@ Testes de interface:
 pwsh ./tools/run-tests.ps1 -Configuration Release -SkipMedia -IncludeUi
 ```
 
-Testes de mídia exigem FFmpeg e `ffprobe.exe`; veja `git.md`. Não use credenciais reais
+Testes completos de mídia WPF podem exigir FFmpeg e `ffprobe.exe`; os testes portáveis usam FFmpeg do sistema. Veja [git.md](git.md#5-testes). Não use credenciais reais
 do Discord. Os testes usam servidores simulados e diretórios temporários.
 
 ## Pull request
@@ -99,7 +102,7 @@ do Discord. Os testes usam servidores simulados e diretórios temporários.
 Antes de abrir:
 
 - [ ] A branch está atualizada com a `main`.
-- [ ] A solução compila em Debug e Release.
+- [ ] O projeto da edição alterada compila em Debug e Release.
 - [ ] A suíte rápida passa.
 - [ ] A build foi incrementada uma vez, quando aplicável.
 - [ ] O `CHANGELOG.md` foi atualizado para mudanças relevantes.

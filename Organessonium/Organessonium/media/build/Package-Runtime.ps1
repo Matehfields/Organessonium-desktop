@@ -1,10 +1,15 @@
 [CmdletBinding()]
 param(
     [string]$WorkDirectory = (Join-Path $PSScriptRoot '..\..\..\..\artifacts\media-build'),
-    [switch]$Install
+    [switch]$Install,
+    [string]$SdeExecutable,
+    [switch]$NativeBaseline
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Install -and -not ($SdeExecutable -or $NativeBaseline)) {
+    throw 'A instalação de uma nova mídia exige validação AVS2 em SDE ou CPU nativa sem AVX.'
+}
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $work = [IO.Path]::GetFullPath($WorkDirectory)
@@ -171,6 +176,9 @@ $manifest = [ordered]@{
 Json (Join-Path $staged 'source-manifest.json') $manifest
 & (Join-Path $media 'Verify-Sources.ps1') -ForRedistribution -MediaDirectory $staged
 if ($Install) {
+    # Exercise the staged executable with its exact staged DLLs before changing
+    # any installed artifact. Normal-host -cpuflags 0 is not a CPU emulator.
+    & (Join-Path $PSScriptRoot 'Test-Avs2.ps1') -FfmpegExecutable (Join-Path $staged 'ffmpeg.exe') -SdeExecutable $SdeExecutable -NativeBaseline:$NativeBaseline
     # Preserve the previous external executable until the candidate has passed
     # the focused media/deployment regressions and the operator installs it.
     Copy-Item -LiteralPath (Join-Path $staged 'runtime-package.zip') -Destination $media -Force

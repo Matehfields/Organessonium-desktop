@@ -10,9 +10,11 @@ org_prefix="$org_work/prefix"
 org_jobs=${ORG_MEDIA_JOBS:-4}
 mkdir -p "$org_sources" "$org_prefix" "$org_work/compiled"
 # Rebuild cached libraries created before the baseline flags were applied.
-org_baseline_stamp="$org_prefix/.cpu-baseline-x64"
+org_baseline_stamp="$org_prefix/.cpu-baseline-x64-avs2-v2"
 org_rebuild=0
 [[ -f "$org_baseline_stamp" ]] || org_rebuild=1
+# A failed rebuild must never leave a current stamp that permits reuse.
+rm -f -- "$org_baseline_stamp"
 org_cpu_flags="-march=x86-64 -mtune=generic"
 export CFLAGS="-O2 $org_cpu_flags" CXXFLAGS="-O2 $org_cpu_flags"
 export PKG_CONFIG_PATH="$org_prefix/lib/pkgconfig:/ucrt64/lib/pkgconfig"
@@ -54,11 +56,8 @@ checkout_source avisynth https://github.com/AviSynth/AviSynthPlus.git de1d1fc0d6
 checkout_source openapv https://github.com/AcademySoftwareFoundation/openapv.git d625af974550427e638574db61c270fe7f8c5a73
 
 # DAVS2 enables AVX globally; both AVS2 libraries enable AMD-only SSE4a globally.
-# Their separately compiled AVX2 objects remain available for runtime dispatch.
-for org_name in davs2 xavs2; do
-    sed -i -E '/^CFLAGS[[:space:]]*\+=/ { s/ -msse4a([[:space:]]|$)/\1/g; s/ -mavx2?([[:space:]]|$)/\1/g; }' \
-        "$org_sources/$org_name/build/linux/Makefile"
-done
+# Enforce the x64 stack ABI and preserve separately dispatched AVX2 objects.
+bash "$org_script/patch-avs2-baseline.sh" "$org_sources"
 
 # Upstream version generators count the pinned history through origin/master.
 # Keep that local ref pinned too; do not resolve a moving remote branch.

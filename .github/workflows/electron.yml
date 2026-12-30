@@ -84,7 +84,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./release/Get-MediaAssets.ps1 -Repository ${{ github.repository }}
 
+      - name: Compilar e testar o backend e adaptadores no Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash tools/run-tests.sh --restricted-cpu
+
       - name: Compilar e testar o backend C#
+        if: runner.os != 'Linux'
         shell: pwsh
         run: |
           dotnet build Organessonium/Organessonium.ElectronBackend -c Release
@@ -108,6 +114,7 @@ jobs:
         run: |
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsLinux) { exit 0 }
           npm test
           exit $LASTEXITCODE
 

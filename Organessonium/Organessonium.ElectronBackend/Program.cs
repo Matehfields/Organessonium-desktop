@@ -37,7 +37,8 @@ internal sealed class Program(HostContext context)
         try
         {
             if (args is ["--verify-media-runtime"]) return EmbeddedMediaRuntime.VerifyAsync().GetAwaiter().GetResult();
-            if (args is ["--self-test"]) return PortableRegression.RunAsync().GetAwaiter().GetResult();
+            if (args is ["--self-test"] or ["--self-test", "--skip-media"])
+                return PortableRegression.RunAsync(args.Length == 2).GetAwaiter().GetResult();
             if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
             if (OperatingSystem.IsWindows()) _ = SetCurrentProcessExplicitAppUserModelID("com.matehfields.organessonium.electron");
             return context.Run(new Program(context).RunAsync);

@@ -43,6 +43,9 @@ public sealed class TransferState
 {
     public const int DirectDownloadVersion = 1;
 
+    [JsonIgnore]
+    internal Services.TransferResumeState? LiveResume { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int DownloadCheckpointVersion { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

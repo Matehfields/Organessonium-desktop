@@ -189,8 +189,30 @@ public sealed partial class ForumDownloader
             throw new InvalidDataException("O metadata criptografado não contém referências aos chunks.");
         var finalized = await RecoverFinalizedDownloadAsync(state, entry, onProgress, onDetailedProgress, cancellationToken);
         if (finalized != null) return finalized;
+        try
+        {
+            return await DownloadResumableAttemptAsync(entry, destDir, state, transferManager, onProgress, cancellationToken, onDetailedProgress);
+        }
+        catch (LiveDownloadChangedException)
+        {
+            state.LiveResume?.Download.Dispose();
+            return await DownloadResumableAttemptAsync(entry, destDir, state, transferManager, onProgress, cancellationToken, onDetailedProgress);
+        }
+    }
+
+    private async Task<FileInfo> DownloadResumableAttemptAsync(AppEntry entry, DirectoryInfo destDir, TransferState state,
+        TransferManager transferManager, Action<string> onProgress, CancellationToken cancellationToken, Action<DownloadProgress>? onDetailedProgress)
+    {
+        var identity = TransferManager.DownloadIdentity(entry);
+        if (state.DownloadCheckpointVersion != 0 && state.DownloadIdentity != identity)
+            throw new InvalidDataException("O checkpoint pertence a outra versão do arquivo.");
+        var verifiedPrefix = state.DownloadCheckpointVersion == TransferState.DirectDownloadVersion &&
+            entry.LogicalChunkCount > 0 && !string.IsNullOrWhiteSpace(entry.Name) && PartialDownloadFile.OwnsPartial(state)
+            ? state.LiveResume?.Download.Available(state, identity, PartialDownloadFile.PartialPath(
+                PartialDownloadFile.Destination(destDir, entry.Name), state.TransferId)) ?? 0 : 0;
         await using var discovery = entry.LogicalChunkCount == 0 ? null : new PartDiscovery(this, entry.ThreadId,
-            entry.ChunkMessageIds, entry.BatchId, entry.ChunkReferences, cancellationToken);
+            entry.ChunkMessageIds, entry.BatchId, entry.ChunkReferences, cancellationToken,
+            verifiedPrefix: verifiedPrefix > 0 ? state.Chunks.Take(verifiedPrefix).ToArray() : null);
         var useDiscovery = discovery != null;
         List<Part> parts;
         try
@@ -205,9 +227,6 @@ public sealed partial class ForumDownloader
             parts = await CollectPartsAsync(entry.ThreadId, cancellationToken, entry.BatchId);
         }
         if (parts.Count == 0) throw new InvalidDataException("O arquivo não contém chunks para baixar.");
-        var identity = TransferManager.DownloadIdentity(entry);
-        if (state.DownloadCheckpointVersion != 0 && state.DownloadIdentity != identity)
-            throw new InvalidDataException("O checkpoint pertence a outra versão do arquivo.");
         state.ThreadId = entry.ThreadId; state.FileId = entry.FileId; state.SizeBytes = entry.SizeBytes;
         state.MimeType = entry.MimeType; state.Encryption = entry.Encryption?.Clone();
         state.DownloadMetadata ??= MetadataService.CreateFileMetadata(entry);
@@ -219,12 +238,14 @@ public sealed partial class ForumDownloader
             return await DownloadDirectAsync(parts, destDir, string.IsNullOrWhiteSpace(entry.Name) ? parts[0].Name : entry.Name,
                 onProgress, cancellationToken, onDetailedProgress,
                 EncryptionContext(entry, EncryptedPayloadRoles.Original)?.WithChunkCount(useDiscovery ? discovery!.References.Count : parts.Count),
-                entry.SizeBytes, entry.Checksums, state, transferManager, identity, useDiscovery ? discovery : null);
+                entry.SizeBytes, entry.Checksums, state, transferManager, identity, useDiscovery ? discovery : null,
+                discoveredVerifiedPrefix: useDiscovery ? verifiedPrefix : 0);
         }
         catch (PartDiscoveryException error) when (CanRecoverByBatch(entry, error))
         {
             var recovered = await CollectPartsAsync(entry.ThreadId, cancellationToken, entry.BatchId);
             // A legacy batch recovery can change the locator list. Revalidate every region instead of trusting the old layout.
+            state.LiveResume?.Download.Dispose();
             state.DownloadCheckpointVersion = 0;
             return await DownloadDirectAsync(recovered, destDir, entry.Name, onProgress, cancellationToken,
                 onDetailedProgress, expectedLength: entry.SizeBytes, checkpoint: state, manager: transferManager, identity: identity);
@@ -962,7 +983,7 @@ public sealed partial class ForumDownloader
     private async Task DownloadPartsAsync(
         IAsyncEnumerable<Part> parts,
         int partCount,
-        PartialDownloadFile destination,
+        PartialDownloadFile? destination,
         DownloadIntegrity integrity,
         Action<string> onProgress,
         CancellationToken cancellationToken,
@@ -973,19 +994,23 @@ public sealed partial class ForumDownloader
         long totalLength = -1,
         bool preview = false,
         Action<int>? onResumeRead = null,
-        Action? onResumeChecked = null)
+        Action? onResumeChecked = null,
+        DownloadFileLayout? verificationLayout = null, string? verificationThreadId = null, long alreadyVerifiedBytes = 0)
     {
         if (partCount == 0)
         {
             return;
         }
 
+        var layout = destination?.Layout ?? verificationLayout ?? throw new ArgumentNullException(nameof(verificationLayout));
+        var verifyOnly = destination == null;
+        Exception? verificationFailure = null;
         using var pipeline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cancellationToken = pipeline.Token;
         using var http = _downloadClientFactory();
-        long downloadedBytes = 0;
+        long downloadedBytes = alreadyVerifiedBytes;
         long receivedBytes = 0;
-        var totalBytes = totalLength >= 0 ? totalLength : destination.Layout.Length;
+        var totalBytes = totalLength >= 0 ? totalLength : layout.Length;
         var lastDetailedPercent = -1;
         long lastDetailedReport = 0;
         var parallelism = Math.Min(preview ? Math.Clamp(_settings.DownloadThreads, 1, 16) : _settings.EffectiveDownloadThreads, partCount);
@@ -1009,7 +1034,7 @@ public sealed partial class ForumDownloader
                 var worker = await workers.EnterAsync(cancellationToken);
                 try
                 {
-                    var length = destination.Layout.Regions[part.Index].Length;
+                    var length = layout.Regions[part.Index].Length;
                     const long maximumBufferedPart = 64L * 1024 * 1024;
                     if (encryption != null && (part.Size <= 0 || part.Size > maximumBufferedPart))
                         throw new InvalidDataException("O chunk criptografado excede o limite seguro de memória ou possui tamanho inválido.");
@@ -1019,16 +1044,32 @@ public sealed partial class ForumDownloader
                         (buffered ? length : 0) + (encryption != null ? part.Size : 0), preview, cancellationToken);
                     tasks.Add(Task.Run(() => DownloadPartAsync(part, worker, reservation, buffered)));
                 }
-                catch { worker.Dispose(); throw; }
+                catch (Exception error)
+                {
+                    worker.Dispose();
+                    if (verifyOnly && error is not OperationCanceledException)
+                        throw new FileIntegrityChunkException(part.Index, error);
+                    throw;
+                }
             }
         }
-        catch { pipeline.Cancel(); throw; }
-        finally { await Task.WhenAll(tasks); }
+        catch (Exception error)
+        {
+            if (verifyOnly && error is not OperationCanceledException)
+                Interlocked.CompareExchange(ref verificationFailure, error, null);
+            pipeline.Cancel();
+            throw;
+        }
+        finally
+        {
+            try { await Task.WhenAll(tasks); }
+            catch when (verificationFailure != null) { throw verificationFailure; }
+        }
 
         async Task DownloadPartAsync(Part part, AdaptiveUploadGate.Lease worker, IDisposable reservation, bool buffered)
         {
             string digest;
-            var region = destination.Layout.Regions[part.Index];
+            var region = layout.Regions[part.Index];
             DownloadPartMemory? memory = new(reservation);
             try
             {
@@ -1036,12 +1077,12 @@ public sealed partial class ForumDownloader
                     memory.Buffers = RamUploadBudget.Pool.Rent(checked((int)region.Length),
                         encryption == null ? 0 : checked((int)part.Size), static () => { }, exactSize: true);
                 var reused = false;
-                if (part.ReusePartialCandidate)
+                if (!verifyOnly && part.ReusePartialCandidate)
                 {
                     try { reused = await TryReadSavedAsync(part, region, memory.Buffers); }
                     finally { onResumeChecked?.Invoke(); }
                 }
-                var imported = !reused && await TryImportAsync(part, region, memory.Buffers);
+                var imported = !verifyOnly && !reused && await TryImportAsync(part, region, memory.Buffers);
                 if (reused || imported)
                 {
                     digest = part.SavedDigest!;
@@ -1055,7 +1096,18 @@ public sealed partial class ForumDownloader
                     memory = null; // The digest releases the reservation as soon as its prefix reaches the region.
                 }
             }
-            catch { pipeline.Cancel(); throw; }
+            catch (Exception error)
+            {
+                if (verifyOnly && error is not OperationCanceledException)
+                {
+                    var failure = new FileIntegrityChunkException(part.Index, error);
+                    Interlocked.CompareExchange(ref verificationFailure, failure, null);
+                    pipeline.Cancel();
+                    throw failure;
+                }
+                pipeline.Cancel();
+                throw;
+            }
             finally
             {
                 memory?.Dispose();
@@ -1077,11 +1129,11 @@ public sealed partial class ForumDownloader
             if (buffers != null)
             {
                 var bytes = buffers.Plaintext[..checked((int)region.Length)];
-                return await destination.ReadRegionAsync(region, bytes, cancellationToken, onResumeRead) &&
+                return await destination!.ReadRegionAsync(region, bytes, cancellationToken, onResumeRead) &&
                     Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) == part.SavedDigest;
             }
             using var candidate = await integrity.BeginStreamingAsync(part.Index, cancellationToken);
-            if (!await destination.MatchesAsync(region, part.SavedDigest, cancellationToken, onResumeRead, candidate)) return false;
+            if (!await destination!.MatchesAsync(region, part.SavedDigest, cancellationToken, onResumeRead, candidate)) return false;
             integrity.CommitStreaming(part.Index, candidate);
             return true;
         }
@@ -1097,13 +1149,13 @@ public sealed partial class ForumDownloader
                 var bytes = buffers.Plaintext[..checked((int)region.Length)];
                 await input.ReadExactlyAsync(bytes, cancellationToken);
                 if (Convert.ToHexStringLower(SHA256.HashData(bytes.Span)) != part.SavedDigest) return false;
-                await using var output = destination.OpenRegion(part.Index);
+                await using var output = destination!.OpenRegion(part.Index);
                 await output.WriteAsync(bytes, cancellationToken);
                 return true;
             }
             using var candidate = await integrity.BeginStreamingAsync(part.Index, cancellationToken);
             using var chunkHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using var stream = destination.OpenRegion(part.Index);
+            await using var stream = destination!.OpenRegion(part.Index);
             var buffer = new byte[DownloadBufferSize];
             try
             {
@@ -1126,11 +1178,12 @@ public sealed partial class ForumDownloader
             Exception? last = null;
             var maxAttempts = encryption == null ? MaxChunkDownloadAttempts : MaxEncryptedPayloadDownloadAttempts;
             var networkRetryCount = 0;
+            var refreshedLocator = false;
             for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 var countedBytes = 0L;
                 var reportedBytes = 0L;
-                var logicalLength = destination.Layout.Regions[part.Index].Length;
+                var logicalLength = layout.Regions[part.Index].Length;
                 var useProxy = (attempt + networkRetryCount) % 2 == 0 &&
                                !string.IsNullOrWhiteSpace(part.ProxyUrl) &&
                                !string.Equals(part.ProxyUrl, part.Url, StringComparison.OrdinalIgnoreCase);
@@ -1145,8 +1198,8 @@ public sealed partial class ForumDownloader
                     try
                     {
                         using var plainHash = encryption == null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
-                        await using var diskOutput = buffers == null ? destination.OpenRegion(part.Index) : null;
-                        var outStream = (Stream?)encryptedMemory ?? bufferedPlaintext ?? diskOutput!;
+                        await using var diskOutput = buffers == null ? destination?.OpenRegion(part.Index) : null;
+                        var outStream = (Stream?)encryptedMemory ?? bufferedPlaintext ?? diskOutput ?? Stream.Null;
                         {
                             using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
                             request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
@@ -1205,8 +1258,11 @@ public sealed partial class ForumDownloader
                             if (encryption.Checksums == null) checksums?.VerifyChunk(part.Index, plaintext);
                             if (plaintext.LongLength != logicalLength) throw new InvalidDataException("O tamanho autenticado diverge do intervalo calculado.");
                             var digest = checksums?.Chunks[part.Index] ?? Convert.ToHexStringLower(SHA256.HashData(plaintext));
-                            await using var output = destination.OpenRegion(part.Index);
-                            await output.WriteAsync(plaintext, cancellationToken);
+                            if (destination != null)
+                            {
+                                await using var output = destination.OpenRegion(part.Index);
+                                await output.WriteAsync(plaintext, cancellationToken);
+                            }
                             return digest;
                         }
                         var plainDigest = Convert.ToHexStringLower(plainHash!.GetHashAndReset());
@@ -1214,8 +1270,11 @@ public sealed partial class ForumDownloader
                             throw new PayloadChecksumException("O checksum de uma parte baixada não confere.");
                         if (buffers != null)
                         {
-                            await using var output = destination.OpenRegion(part.Index);
-                            await output.WriteAsync(buffers.Plaintext[..checked((int)logicalLength)], cancellationToken);
+                            if (destination != null)
+                            {
+                                await using var output = destination.OpenRegion(part.Index);
+                                await output.WriteAsync(buffers.Plaintext[..checked((int)logicalLength)], cancellationToken);
+                            }
                         }
                         else integrity.CommitStreaming(part.Index, candidate!);
                         return plainDigest;
@@ -1242,9 +1301,24 @@ public sealed partial class ForumDownloader
                     var retryDelayMs = isEmptyResponse
                         ? Math.Min(15000, 750 * Math.Pow(2, attempt - 1))
                         : 250 * attempt * attempt;
+                    if (!refreshedLocator && ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.NotFound }
+                        && !string.IsNullOrEmpty(part.MessageId) && !string.IsNullOrEmpty(verificationThreadId))
+                    {
+                        refreshedLocator = true;
+                        var message = await _discord.ResolvePayloadMessageAsync(verificationThreadId, part.MessageId, cancellationToken, refresh: true);
+                        var attachment = string.IsNullOrEmpty(part.AttachmentId)
+                            ? (verifyOnly ? message.Attachments.SingleOrDefault() : message.Attachments.FirstOrDefault())
+                            : message.Attachments.SingleOrDefault(item => item.Id == part.AttachmentId);
+                        if (attachment == null || attachment.Size != part.Size)
+                            throw new IOException("O attachment referenciado não está disponível com o tamanho esperado.", ex);
+                        part = part with { Url = attachment.Url, ProxyUrl = attachment.ProxyUrl };
+                        attempt--;
+                        continue;
+                    }
                     if (NetworkRetryPolicy.IsTransient(ex))
                     {
-                        onProgress("Aguardando rede...");
+                        refreshedLocator = false;
+                        if (!NetworkRetryPolicy.ReportNetworkWait()) onProgress(NetworkRetryPolicy.WaitingMessage);
                         networkRetryCount++;
                         attempt--;
                         await NetworkRetryPolicy.DelayAsync(networkRetryCount, cancellationToken);

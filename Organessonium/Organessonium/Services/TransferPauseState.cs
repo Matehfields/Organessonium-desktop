@@ -7,6 +7,7 @@ internal sealed class TransferPauseState(CancellationToken lifetime) : IDisposab
     private TaskCompletionSource? _resume;
     private bool _finishing;
     private bool _disposed;
+    internal TransferResumeState ResumeState { get; } = new();
     internal CancellationToken Token { get { lock (_sync) return _attempt.Token; } }
     internal bool Requested { get { lock (_sync) return _resume != null; } }
 
@@ -38,5 +39,5 @@ internal sealed class TransferPauseState(CancellationToken lifetime) : IDisposab
 
     internal void FinishPublication() { lock (_sync) _finishing = true; }
 
-    public void Dispose() { lock (_sync) { _disposed = true; _attempt.Dispose(); } }
+    public void Dispose() { lock (_sync) { _disposed = true; _attempt.Dispose(); ResumeState.Dispose(); } }
 }

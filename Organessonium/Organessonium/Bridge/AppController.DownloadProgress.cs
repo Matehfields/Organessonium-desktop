@@ -5,6 +5,16 @@ namespace Organessonium.Bridge;
 
 public sealed partial class AppController
 {
+    private Task ReportDownloadStatusAsync(string operationId, string message, string prefix = "")
+    {
+        if (message == NetworkRetryPolicy.WaitingMessage)
+            return OpsUpdateAsync(operationId, "waiting", prefix + message);
+        return NetworkRetryPolicy.IsWaitingForNetwork ? Task.CompletedTask : OpsUpdateAsync(operationId, "active", prefix + message);
+    }
+
+    private Task ReportDownloadProgressAsync(string operationId, int percent, string message) =>
+        NetworkRetryPolicy.IsWaitingForNetwork ? Task.CompletedTask : OpsProgressAsync(operationId, percent, message);
+
     private bool ReportDownloadCheck(string operationId, DownloadProgress progress)
     {
         if (progress.Verification == DownloadVerificationStage.None) return false;

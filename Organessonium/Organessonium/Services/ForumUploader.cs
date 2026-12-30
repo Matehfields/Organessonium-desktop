@@ -740,6 +740,7 @@ public sealed class PreparedUploadPart : IDisposable
 
     private async Task<PreparedUploadPart> PrepareForBodyAsync(CancellationToken token)
     {
+        using var localPreparation = NetworkRetryPolicy.SuspendRequestTimeout();
         IDisposable? reservation = null;
         try
         {
@@ -761,12 +762,12 @@ public sealed class PreparedUploadPart : IDisposable
         if (File != null)
         {
             var fileStream = File.OpenRead();
-            return TransferProgress == null ? fileStream : new UploadWireProgressStream(fileStream, TransferProgress);
+            return new UploadWireProgressStream(fileStream, TransferProgress);
         }
 
         var lease = _memoryLease ?? throw new ObjectDisposedException(nameof(PreparedUploadPart));
         var stream = lease.OpenCiphertextStream(_memoryLength);
-        return TransferProgress == null ? stream : new UploadWireProgressStream(stream, TransferProgress);
+        return new UploadWireProgressStream(stream, TransferProgress);
     }
 
     public void Dispose()

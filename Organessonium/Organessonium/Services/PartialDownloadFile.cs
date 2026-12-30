@@ -18,7 +18,7 @@ internal sealed class PartialDownloadFile : IDisposable
     private SafeFileHandle? _handle;
     private readonly string _destination;
     internal string Path { get; }
-    internal DownloadFileLayout Layout { get; }
+    internal DownloadFileLayout Layout { get; private set; }
     internal static bool IsActive(string destination) => Active.ContainsKey(System.IO.Path.GetFullPath(destination));
 
     internal static string Destination(DirectoryInfo directory, string name) =>
@@ -52,6 +52,7 @@ internal sealed class PartialDownloadFile : IDisposable
     }
 
     internal Stream OpenRegion(int index) => new RegionStream(this, Layout.Regions[index]);
+    internal void ReplaceLayout(DownloadFileLayout layout) => Layout = layout;
     internal long Length => RandomAccess.GetLength(_handle!);
     internal void Flush() => RandomAccess.FlushToDisk(_handle!);
     internal void CloseWriter() { _handle?.Dispose(); _handle = null; }

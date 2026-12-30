@@ -144,6 +144,46 @@ async function smoke() {
     if (!browser.isMaximized()) await maximized;
     assert.equal(browser.isVisible() && browser.isMaximized(), true);
   }
+  // Wayland compositors only provide a capturable surface once the window
+  // has been mapped. Under Xvfb this also exercises painting a visible window.
+  if (process.platform === 'linux') {
+    browser.show();
+    await waitFor(contents, 'document.visibilityState === "visible"');
+  }
+  // Exercise the real information dialog in the shared renderer with isolated
+  // bridge responses. The portable C# regression separately exercises the actual HTTP workers.
+  await contents.executeJavaScript(`closeSettings();
+    window.__integrityCalls=[];window.__oldIntegrityVerify=window.bridge.verifyFileIntegrity;
+    window.__oldIntegrityCancel=window.bridge.cancelFileIntegrity;
+    window.bridge.verifyFileIntegrity=(...args)=>window.__integrityCalls.push(['verify',...args]);
+    window.bridge.cancelFileIntegrity=id=>window.__integrityCalls.push(['cancel',id]);
+    window.__integrityFile={metadataMessageId:'fixture',fileId:'fixture',threadId:'fixture',name:'Teste.bin',type:'file',path:'/',sizeBytes:7};
+    openFileDetails(window.__integrityFile,false);
+    window._onFileInformation(fileDetailsRequest,{entry:window.__integrityFile,integrityIdentity:'a'.repeat(64),chunkCount:2,storageBytes:147});`);
+  assert.equal(await contents.executeJavaScript(`document.querySelector('#file-integrity-action').textContent===t('verifyIntegrity')`),true);
+  await contents.executeJavaScript(`document.querySelector('#file-integrity-action').click();
+    window.__integrityId=fileIntegrityRequest;
+    window._onFileIntegrityProgress(fileIntegrityRequest,{percent:50,downloadedBytes:4,totalBytes:7,verifiedChunks:1,totalChunks:2,bytesPerSecond:50,waiting:false});`);
+  assert.equal(await contents.executeJavaScript(`window.__integrityCalls[0][0]==='verify' && window.__integrityCalls[0][1]==='fixture' &&
+    document.querySelector('#file-integrity-progress').value===50 && document.querySelector('#file-integrity-status').textContent.includes('1/2')`),true);
+  await contents.executeJavaScript(`document.querySelector('#file-integrity-action').click();
+    window._onFileIntegrityResult(fileIntegrityRequest,{status:'cancelled'});`);
+  assert.equal(await contents.executeJavaScript(`window.__integrityCalls[1][0]==='cancel' && window.__integrityCalls[1][1]===window.__integrityId &&
+    document.querySelector('#file-integrity-status').textContent===t('integrityCancelled')`),true);
+  await contents.executeJavaScript(`document.querySelector('#file-integrity-action').click();
+    window._onFileIntegrityResult(window.__integrityId,{status:'failed'});
+    window._onFileIntegrityResult(fileIntegrityRequest,{status:'checksums',sha256:'a'.repeat(64)});`);
+  assert.equal(await contents.executeJavaScript(`document.querySelector('#file-integrity-progress').value===100 &&
+    document.querySelector('#file-integrity-status').dataset.result==='success' &&
+    document.querySelector('#file-integrity-digest').textContent.includes('a'.repeat(64))`),true);
+  await contents.executeJavaScript(`document.querySelector('#file-integrity-action').click();
+    window._onFileIntegrityResult(fileIntegrityRequest,{status:'checksum',chunk:2});`);
+  assert.equal(await contents.executeJavaScript(`document.querySelector('#file-integrity-status').textContent.includes('2:') &&
+    document.querySelector('#file-integrity-status').textContent.includes(t('integrityChecksum'))`),true);
+  await contents.executeJavaScript(`document.querySelector('#file-integrity-action').click();closeFileDetails();
+    window.bridge.verifyFileIntegrity=window.__oldIntegrityVerify;window.bridge.cancelFileIntegrity=window.__oldIntegrityCancel; void 0;`);
+  assert.equal(await contents.executeJavaScript(`window.__integrityCalls.at(-1)[0]==='cancel' && !fileIntegrityRequest`),true);
+  console.log('OK: botão de integridade, progresso, cancelamento e resultado no diálogo de informações.');
   await verifyNativePdf(browser);
   const childClosed = once(backend, 'close');
   browser.close();

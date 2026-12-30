@@ -8,6 +8,7 @@ internal sealed class UploadByteProgress(long size, long chunkSize, bool encrypt
     private readonly Dictionary<int, (long Wire, long Logical)> _parts = [];
     private long _logicalBytes, _wireBytes, _publishedLogical, _publishedWire, _lastPublished;
     internal long LogicalBytes { get { lock (_sync) return _logicalBytes; } }
+    internal bool Matches(long length, long partSize, bool isEncrypted) => size == length && chunkSize == partSize && encrypted == isEncrypted;
 
     internal void Report(int index, long wire)
     {
