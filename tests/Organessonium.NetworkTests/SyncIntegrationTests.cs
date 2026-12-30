@@ -64,12 +64,21 @@ internal static partial class Program
             await engineA.SynchronizeAsync(a);
             RequireSync(engineA.Statuses.Single().State == "offline", "falha do índice não foi conservadora");
             var sent = server.PayloadPosts;
+            var sentBytes = Interlocked.Read(ref server.PayloadBytesRead);
+            var sentParts = server.FileThreads().SelectMany(server.Messages).SelectMany(message => message.Attachments
+                .Select(attachment => (message.Id, attachment.Id))).ToArray();
+            RequireSync(sentParts.Length == 3 && sentBytes == new FileInfo(path).Length + 3L * EncryptionService.EnvelopeOverheadBytes,
+                "o envio inicial não publicou exatamente os três chunks criptografados");
             await engineA.SynchronizeAsync(a);
             var remote = await cloudA.ReadAsync(a, CancellationToken.None);
             var revision = remote.Heads["src/grande.dat"].Single();
+            var recoveredParts = server.FileThreads().SelectMany(server.Messages).SelectMany(message => message.Attachments
+                .Select(attachment => (message.Id, attachment.Id))).ToArray();
+            // A shared thread can flush partial batches while later chunks are being prepared.
             RequireSync(revision.Payload is { Encryption: not null, ChunkRefs.Count: 3 } && revision.Payload.Chunks?.Count is null or 0 &&
-                revision.Payload.ChunkRefs[1].MessageId == revision.Payload.ChunkRefs[2].MessageId &&
-                revision.Payload.ChunkRefs[1].AttachmentId != revision.Payload.ChunkRefs[2].AttachmentId && server.PayloadPosts == sent,
+                ChunkReference.Validate(revision.Payload.ChunkRefs, totalChunks: 3).Select(part => (part.MessageId, part.AttachmentId))
+                    .ToHashSet().SetEquals(sentParts) && recoveredParts.Length == sentParts.Length && recoveredParts.ToHashSet().SetEquals(sentParts) &&
+                server.PayloadPosts == sent && Interlocked.Read(ref server.PayloadBytesRead) == sentBytes,
                 "recuperação do card reenviou conteúdo ou perdeu chunks criptografados");
             await engineB.SynchronizeAsync(b);
             RequireSync(await CloudSyncRepository.HashAsync(SyncPaths.Resolve(b.LocalPath, "src/grande.dat"), default) == revision.Hash,
@@ -249,6 +258,8 @@ internal static partial class Program
                     else
                     {
                         var bytes = await file.ReadAsByteArrayAsync(token);
+                        if (name != "serial.bin" && name.EndsWith(".bin", StringComparison.Ordinal))
+                            Interlocked.Add(ref PayloadBytesRead, bytes.LongLength);
                         uploadedFiles.Add((name, bytes, bytes.Length));
                     }
                 }
