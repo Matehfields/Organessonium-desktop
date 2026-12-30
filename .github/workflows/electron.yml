@@ -141,7 +141,7 @@ jobs:
             export XDG_RUNTIME_DIR="$isolated_config/run"
             mkdir -m 700 -p "$XDG_RUNTIME_DIR"
             printf "%s" os-ci-keyring | gnome-keyring-daemon --unlock --components=secrets
-            npm run test:ui -- --password-store=gnome-libsecret
+            npm run test:ui -- --ozone-platform=x11 --disable-gpu --password-store=gnome-libsecret
           '
 
       - name: Compilar instalador Electron

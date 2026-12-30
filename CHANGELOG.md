@@ -8,6 +8,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [Não lançado]
 
+### Build 38
+
+- O teste de renderização nativa do PDF no CI Linux utiliza X11 em Xvfb com renderização por software e repete capturas temporariamente indisponíveis.
+
 ### Build 37
 
 - Pausa e recuperação de rede na mesma sessão preservam o SHA-256 incremental dos uploads e downloads, inclusive após hibernação. Downloads reaproveitam o prefixo durável local e consultam somente os chunks ainda necessários. O painel indica a espera de rede sem perder o progresso; requisições usam prazos de inatividade e retomada automática.

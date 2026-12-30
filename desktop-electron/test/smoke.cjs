@@ -56,8 +56,19 @@ async function verifyNativePdf(browser) {
     window._onAppsLoaded([window.__pdf]);window.bridge.requestPreview=(id,name)=>window._onPreviewReady('pdf',name,
     JSON.stringify({threadId:id,directUrl:${JSON.stringify(url)}}),id); openPreview(window.__pdf);`);
   await waitFor(contents, `document.querySelector('.preview-pdf-frame')?.src===${JSON.stringify(url)}`);
+  let capturedFrame = false;
+  let captureError;
   for (let attempt = 0; attempt < 30; attempt++) {
-    const pixels = (await contents.capturePage()).toBitmap();
+    let pixels;
+    try {
+      pixels = (await contents.capturePage()).toBitmap();
+      capturedFrame = true;
+    } catch (error) {
+      if (process.platform !== 'linux' || !String(error).includes('UnknownVizError')) throw error;
+      captureError = error;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      continue;
+    }
     let painted = 0;
     for (let index = 0; index < pixels.length; index += 4) {
       const red = Math.max(pixels[index], pixels[index + 2]);
@@ -66,6 +77,9 @@ async function verifyNativePdf(browser) {
     }
     if (painted > 500) { await contents.executeJavaScript('closePreview()'); return; }
     await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  if (!capturedFrame && captureError) {
+    throw new Error('O compositor Linux não disponibilizou uma captura do PDF.', { cause: captureError });
   }
   throw new Error('O visualizador nativo do Electron não exibiu o PDF local.');
 }
