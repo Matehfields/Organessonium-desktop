@@ -8,6 +8,11 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.3] - 2026-12-30
 
+### Build 41
+
+- O download preserva a causa da falha quando o cancelamento de workers ocorre durante a descoberta de um anexo ausente ou inválido.
+- Workflows do GitHub Actions atualizados para versões com Node.js 24, mantendo as dependências fixadas por commit.
+
 ### Build 40
 
 - Consolidação das alterações das builds 34 a 39 para a versão estável 1.1.3.

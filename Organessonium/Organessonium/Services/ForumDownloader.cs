@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Organessonium.Models;
@@ -1004,7 +1005,7 @@ public sealed partial class ForumDownloader
 
         var layout = destination?.Layout ?? verificationLayout ?? throw new ArgumentNullException(nameof(verificationLayout));
         var verifyOnly = destination == null;
-        Exception? verificationFailure = null;
+        Exception? pipelineFailure = null;
         using var pipeline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cancellationToken = pipeline.Token;
         using var http = _downloadClientFactory();
@@ -1055,15 +1056,16 @@ public sealed partial class ForumDownloader
         }
         catch (Exception error)
         {
-            if (verifyOnly && error is not OperationCanceledException)
-                Interlocked.CompareExchange(ref verificationFailure, error, null);
+            if (error is not OperationCanceledException)
+                Interlocked.CompareExchange(ref pipelineFailure, error, null);
             pipeline.Cancel();
             throw;
         }
         finally
         {
             try { await Task.WhenAll(tasks); }
-            catch when (verificationFailure != null) { throw verificationFailure; }
+            // Cancellation during cleanup must not replace the discovery or worker failure.
+            catch when (pipelineFailure is { } failure) { ExceptionDispatchInfo.Throw(failure); }
         }
 
         async Task DownloadPartAsync(Part part, AdaptiveUploadGate.Lease worker, IDisposable reservation, bool buffered)
@@ -1101,10 +1103,12 @@ public sealed partial class ForumDownloader
                 if (verifyOnly && error is not OperationCanceledException)
                 {
                     var failure = new FileIntegrityChunkException(part.Index, error);
-                    Interlocked.CompareExchange(ref verificationFailure, failure, null);
+                    Interlocked.CompareExchange(ref pipelineFailure, failure, null);
                     pipeline.Cancel();
                     throw failure;
                 }
+                if (error is not OperationCanceledException)
+                    Interlocked.CompareExchange(ref pipelineFailure, error, null);
                 pipeline.Cancel();
                 throw;
             }
@@ -1119,7 +1123,13 @@ public sealed partial class ForumDownloader
             {
                 if (onPartCompleted != null) await onPartCompleted(part, digest);
             }
-            catch { pipeline.Cancel(); throw; }
+            catch (Exception error)
+            {
+                if (error is not OperationCanceledException)
+                    Interlocked.CompareExchange(ref pipelineFailure, error, null);
+                pipeline.Cancel();
+                throw;
+            }
 
             onProgress($"{FormatBytes(Interlocked.Read(ref downloadedBytes))} / {FormatBytes(totalBytes)} baixados");
         }

@@ -375,6 +375,7 @@ O Dependabot acompanha atualizações dessas referências para revisão antes da
 
 ### 7.1 `ci.yml`
 
+- Os workflows usam Actions oficiais com runtime Node.js 24, fixadas por hash de commit. A edição Electron também usa Node.js 24 para instalar as dependências e compilar.
 - Executa em push e pull request para `main`.
 - Permissão: `contents: read`.
 - Valida estrutura, versão e segredos.
