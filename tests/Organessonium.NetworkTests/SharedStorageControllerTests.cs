@@ -40,13 +40,14 @@ internal static partial class Program
                 throw new IOException("Não foi possível criar o arquivo sintético esparso.");
             sparse.SetLength(DiscordLimits.DedicatedThreadThresholdBytes + 1);
         }
+        var bytesBeforeLargeUpload = Interlocked.Read(ref h.Server.PayloadBytesRead);
         h.Server.DiscardBinaryPayloads = true;
         await ((Task)uploadPaths.Invoke(controller, [new[] { large.FullName }])!).WaitAsync(TimeSpan.FromSeconds(60));
         visible = (IReadOnlyList<AppEntry>)typeof(AppController).GetField("_loadedApps", flags)!.GetValue(controller)!;
         var published = visible.Single(entry => entry.Name == "large.bin");
         RequireSync(published.Storage is { Shared: false, Mode: "dedicated" } && published.SizeBytes == large.Length &&
             published.ThreadId != thread && published.ChunkReferences?.Count == 52 &&
-            h.Server.PayloadBytesRead == large.Length + 52 * EncryptionService.EnvelopeOverheadBytes,
+            Interlocked.Read(ref h.Server.PayloadBytesRead) - bytesBeforeLargeUpload == large.Length + 52L * EncryptionService.EnvelopeOverheadBytes,
             "o controller não manteve o fluxo dedicado acima de 1 GiB ou não transmitiu todos os bytes");
         RequireSync((await h.CatalogAsync()).Single().Members.Count == 10 && visible.Count(entry => entry.Type == "file") == 11,
             "o arquivo grande ocupou uma vaga compartilhada ou removeu cards existentes");

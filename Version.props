@@ -12,6 +12,6 @@
   -->
   <PropertyGroup>
     <OrganessoniumVersion>1.1.3</OrganessoniumVersion>
-    <OrganessoniumBuild>42</OrganessoniumBuild>
+    <OrganessoniumBuild>43</OrganessoniumBuild>
   </PropertyGroup>
 </Project>

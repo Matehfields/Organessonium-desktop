@@ -8,6 +8,10 @@ número de build independente. A fonte única dos dois valores é `Version.props
 
 ## [1.1.3] - 2026-12-30
 
+### Build 43
+
+- A regressão de upload dedicado mede os bytes do arquivo grande separadamente dos arquivos pequenos enviados anteriormente.
+
 ### Build 42
 
 - A regressão de recuperação da sincronização valida cada chunk publicado e confirma que nenhum byte foi reenviado, considerando a formação de lotes parciais no armazenamento compartilhado.
